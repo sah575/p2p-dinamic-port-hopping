@@ -1,0 +1,444 @@
+# Protokol v2 — P2P Dinamik Port Hopping
+
+| | |
+|---|---|
+| **Durum** | Taslak 0.1 — tartışmaya açık |
+| **Tarih** | 2026-11-23 |
+| **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
+| **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
+
+Bu doküman v2'nin **ne yaptığını ve neden öyle yaptığını** tanımlar. Kod bu dokümana göre yazılır; doküman ile kod ayrışırsa önce doküman güncellenir. "Açık karar" olarak işaretlenen maddeler henüz kesinleşmedi (bkz. §17).
+
+---
+
+## 1. Neden v2?
+
+v1 LAN'da, iyi niyetli bir ağda çalışıyor. v1 incelemesinde çıkan ve v2'nin çözmesi gereken sorunlar:
+
+| # | v1 sorunu | v2 çözümü | Bölüm |
+|---|---|---|---|
+| 1 | Bootstrap sonrası tüm trafik (mesaj, ACK, heartbeat, CONFIG) düz JSON | Her paket AEAD ile şifreli ve doğrulanmış | §8 |
+| 2 | Paket doğrulaması yok; sahte `CONFIG_UPDATE` ile mod/port aralığı değiştirilebilir | Doğrulanamayan paket sessizce atılır; replay penceresi | §8.3 |
+| 3 | Public key'ler ağdan düz metin takas ediliyor → MITM | Kimlik anahtarları QR / SAS ile doğrulanarak eşleştirilir | §4 |
+| 4 | Forward secrecy yok (RSA ile parametre şifreleme) | Noise el sıkışması + adım başı anahtar zinciri | §6 |
+| 5 | AUTO modunda her peer kendi ölçümüyle karar veriyor → TCP/UDP ayrışması | Adım lideri karar verir ve duyurur; hata durumunda iki taraf da UDP'ye düşer | §11 |
+| 6 | Acil durum portu tek taraflı tetikleniyor → farklı portlarda kalma | Acil durum sinyal kanalıyla veya önceden açık acil portla koordineli | §12 |
+| 7 | Adım geçişinde yoldaki mesajlar kayboluyor; TCP mesajları ACK ile izlenmiyor | Oturum boyunca süren güvenilir mesaj kanalı + make-before-break geçiş | §9, §10 |
+| 8 | Config değişikliği ACK'sız uygulanıyor → ayrışma | İki aşamalı öneri/kabul + duyuruda config kimliği | §13 |
+| 9 | Sadece LAN; NAT arkasında hesaplanan porta bağlanılamaz | STUN + hole punching + TURN yedeği, rendezvous sunucusu | §5, §10 |
+| 10 | Web UI `0.0.0.0`'da, path traversal ile private key okunabiliyor | Yerel API sadece localhost + token; dosya sunma yok | §15 |
+| 11 | Kayıp oranı kümülatif, hiç sıfırlanmıyor | Pencereli ölçüm, EWMA | §11.2 |
+| 12 | 50 ms polling, bloklayan handshake | Olay güdümlü async (tokio) | — (uygulama) |
+
+## 2. Hedefler ve kapsam dışı
+
+**Hedefler**
+- İki peer arasında, LAN'da ve WAN'da (NAT arkasında, mobil veride) çalışan, uçtan uca şifreli mesajlaşma.
+- Kullanılan portun zaman adımlarına göre, dışarıdan tahmin edilemeyecek şekilde değişmesi (Moving Target Defense).
+- Ağ koşuluna göre taşıma seçimi (UDP / TCP), iki tarafta **her zaman aynı** kararla.
+- Mobil uyumluluk: ağ değişimi (Wi-Fi ↔ mobil veri), pil, arka plan kısıtları.
+- Sunucunun (rendezvous/TURN) mesaj içeriğini **okuyamaması**.
+
+**Kapsam dışı (v2.0)**
+- İkiden fazla peer'lı grup / mesh.
+- Çevrimdışı mesaj saklama (store-and-forward).
+- Trafik analizine karşı tam koruma (zamanlama, boyut, IP adresleri) — §14'te sınırları açıkça yazılı.
+- Ele geçirilmiş cihaz (root'lu telefon, zararlı yazılım).
+
+## 3. Tehdit modeli
+
+| Saldırgan | Yapabildikleri | v2'nin hedefi |
+|---|---|---|
+| **Yol dışı (off-path) tarayıcı** | İnternetten port tarar, rastgele paket gönderir | Aktif portu bulamamalı; bulsa bile cevap alamamalı, paket enjekte edememeli |
+| **Pasif dinleyici (on-path)** | Trafiği görür (Wireshark, ISP, aynı Wi-Fi) | İçerik, paket tipi, mesaj sınırları okunamamalı |
+| **Aktif ortadaki adam (MITM)** | Paket değiştirir, siler, tekrar oynatır, araya girer | El sıkışmayı ele geçirememeli; değiştirilmiş/tekrarlanmış paket kabul edilmemeli |
+| **Meraklı sunucu** | Rendezvous ve TURN'ü işletir, tüm sinyal ve relay trafiğini görür | İçerik ve oturum anahtarları görülememeli; sadece metadata görür (kim, ne zaman, ne kadar) |
+| **Aynı LAN'daki kötü niyetli cihaz** | Yerel servislere bağlanır | Yerel API'ye erişememeli |
+
+**Dürüst sınır:** Pasif dinleyici aktif portu zaten görür. Port hopping'in değeri **yol dışı** saldırgana karşıdır: hizmetin hangi portta olduğunu bilmeyen biri hedef alamaz, ve doğrulanmamış paketlere hiç cevap verilmediği için port taramada "kapalı/filtreli" görünür.
+
+## 4. Kimlik ve eşleştirme
+
+### 4.1 Cihaz kimliği
+Her cihaz ilk açılışta iki anahtar üretir:
+
+| Anahtar | Tür | Görevi |
+|---|---|---|
+| `id_sign` | Ed25519 | Uzun ömürlü kimlik. Rendezvous'ta kimlik doğrulama, cihaz sertifikası imzalama |
+| `noise_static` | X25519 | Noise el sıkışmasındaki statik anahtar |
+
+- **Cihaz sertifikası:** `DeviceCert = { noise_static_pub, created_at, sig = Ed25519(id_sign, "hop/v2 device-cert" ‖ noise_static_pub ‖ created_at) }`. İki anahtarın aynı cihaza ait olduğunu bağlar; `noise_static` gerekirse kimlik değişmeden yenilenebilir.
+- **PeerId:** `base32(SHA-256(id_sign_pub))[0..26]`. Kullanıcıya gruplanmış biçimde gösterilir: `K7QF-M2XA-…`.
+- **Peer indeksi:** İki peer'dan PeerId'si sözlük sırasında küçük olan **indeks 0 (A)**, diğeri **indeks 1 (B)**. v1'deki elle girilen `--peer-id` kalkar.
+- Private key'ler platformun güvenli deposunda tutulur (§16).
+
+### 4.2 Eşleştirme (bir kez yapılır)
+Amaç: v1'deki "public key ağdan geliyor, kime ait olduğu bilinmiyor" sorununu kapatmak.
+
+1. **QR ile (tercih edilen):** A ekranında QR gösterir: `hop2://pair?id=<PeerId>&k=<id_sign_pub>&r=<rendezvous-host>&t=<tek kullanımlık token>`. B okutur. Ardından B, A'ya bağlanır (Noise XX) ve el sıkışmada A'nın gösterdiği anahtar doğrulanır. Token, A'nın bilinmeyen eşleştirme isteklerini reddetmesini sağlar.
+2. **SAS ile (uzaktan):** QR mümkün değilse Noise XX el sıkışması yapılır; iki ekranda `SAS = 6 haneli (HKDF(h, "hop/v2 sas"))` gösterilir, kullanıcılar telefonda/sesli karşılaştırır ve onaylar.
+3. Onaylanan karşı taraf **kişi listesine** `{PeerId, id_sign_pub, DeviceCert, doğrulandı: evet/hayır}` olarak kaydedilir. Doğrulanmamış kişi arayüzde açıkça uyarıyla gösterilir.
+
+## 5. Mimari
+
+```
+ Cihaz A                          Sunucu                          Cihaz B
+┌──────────┐   WSS (TLS 1.3)   ┌─────────────────┐   WSS      ┌──────────┐
+│ hop-core │◄─────────────────►│ rendezvous      │◄──────────►│ hop-core │
+│ hop-net  │  sinyal (E2E      │  (Rust, axum)   │            │ hop-net  │
+└────┬─────┘  şifreli bloblar) ├─────────────────┤            └────┬─────┘
+     │                         │ coturn          │                 │
+     │──── STUN (3478/3479) ──►│  STUN + TURN    │◄── STUN ────────│
+     │                         └───────▲─────────┘                 │
+     │                                 │ (yedek: relay)            │
+     └════════ doğrudan UDP/TCP, şifreli, port hopping ════════════┘
+```
+
+| Bileşen | Görevi | Neyi görür |
+|---|---|---|
+| **Rendezvous** | Peer kaydı (PeerId → bağlantı), şifreli sinyal bloblarını iletme, TURN kimlik bilgisi üretme | PeerId'ler, IP'ler, zamanlama, blob boyutları. **İçerik değil.** |
+| **coturn (STUN)** | Cihazın NAT arkasındaki dış adresini/portunu söyler; NAT tipi testi | Dış IP:port |
+| **coturn (TURN)** | Doğrudan bağlantı kurulamazsa trafiği aktarır | Şifreli paketler, IP:port |
+| **Peer** | Her şey: el sıkışma, hopping, şifreleme, karar mantığı | — |
+
+LAN'da sunucu olmadan da çalışılabilir (v1 davranışı): sinyal kanalı yerine doğrudan bootstrap kullanılır (bkz. §6.4).
+
+## 6. Oturum kurulumu
+
+### 6.1 Rendezvous oturumu (cihaz ↔ sunucu)
+WebSocket üzerinden TLS 1.3, mesajlar JSON (v2.0; ileride CBOR).
+
+```
+C → S  {"t":"hello", "peer_id", "sign_pub", "cert"}
+S → C  {"t":"challenge", "nonce"}                     (32 bayt rastgele)
+C → S  {"t":"auth", "sig": Ed25519("hop/v2 rendezvous" ‖ server_host ‖ nonce)}
+S → C  {"t":"ok"}
+C → S  {"t":"send", "to": <PeerId>, "blob": <base64>}
+S → C  {"t":"recv", "from": <PeerId>, "blob": <base64>}   | {"t":"offline","to":…}
+C → S  {"t":"turn_cred"}
+S → C  {"t":"turn_cred", "username", "password", "ttl", "uris":[…]}
+```
+- TURN kimlik bilgileri coturn'ün `use-auth-secret` (REST API) yöntemiyle üretilir: `username = <bitiş-unix>:<PeerId>`, `password = base64(HMAC-SHA1(paylaşılan_sır, username))`, ömür 10 dk.
+- Sunucu oran sınırlaması uygular (bağlantı/sn, blob/sn, blob boyutu ≤ 4 KiB).
+- Sunucu `blob` içeriğini **yorumlamaz**; bloblar §6.2'deki Noise mesajlarıdır.
+
+### 6.2 Peer el sıkışması (Noise)
+- Kayıtlı kişiler: **`Noise_IK_25519_ChaChaPoly_BLAKE2s`** (başlatan, karşı tarafın statik anahtarını bilir → 1 RTT).
+- İlk eşleştirme: **`Noise_XX_25519_ChaChaPoly_BLAKE2s`**.
+- **Prologue:** `"hop/v2" ‖ PeerId_A ‖ PeerId_B` (A < B). Taraflar farklı prologue kullanırsa el sıkışma başarısız olur.
+- Mesajlar sinyal kanalı üzerinden taşınır (WAN) ya da doğrudan bootstrap soketi üzerinden (LAN, §6.4).
+
+El sıkışma payload'ları (Noise tarafından şifrelenir):
+
+| Mesaj | İçerik |
+|---|---|
+| HS1 (başlatan → karşı) | `DeviceCert`, yetenekler (sürüm, IPv6, TCP mümkün mü), önerilen oturum parametreleri (§6.5), `t1` (başlatanın saati), 32 bayt rastgele `r_i` |
+| HS2 (karşı → başlatan) | `DeviceCert`, kabul edilen parametreler, `t2` (HS1'in alındığı an), `t3` (HS2'nin gönderildiği an), 32 bayt rastgele `r_r` |
+
+`DeviceCert` imzası kişi listesindeki `id_sign_pub` ile doğrulanır; uymazsa oturum reddedilir.
+
+```mermaid
+sequenceDiagram
+    participant A as Peer A (başlatan)
+    participant S as Rendezvous
+    participant B as Peer B
+    A->>S: send(B, HS1)  [Noise IK msg1]
+    S->>B: recv(A, HS1)
+    B->>S: send(A, HS2)  [Noise IK msg2]
+    S->>A: recv(B, HS2)
+    Note over A,B: Oturum anahtarı S türetildi, saat farkı tahmin edildi
+    A->>A: adım 0 portunu aç, STUN ile dış adresi öğren
+    B->>B: adım 0 portunu aç, STUN ile dış adresi öğren
+    A->>S: send(B, HOP_ANNOUNCE adım 0)  [Noise transport, şifreli]
+    B->>S: send(A, HOP_ANNOUNCE adım 0)
+    A-->>B: PROBE (doğrudan, hole punching)
+    B-->>A: PROBE / PROBE_ACK
+    Note over A,B: T0 anında adım 0 başlar, artık sunucu sadece yedek kontrol kanalı
+```
+
+### 6.3 Anahtar çizelgesi
+Tüm türetmeler HKDF-SHA256 ile yapılır. `h` = Noise handshake hash, `(k1, k2)` = Noise `Split()` çıktısı (snow'da `dangerously_get_raw_split()`).
+
+```
+S              = HKDF-Extract(salt = h, IKM = k1 ‖ k2 ‖ r_i ‖ r_r)
+sig_keys       = Noise transport CipherState'leri        → sinyal kanalı mesajları
+chain_0        = HKDF-Expand(S, "hop/v2 chain", 32)
+chain_{n+1}    = HKDF-Expand(chain_n, "hop/v2 next", 32)
+
+Adım n için (chain_n'den):
+  k_AB[n]      = HKDF-Expand(chain_n, "hop/v2 data A->B", 32)
+  k_BA[n]      = HKDF-Expand(chain_n, "hop/v2 data B->A", 32)
+  pk[n]        = HKDF-Expand(chain_n, "hop/v2 ports", 32)     → port, rol, protokol PRF anahtarı
+```
+- `chain_n` ve türevleri, adım `n` bittikten ve tolerans süresi `G` geçtikten sonra **bellekten silinir**. Böylece o an ele geçirilen bir cihaz durumu, geçmiş adımların trafiğini çözemez (oturum içi forward secrecy).
+- Oturum en fazla **1 saat** ya da **2^20 adım** sürer; sonra yeni bir Noise el sıkışmasıyla yeni oturum açılır (yeni geçici DH → ele geçirme sonrası güvenlik).
+
+### 6.4 LAN modu (sunucusuz)
+Rendezvous yoksa (`--lan`), v1'e benzer şekilde: A sabit bir keşif portunda (varsayılan 55000) dinler, B bağlanır; ancak bu soket üzerinden **sadece Noise el sıkışma mesajları** taşınır (düz metin public key takası yok, çünkü anahtarlar eşleştirmeden bilinir). Adım 0 için `HOP_ANNOUNCE`'lar da bu soket üzerinden, Noise transport ile şifreli gönderilir; ardından keşif soketi kapanır. Adım 0'da henüz ölçüm olmadığı için ağ durumu STABLE kabul edilir.
+
+### 6.5 Oturum parametreleri
+Başlatan HS1'de önerir, karşı taraf HS2'de kabul eder veya kendi sınırlarına göre daraltır (örn. mobil cihaz daha uzun aralık ister → ikisinin **büyüğü** seçilir).
+
+| Parametre | Varsayılan | Not |
+|---|---|---|
+| `interval` (T) | 10 sn (masaüstü), 20 sn (mobil) | Oturum içinde değişmez (v2.0) |
+| `port_min`–`port_max` | 20000–32767 | İşletim sistemlerinin geçici port aralıklarının altında (Linux/Android 32768+, macOS/Windows 49152+) |
+| `mode` | AUTO | AUTO / UDP / TCP |
+| `lead` (L) | max(2 sn, 0.3·T) | Bir sonraki adımı hazırlama süresi |
+| `grace` (G) | 2 sn | Eski adımın açık tutulma süresi |
+| `heartbeat` | 1 sn (masaüstü), 5 sn (mobil) | |
+| `start_at` | el sıkışma + 3 sn | Adım 0'ın başlangıcı |
+
+## 7. Zaman ve adımlar
+
+- Adımlar **oturum epoch'una** göre sayılır: `step = floor((t_session − T0) / T)`. Duvar saati (NTP) şartı yok; v1 gibi monotonik saat kullanılır.
+- **Saat farkı tahmini:** HS1/HS2'deki `t1..t4` ile NTP yöntemi: `offset = ((t2 − t1) + (t3 − t4)) / 2`. Sinyal kanalı sunucudan geçtiği için ilk tahmin kaba olabilir (onlarca ms).
+- **Sürekli düzeltme:** Her `PING/PONG` 4 zaman damgası taşır; tahmin EWMA ile güncellenir ve tek seferde en fazla 50 ms kaydırılır (zıplama yerine yumuşak düzeltme).
+- **Tolerans şartı:** saat hatası < `G/2`. Aşılırsa uyarı loglanır ve bir sonraki el sıkışmada parametreler yeniden ayarlanır.
+
+## 8. Paket formatı (veri düzlemi)
+
+### 8.1 Dış başlık
+```
++----------------+----------------------------+----------------------+---------+
+| flags (1 bayt) | packet_number (8 bayt, BE) | şifreli frame'ler    | tag 16B |
++----------------+----------------------------+----------------------+---------+
+flags bitleri: [7:6] sürüm (01 = v2) · [5:1] ayrılmış (0) · [0] K = anahtar fazı (adım no'nun en düşük biti)
+```
+- Toplam başlık 9 bayt, en küçük paket 25 bayt.
+- **AEAD:** ChaCha20-Poly1305, anahtar `k_AB[n]` veya `k_BA[n]` (yöne göre). Nonce = `0x00000000 ‖ packet_number (BE)`. AAD = 9 baytlık başlık.
+- `packet_number` her adımda 0'dan başlar. Her adımın anahtarı farklı olduğu için nonce tekrarı olmaz; sayaç adımlar arasında devam etmediği için de hop'ları birbirine bağlamak zorlaşır.
+- `K` biti, geçiş anında (§10) aynı soketten iki adımın paketi gelirse hangi anahtarın deneneceğini söyler.
+- UDP yükü ≤ **1200 bayt** (IPv6 asgari MTU'su 1280; parçalanma önlenir).
+- TCP modunda aynı paket `uint16 uzunluk ‖ paket` olarak çerçevelenir.
+- *İleride (v2.1):* QUIC tarzı başlık koruması ile `packet_number` da gizlenebilir.
+
+### 8.2 Frame'ler (şifreli içerik)
+Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
+
+| Tip | Ad | Alanlar | Güvenilir mi? |
+|---|---|---|---|
+| 0x00 | PADDING | paketin kalanı sıfır | — |
+| 0x01 | PING | `id u32`, `t_send u64` | hayır |
+| 0x02 | PONG | `id u32`, `t_echo u64`, `t_recv u64`, `t_send u64` | hayır |
+| 0x03 | MSG | `channel u8`, `seq u64`, `frag_idx u16`, `frag_cnt u16`, `len u16`, `data` | **evet** (ARQ) |
+| 0x04 | ACK | `largest u64`, `delay_ms u16`, `bitmap u64` (önceki 64 seq) | hayır |
+| 0x05 | DATAGRAM | `len u16`, `data` | hayır |
+| 0x06 | PROBE | `challenge [8]` | hayır |
+| 0x07 | PROBE_ACK | `challenge [8]` | hayır |
+| 0x3F | CLOSE | `reason u8` | hayır |
+
+**Kanallar** (`MSG.channel`):
+- `0` = **kontrol**: `HOP_ANNOUNCE`, `PATH_STATS`, `CONFIG_PROPOSE`, `CONFIG_ACCEPT`, `EMERGENCY`. İçerik `postcard` (serde) ile serileştirilir.
+- `1` = **sohbet**: UTF-8 metin. Büyük mesajlar parçalanır (`frag_*`).
+
+### 8.3 Alma kuralları
+1. Başlık geçersiz, sürüm bilinmiyor veya AEAD doğrulaması başarısızsa paket **sessizce atılır**: hiçbir cevap, ICMP hatası ya da log spam'i olmaz. Dışarıdan port "filtreli" görünür.
+2. **Replay penceresi:** her (yön, adım) için 128 bitlik kayan pencere. Daha önce görülen veya pencerenin gerisinde kalan `packet_number` atılır.
+3. `PROBE_ACK` sadece **doğrulanmış** `PROBE`'a, aynı boyutta gönderilir; bu yüzden amplifikasyon olmaz.
+
+## 9. Güvenilir mesaj kanalı
+- `MSG.seq` **oturum boyunca** artar ve adım değişiminde sıfırlanmaz. Gönderilmiş ama ACK'lanmamış mesajlar yeni yola taşınır ve oradan yeniden gönderilir. Böylece v1'deki "geçiş anında mesaj kaybı" ortadan kalkar.
+- ACK: en büyük seq + önceki 64 seq için bitmap (SACK benzeri).
+- Yeniden gönderme zamanı (RTO), RTT EWMA'sına göre hesaplanır (RFC 6298); alt sınır 200 ms, üst sınır 5 sn.
+- Alıcı tarafta seq ile tekrarlar elenir ve uygulamaya sıralı teslim edilir.
+- TCP modunda da aynı katman kullanılır. Böylece TCP ↔ UDP geçişinde teslim garantisi kesintisiz devam eder.
+
+## 10. Port hopping — make-before-break
+
+### 10.1 Port, rol ve protokol fonksiyonları
+```
+PRF(n, etiket, ...) = HMAC-SHA256(pk[n], etiket ‖ ...)
+
+port(n, i, j)  = port_min + (u64(PRF(n, "port", i, j)[0..8]) mod (port_max − port_min + 1))
+                 i = peer indeksi (0/1), j = deneme no (0 normal, 1..3 bind hatası yedeği)
+                 aynı host'ta (localhost testi) port(n,0,j) == port(n,1,j) ise B için +1 (sarmalı)
+emerg(n, i, k) = aynı formül, etiket "emerg", k = acil durum seviyesi (1..3)
+leader(n)      = PRF(n, "role")[0] & 1            → bu adımın lideri (0 → A, 1 → B)
+proto_roll(n)  = u64(PRF(n, "proto")[0..8]) mod 100
+```
+- `pk[n]` sadece iki peer'ın bildiği oturum anahtarından türediği için **portlar yol dışı saldırgan tarafından tahmin edilemez**.
+- 64 bitlik değer üzerinden mod alındığı için modulo yanlılığı ihmal edilebilir (< 2⁻⁴⁸).
+- **Bind hatası:** `port(n,i,0)` kullanımdaysa sırayla `j = 1..3` denenir. Gerçekte kullanılan port zaten duyuruda (§10.2) bildirildiği için bu hata ölümcül değildir.
+
+### 10.2 Adım n → n+1 zaman çizelgesi
+
+```
+           adım n                                   adım n+1
+|──────────────────────────────|────────────────────────────────────────|
+                   ▲ PREPARE    ▲ SWITCH          ▲ CLOSE(n)
+            start(n+1) − L    start(n+1)      start(n+1) + G
+```
+
+1. **PREPARE** (`start(n+1) − L`):
+   - `port(n+1, ben, j)` üzerinde yeni soket açılır.
+   - NAT arkasındaysa ve port korunmuyorsa (§10.4) bu soketten STUN isteği atılır → dış adres öğrenilir.
+   - Mevcut yoldan kontrol kanalına **`HOP_ANNOUNCE`** gönderilir:
+     `{ step: n+1, adaylar: [host v4/v6, srflx, relay?], proto, config_id }`
+2. **PUNCH:** Karşının duyurusu gelince yeni soketten tüm adaylarına `PROBE` gönderilir: ilk 1 sn'de 50 ms aralıkla, sonra 200 ms. Doğrulanmış `PROBE`'a `PROBE_ACK` ile cevap verilir. Beklenmeyen bir kaynaktan gelen doğrulanmış `PROBE`'un adresi **peer-reflexive aday** olarak öğrenilir; tek tarafı simetrik NAT olan durumlar bu sayede çözülür.
+3. **SWITCH** (`start(n+1)`): Yeni yol iki yönde doğrulandıysa gönderim yeni yola alınır.
+   - Doğrulanmadıysa **geç hop**: gönderim eski yoldan `T/2` süre daha devam eder, denemeler sürer.
+   - O da başarısız olursa → acil durum (§12).
+4. **CLOSE** (`start(n+1) + G`): Eski soket kapatılır, `chain_n` ve türevleri silinir.
+
+```mermaid
+sequenceDiagram
+    participant A
+    participant B
+    Note over A,B: adım n — yol P(n) aktif
+    A->>A: PREPARE: soket(n+1) + STUN
+    B->>B: PREPARE: soket(n+1) + STUN
+    A->>B: HOP_ANNOUNCE(n+1) [P(n) üzerinden]
+    B->>A: HOP_ANNOUNCE(n+1) [P(n) üzerinden]
+    A-->>B: PROBE [soket(n+1)]
+    B-->>A: PROBE + PROBE_ACK [soket(n+1)]
+    A-->>B: PROBE_ACK
+    Note over A,B: start(n+1): gönderim P(n+1)'e geçer
+    Note over A,B: start(n+1)+G: P(n) kapanır, anahtar(n) silinir
+```
+
+### 10.3 Aday öncelikleri
+1. Global IPv6 host adresi (NAT yok; router'daki durum tutan güvenlik duvarı karşılıklı PROBE ile açılır)
+2. IPv4 LAN host adresi
+3. Server-reflexive (STUN) adresi / peer-reflexive adres
+4. Relay (TURN) adresi
+
+Tüm adaylar paralel denenir. İlk doğrulanan yol kullanılır; ancak 200 ms içinde daha yüksek öncelikli bir yol doğrulanırsa o tercih edilir.
+
+### 10.4 NAT tipi tespiti
+Oturum başında ve ağ değiştiğinde, aynı soketten coturn'ün iki portuna (3478 ve `alt-listening-port` 3479) STUN isteği atılır:
+
+| Sonuç | Anlamı | Strateji |
+|---|---|---|
+| Dış port = yerel port, iki istekte aynı | Port koruyan, uç noktadan bağımsız eşleme | Adım başı STUN atlanabilir; dış port = hesaplanan port (v1'e en yakın davranış) |
+| Dış port iki istekte aynı, yerel porttan farklı | Uç noktadan bağımsız eşleme (cone) | Her adımda STUN + hole punching |
+| Dış port iki istekte farklı | Uç noktaya bağımlı eşleme (simetrik) | Karşı taraf cone ise peer-reflexive ile çalışır; iki taraf da simetrikse relay |
+
+**Gizlilik ödünleşimi:** Adım başı STUN, sunucunun her adımın dış portunu görmesi demektir. Port koruyan NAT'ta STUN atlanarak bu sızıntı azaltılır.
+
+### 10.5 Relay modunda hopping
+Doğrudan yol yoksa her iki peer coturn'den TURN allocation alır. Her adımda:
+- yeni yerel soket + yeni allocation (yeni relay portu),
+- karşının relay adresi için `CreatePermission` + `ChannelBind`.
+
+Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı değişir. TURN kimlik bilgisi süresi dolmadan yenilenir.
+
+### 10.6 UPnP / NAT-PMP / PCP
+İsteğe bağlı bir ek aday kaynağıdır: destekleniyorsa eşlenen port, öncelik 3'te aday olarak eklenir. Asla tek yol olarak kullanılmaz; CGNAT ve mobil veride çalışmaz.
+
+## 11. Taşıma seçimi (AUTO) — senkron karar
+
+### 11.1 Karar kuralı
+- `mode = UDP` veya `TCP` ise sabit. Ancak TCP sadece **doğrudan yolda** mümkündür (LAN, global IPv6, açık port). WAN/NAT/relay yolunda TCP istenirse UDP kullanılır ve kullanıcı uyarılır.
+- `mode = AUTO` için, adım `n+1`'in **lideri** (`leader(n+1)`) karar verir:
+  ```
+  durum     = CONGESTED, eğer max(RTT_A, RTT_B) > 200 ms veya max(kayıp_A, kayıp_B) > %5
+              STABLE, diğer durumda
+  eşik      = 50 (STABLE) | 20 (CONGESTED)          ← v1/SDD 5.2 değerleri korunur
+  proto     = proto_roll(n+1) ≥ eşik ? UDP : TCP
+  TCP mümkün değilse proto = UDP
+  ```
+- Lider kararı kendi `HOP_ANNOUNCE`'unda gönderir; takipçi buna uyar ve kendi duyurusunda aynı değeri geri yansıtır.
+- **Hata durumu:** Takipçi `start(n+1) − L/2` anına kadar liderin duyurusunu alamazsa UDP kullanır. Lider, takipçinin yansıtmasını aynı süre içinde göremezse o da UDP'ye döner. **İki taraf hata durumunda da aynı sonuca (UDP) yakınsar.**
+
+### 11.2 Ölçüm
+- Her peer adım başına `PATH_STATS { step, rtt_ms, loss_permille, samples }` gönderir.
+- RTT: PING/PONG'dan, EWMA α = 1/8.
+- Kayıp: son 3 adımdaki (ACK beklenen paket / ACK alınan) oranı. v1'deki gibi kümülatif değil.
+- Karar, **iki tarafın en kötü değerine** göre verilir. Böylece iki taraf aynı girdiyi kullanır.
+
+## 12. Acil durum (koordineli)
+
+**Tetikleyici:** Aktif yoldan `D = 3 × heartbeat` süre boyunca hiç doğrulanmış paket gelmemesi (hop penceresi dışında).
+
+**Seviyeler:**
+
+| Seviye | Eylem |
+|---|---|
+| 1 | `emerg(n, i, 1)` portlarına mini-hop (§10.2 adımları, duyuru sinyal kanalından) |
+| 2 | `emerg(n, i, 2)` + STUN ile adaylar yeniden toplanır |
+| 3 | Relay (TURN) |
+
+**Koordinasyon** (v1'deki "tek taraflı geçiş" sorununun çözümü):
+1. **WAN:** Sessizliği fark eden taraf `EMERGENCY { step, level, adaylar }` mesajını sinyal kanalından (Noise transport, sunucu içeriği okuyamaz) gönderir. Karşı taraf kendi sayacını beklemeden aynı seviyeye geçer.
+2. **LAN / sunucu yok:** Her peer, aktif adımın `emerg(n, i, 1)` portunu **pasif** olarak açık tutar: doğrulanmamış paketleri atar, hiç cevap vermez. Sessizliği fark eden taraf oraya `PROBE` atar; karşı taraf doğrulanmış bir `PROBE` aldığında bunu acil durum sinyali sayar.
+3. Bir sonraki normal hop başarılı olunca normal akışa dönülür.
+
+## 13. Çalışırken konfigürasyon değişikliği
+- Sadece `mode` ve `port_min/max` değiştirilebilir. `interval` değişikliği yeni oturum gerektirir (v2.0).
+- Akış: öneren taraf `CONFIG_PROPOSE { config_id, effective_step ≥ n+3, değişiklikler }` gönderir → karşı taraf doğrular → `CONFIG_ACCEPT { config_id, kabul, sebep }`.
+- Öneren, değişikliği **sadece** `CONFIG_ACCEPT`'i `start(effective_step) − L`'den önce alırsa uygular. Kabul eden, kabul ettiği an uygulamayı planlar.
+- **Ayrışma koruması:** Her `HOP_ANNOUNCE` aktif `config_id`'yi taşır. Değerler farklıysa iki tarafın da bildiği config'ler arasından **en yüksek id** seçilir. Öneren, önerdiği config'i bildiği için kabul edene uyar.
+- `config_id`'ler iki taraf arasında çakışmasın diye öneren peer indeksini içerir: `id = sayaç × 2 + indeks`.
+
+## 14. Güvenlik özellikleri ve sınırlar
+
+| Özellik | Durum |
+|---|---|
+| İçerik gizliliği (pasif dinleyiciye karşı) | ✅ ChaCha20-Poly1305 |
+| Bütünlük ve kaynak doğrulama | ✅ AEAD; doğrulanamayan paket atılır |
+| Replay koruması | ✅ Adım başı anahtar + 128 bitlik pencere |
+| MITM direnci | ✅ Eşleştirmede doğrulanmış kimlik + Noise IK/XX |
+| Forward secrecy | ✅ Noise ephemeral DH + adım anahtar zinciri silme |
+| Ele geçirme sonrası güvenlik | ⚠️ Saatlik yeniden el sıkışma ile sınırlı |
+| Port tahmin edilemezliği (yol dışı saldırgana karşı) | ✅ Oturum anahtarından türeyen PRF |
+| Port tahmin edilemezliği (yol üstü saldırgana karşı) | ❌ Aktif port trafikte görünür |
+| Hop'lar arası bağlanamazlık | ❌ IP adresleri aynı kalır; zamanlama ilişkilendirilebilir |
+| Metadata gizliliği (sunucuya karşı) | ⚠️ Sunucu kimin kiminle, ne zaman, ne kadar konuştuğunu görür |
+| Mesaj boyutu gizliliği | ⚠️ İsteğe bağlı padding (256 baytlık kovalara yuvarlama) |
+| DoS dayanıklılığı | ⚠️ Rendezvous tek nokta; LAN modu ve doğrudan yol sunucusuz devam eder |
+
+## 15. Yerel arayüz / API
+- Masaüstünde Tauri IPC kullanılır, HTTP sunucusu yoktur. CLI'da hata ayıklama için HTTP gerekiyorsa sadece `127.0.0.1`'e bağlanır, rastgele bir token ister ve CORS kapalıdır.
+- Arayüz dosyaları binary'ye gömülür; dosya sistemi yolundan dosya sunulmaz (v1'deki path traversal açığının kalıcı çözümü).
+- Mobilde arayüz uygulamanın içindedir; dışarıya açık hiçbir port yoktur.
+
+## 16. Platform notları
+
+| Konu | Masaüstü | Android | iOS |
+|---|---|---|---|
+| Anahtar deposu | OS keyring (macOS Keychain, Linux Secret Service) | Android Keystore (anahtar sarma) | Keychain / Secure Enclave (sarma) |
+| Arka plan | Sorun yok | Foreground service gerekir; Doze'da heartbeat seyrekleşir | Arka planda soketler askıya alınır → oturum yeniden kurulur; ileride push ile uyandırma |
+| Ağ değişimi | Nadir | Wi-Fi ↔ hücresel sık | Aynı |
+| Ağ değişince | Adaylar yeniden toplanır, NAT testi tekrarlanır, hemen acil durum seviye 1 hop'u tetiklenir | | |
+| Pil | — | `interval ≥ 20 sn`, heartbeat 5 sn | Aynı |
+| İzinler | — | `INTERNET`, foreground service | Local Network izni (LAN modu) |
+
+## 17. Açık kararlar
+
+| # | Soru | Öneri |
+|---|---|---|
+| K1 | TCP v2'de kalsın mı? (WAN'da P2P TCP pratikte çalışmıyor) | **Kalsın, sadece doğrudan yollarda.** Projenin TCP/UDP geçişi kimliği korunur |
+| K2 | QUIC kullanılsın mı? | v2.0'da hayır; iki tarafın da adresi değiştiği için QUIC bağlantı taşıma özelliği bu modele tam oturmuyor. Kendi ince ARQ katmanımız yeterli |
+| K3 | Adım başı STUN (sunucu portları görür) mi, gizlilik için daha seyrek mi? | Port koruyan NAT'ta atla, diğerlerinde her adımda yap |
+| K4 | Rendezvous kişi listesi tutsun mu (spam'e karşı izin listesi)? | v2.0'da hayır; alıcı tanımadığı PeerId'den gelen blobu atar |
+| K5 | Sunucu alan adı ve TLS sertifikası | Sunucu bilgileri netleşince |
+| K6 | Lisans / depo açıklığı | Kullanıcı kararı |
+
+## 18. Doğrulama ve test planı
+- **Test vektörleri:** Sabit `S` için `port/leader/proto_roll/anahtar` çıktıları dosyada tutulur; her platform aynı sonucu üretmeli.
+- **Birim testleri:** paket ayrıştırma, replay penceresi, ARQ, saat tahmini, config ayrışma çözümü.
+- **Deterministik ağ simülasyonu:** `turmoil` crate'i ile gecikme, kayıp, bölünme ve saat kayması senaryoları.
+- **NAT matrisi:** Linux network namespace + `iptables` ile {port koruyan, cone, simetrik} × {port koruyan, cone, simetrik}; `tc netem` ile gecikme/kayıp. Beklenen sonuç: simetrik–simetrik dışındaki her kombinasyonda doğrudan yol.
+- **Fuzzing:** `cargo-fuzz` ile paket ve frame ayrıştırıcı, sinyal mesajları.
+- **Gerçek WAN:** Mac (ev Wi-Fi) ↔ Linux ↔ telefon (hücresel hotspot).
+- **Metrikler:** hop başarı oranı, hop süresi, geç hop oranı, mesaj teslim oranı, relay'e düşme oranı, uçtan uca gecikme. v1 ile karşılaştırmalı benchmark.
+
+## 19. Uygulama yol haritası (özet)
+
+| Faz | İçerik | Bu dokümandaki bölümler |
+|---|---|---|
+| 1 | `hop-core` (paket, anahtar çizelgesi, PRF, ARQ, durum makinesi) + `hop-cli`, LAN modu | §4, §6.3–6.5, §7–§11, §13 |
+| 2 | `hop-server` (rendezvous) + coturn (docker-compose) | §6.1 |
+| 3 | WAN: STUN, NAT testi, hole punching, relay, acil durum koordinasyonu | §10.2–10.6, §12 |
+| 4 | Masaüstü uygulaması (Tauri 2) | §15 |
+| 5–6 | Android, iOS | §16 |
+
+---
+
+### Kaynaklar
+- Noise Protocol Framework — noiseprotocol.org/noise.html
+- RFC 8489 (STUN), RFC 8656 (TURN), RFC 8445 (ICE), RFC 5780 (NAT davranış tespiti)
+- RFC 5869 (HKDF), RFC 8439 (ChaCha20-Poly1305), RFC 6298 (RTO hesabı)
+- RFC 9000/9001 (QUIC; başlık koruması fikri)
+- coturn — `use-auth-secret` / TURN REST API

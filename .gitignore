@@ -1,0 +1,14 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Gizli anahtarlar — asla commit etme
+keys/
+*.pem
+*.key
+.env
+
+# macOS / editör
+.DS_Store
+.idea/
+.vscode/
