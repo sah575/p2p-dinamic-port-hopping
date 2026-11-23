@@ -73,7 +73,8 @@ LAN modu (`hop listen` / `hop connect <ad> <ip>` / `hop pair`) sunucusuz çalı�
 Kişinin anahtarı sunucudan alındığı için **ele geçirilmiş ya da kötü niyetli bir sunucu kendi anahtarını verip araya girebilir** (MITM). Önlemler (Signal / WhatsApp yaklaşımı):
 
 1. **İlk kullanımda sabitleme (TOFU):** Arkadaşın anahtarı kabul anında kişi listesine yazılır. Sonraki bağlantılarda sunucu farklı bir anahtar gösterirse **bağlantı kurulmaz** ve kullanıcı uyarılır: "X'in güvenlik anahtarı değişti".
-2. **Güvenlik numarası:** İki kimlik anahtarından türetilen, iki tarafta aynı görünen sabit bir sayı. `SHA-256(sıralı sign_pub_A ‖ sign_pub_B)`'den 12 haneli, ya da QR olarak gösterilir. Telefonda/yüz yüze karşılaştırılıp **"doğrulandı"** işaretlenir. Arayüzde doğrulanmış ve doğrulanmamış kişiler ayrı görünür.
+2. **Güvenlik numarası:** İki kimlik anahtarından türetilen, iki tarafta aynı görünen sabit bir sayı: `SHA-256("hop/v2 safety number" ‖ sıralı sign_pub_A ‖ sign_pub_B)`'nin ilk 25 baytı, 5'er baytlık parçalar `mod 100000` → **5'li gruplar halinde 25 hane (~83 bit)**, ileride QR. İlk planda 12 hane (~40 bit) vardı; o boy, numarası tutan bir anahtar bulana kadar anahtar üreterek makul donanımla aşılabildiği için büyütüldü. Yalnızca imza anahtarlarına bağlıdır (cihaz sertifikası yenilense de değişmez). Test vektörü OpenSSL + Python ile bağımsız doğrulandı. Telefonda/yüz yüze karşılaştırılıp **"doğrulandı"** işaretlenir. Arayüzde doğrulanmış ve doğrulanmamış kişiler ayrı görünür (`hop contacts`: ✓ / ·).
+5. **Uygulama (2.8):** Kişi satırı `ad hop2:… source=pair|server|manual verified=0|1 [nickname=…]` (eski satırlar okunur). `hop pair` ile eklenen kişi doğrulanmış sayılır (6 haneli kod karşılaştırıldı). Sunucu kimliği kişiye `peer_id` ile bağlanır; aynı nickname için farklı `peer_id` gelirse bağlantı reddedilir ve uyarı verilir. Yeni anahtar ancak `hop remove` + yeniden ekleme ile kabul edilir ve doğrulanmamış başlar. Aynı imza anahtarıyla yenilenen cihaz sertifikası güveni bozmaz.
 3. **`hop pair` (LAN, SAS):** Yüz yüze eşleştirme doğrudan "doğrulandı" sayılır.
 4. **Sunucunun kendisi:** İstemci, sunucunun TLS sertifikasını sabitler (§9). Böylece başka bir sunucu kendini bizim sunucu gibi gösteremez.
 
@@ -192,7 +193,8 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | `hop find <nickname>` | Ara |
 | `hop request <nickname>` / `hop requests` / `hop accept` / `hop reject` | Arkadaşlık |
 | `hop friends` | Arkadaşlar + çevrimiçi durumu |
-| `hop verify <ad>` | Güvenlik numarasını göster, doğrulandı işaretle |
+| `hop verify <ad>` | Güvenlik numarasını göster, doğrulandı işaretle (2.8 ✅) |
+| `hop remove <ad>` | Kişiyi sil (anahtarı değişen kişiyi yeniden eklemek için) (2.8 ✅) |
 | `hop online` | Sunucuya bağlı bekle; gelen bağlantıları kabul et, kuyruktakileri teslim et |
 | `hop connect <nickname>` | Sunucu üzerinden bağlan |
 
@@ -258,7 +260,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.5 ✅ | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
 | 2.6 ✅ | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
 | 2.7 ✅ | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
-| 2.8 | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
+| 2.8 ✅ | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
 | 2.9 | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
 | 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
 | 2.11 | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |

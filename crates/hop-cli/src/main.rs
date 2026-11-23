@@ -30,7 +30,7 @@ use hop_net::MonoClock;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 
-use crate::store::{decode_public, encode_public, KeyStore, Store};
+use crate::store::{decode_public, encode_public, KeyStore, Source, Store};
 
 #[derive(Parser)]
 #[command(
@@ -83,8 +83,18 @@ enum Cmd {
         /// Karşı tarafın `hop id` çıktısındaki `hop2:...` metni
         identity: String,
     },
-    /// Kişileri listeler
+    /// Kişileri listeler (✓ = güvenlik numarası doğrulanmış)
     Contacts,
+    /// Bir kişiyle güvenlik numarasını gösterir; iki ekranda aynıysa kişiyi doğrulanmış
+    /// olarak işaretler. Numara telefonda ya da yüz yüze karşılaştırılmalı.
+    Verify {
+        name: String,
+        /// Sormadan doğrulanmış işaretle (numarayı başka yoldan karşılaştırdıysan)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Kişiyi siler (anahtarı değişen bir kişiyi yeniden eklemek için)
+    Remove { name: String },
     /// LAN'da gelen bağlantıyı bekler
     Listen {
         /// Dinlenecek TCP keşif adresi
@@ -267,10 +277,36 @@ async fn main() -> Result<()> {
         Cmd::Contacts => {
             let contacts = store.load_contacts()?;
             if contacts.is_empty() {
-                println!("Kişi yok. `hop add <ad> <hop2:...>` ile ekle.");
+                println!("Kişi yok. `hop pair` ya da `hop add <ad> <hop2:...>` ile ekle.");
             }
-            for c in contacts {
-                println!("{:<16} {}", c.name, c.identity.peer_id().grouped());
+            let mut unverified = false;
+            for c in &contacts {
+                unverified |= !c.verified;
+                println!(
+                    "{} {:<16} {:<8} {:<20} {}",
+                    if c.verified { "✓" } else { "·" },
+                    c.name,
+                    source_text(c.source),
+                    c.nickname
+                        .as_deref()
+                        .map(|n| format!("@{n}"))
+                        .unwrap_or_default(),
+                    c.peer_id().grouped()
+                );
+            }
+            if unverified {
+                println!();
+                println!(
+                    "· = doğrulanmamış. `hop verify <ad>` ile güvenlik numarasını karşılaştır."
+                );
+            }
+        }
+        Cmd::Verify { name, yes } => verify(&store, &name, yes).await?,
+        Cmd::Remove { name } => {
+            if store.remove_contact(&name)? {
+                println!("'{name}' silindi.");
+            } else {
+                bail!("'{name}' adında kişi yok");
             }
         }
         Cmd::Pair { host, name, bind } => pair(&store, host, name, bind).await?,
@@ -280,6 +316,49 @@ async fn main() -> Result<()> {
             host,
             session,
         } => connect(&store, &name, &host, session).await?,
+    }
+    Ok(())
+}
+
+fn source_text(s: Source) -> &'static str {
+    match s {
+        Source::Pair => "eşleşme",
+        Source::Server => "sunucu",
+        Source::Manual => "elle",
+        Source::Unknown => "eski",
+    }
+}
+
+async fn verify(store: &Store, name: &str, yes: bool) -> Result<()> {
+    let me = store.load_identity()?;
+    let c = store
+        .contact(name)?
+        .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
+    let number = hop_core::identity::safety_number(me.public(), &c.identity);
+    println!("Sen:     {}", me.peer_id().grouped());
+    println!("{name}: {}", c.peer_id().grouped());
+    println!();
+    println!("  Güvenlik numarası:  {number}");
+    println!();
+    println!("{name} de `hop verify` ile kendi ekranında aynı numarayı görmeli.");
+    println!("Telefonda ya da yüz yüze karşılaştırın (bu sohbetin içinden değil).");
+    if c.verified {
+        println!("✓ Bu kişi zaten doğrulanmış.");
+        return Ok(());
+    }
+    let ok = if yes {
+        true
+    } else {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        let answer = prompt(&mut lines, "Numaralar aynı mı? [e/H] ").await?;
+        matches!(answer.as_deref(), Some("e" | "E" | "evet" | "y" | "yes"))
+    };
+    if ok {
+        store.set_verified(name, true)?;
+        println!("✓ '{name}' doğrulanmış olarak işaretlendi.");
+    } else {
+        println!("✗ İşaretlenmedi. Numaralar farklıysa araya biri girmiş olabilir; bu kişiyle");
+        println!("  hassas bir şey paylaşmadan önce başka bir yoldan konuşun.");
     }
     Ok(())
 }
@@ -402,7 +481,8 @@ async fn pair(
             n
         }
         (None, Some(n)) => {
-            store.add_contact(&n, &remote)?;
+            // Kodlar iki ekranda karşılaştırıldı: doğrulanmış sayılır.
+            store.add_contact_with(&n, &remote, Source::Pair, true, None)?;
             println!("✓ Eşleştirildi ve '{n}' olarak kaydedildi.");
             n
         }

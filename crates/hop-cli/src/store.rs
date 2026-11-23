@@ -7,7 +7,21 @@
 //! - **Dosya**: `~/.hop/identity` içinde, yalnızca sahibine okunabilir (0600). Anahtar zinciri
 //!   kullanılamayan ortamlarda (sunucu, oturum D-Bus'ı olmayan sistem) yedek.
 //!
-//! Kişi listesi (`contacts`) gizli değildir; düz dosyada kalır.
+//! Kişi listesi (`contacts`) gizli değildir; düz dosyada kalır. Satır biçimi:
+//!
+//! ```text
+//! <ad> hop2:<kimlik> source=pair|server|manual verified=0|1 [nickname=<nick>]
+//! ```
+//!
+//! Alanları olmayan eski satırlar (`<ad> hop2:…`) kaynağı bilinmeyen, doğrulanmamış kişi
+//! olarak okunur.
+//!
+//! **Anahtar güveni** (`docs/FAZ2-PLAN.md` §4): kişinin kimliği ilk görüldüğünde kaydedilir
+//! (TOFU). Sunucu sonradan aynı nickname için **farklı bir kimlik** gösterirse
+//! [`KeyChanged`] döner ve bağlantı kurulmaz; kullanıcı ancak kişiyi silip yeniden ekleyerek
+//! yeni anahtarı kabul edebilir. Kimlik `peer_id`'ye (imza anahtarına) bağlı olduğundan
+//! sunucu var olan bir `peer_id` için sahte kimlik üretemez; yapabileceği tek şey bir
+//! nickname'i başka bir hesaba yönlendirmektir — tespit edilen de budur.
 
 use std::fs;
 use std::io::Write;
@@ -15,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use hop_core::identity::{Identity, PublicIdentity};
+use hop_core::identity::{Identity, PeerId, PublicIdentity};
 use zeroize::Zeroizing;
 
 /// Anahtar zincirindeki kayıtların servis adı.
@@ -114,10 +128,80 @@ pub struct Store {
     backend: Box<dyn SecretBackend>,
 }
 
-#[derive(Debug, Clone)]
+/// Kişinin nereden geldiği.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `hop pair` (yüz yüze, 6 haneli kod karşılaştırıldı)
+    Pair,
+    /// Sinyal sunucusu (nickname araması / arkadaşlık)
+    Server,
+    /// `hop add` ile elle
+    Manual,
+    /// Eski biçimdeki satır
+    Unknown,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pair => "pair",
+            Self::Server => "server",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "pair" => Self::Pair,
+            "server" => Self::Server,
+            "manual" => Self::Manual,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
     pub name: String,
     pub identity: PublicIdentity,
+    pub source: Source,
+    /// Güvenlik numarası (ya da eşleştirme kodu) karşılaştırıldı mı?
+    pub verified: bool,
+    pub nickname: Option<String>,
+}
+
+impl Contact {
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.peer_id()
+    }
+}
+
+/// Sunucunun gösterdiği kimlik, bu nickname için kaydedilmiş kimlikten farklı.
+// Sunucu komutları (2.9: `hop find`, `hop request`, `hop connect <nick>`) kullanacak.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "⚠ '{name}' kişisinin güvenlik anahtarı değişti! Kayıtlı: {pinned}, sunucunun gösterdiği: \
+     {presented}. Bu, karşı tarafın yeni cihaz kurması da olabilir, araya giren biri de. \
+     Kişiye başka bir yoldan (telefon, yüz yüze) sor; emin olursan `hop remove {name}` ile \
+     silip yeniden ekle ve `hop verify` ile güvenlik numarasını karşılaştır."
+)]
+pub struct KeyChanged {
+    pub name: String,
+    pub pinned: String,
+    pub presented: String,
+}
+
+/// Sunucudan gelen bir kimliğin kişi listesine göre durumu.
+// Sunucu komutları (2.9: `hop find`, `hop request`, `hop connect <nick>`) kullanacak.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trust {
+    /// Kayıtlı kişi, kimlik aynı.
+    Known(Contact),
+    /// Bilinmeyen kişi.
+    Unknown,
 }
 
 impl Store {
@@ -265,31 +349,71 @@ impl Store {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (name, id) = line
-                .split_once(char::is_whitespace)
-                .with_context(|| format!("{}:{}: bozuk satır", path.display(), i + 1))?;
-            out.push(Contact {
+            let ctx = || format!("{}:{}: bozuk satır", path.display(), i + 1);
+            let mut parts = line.split_whitespace();
+            let name = parts.next().with_context(ctx)?;
+            let id = parts.next().with_context(ctx)?;
+            let mut c = Contact {
                 name: name.to_string(),
-                identity: decode_public(id)
-                    .with_context(|| format!("{}:{}", path.display(), i + 1))?,
-            });
+                identity: decode_public(id).with_context(ctx)?,
+                source: Source::Unknown,
+                verified: false,
+                nickname: None,
+            };
+            for kv in parts {
+                match kv.split_once('=') {
+                    Some(("source", v)) => c.source = Source::parse(v),
+                    Some(("verified", v)) => c.verified = v == "1",
+                    Some(("nickname", v)) if !v.is_empty() => c.nickname = Some(v.to_string()),
+                    _ => {} // ileriye uyumluluk: bilinmeyen alan yok sayılır
+                }
+            }
+            out.push(c);
         }
         Ok(out)
     }
 
+    /// Listenin tamamını atomik olarak yazar (geçici dosya + yeniden adlandırma).
+    fn save_contacts(&self, contacts: &[Contact]) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let mut text = String::from("# hop kişi listesi (ad kimlik alanlar)\n");
+        for c in contacts {
+            text.push_str(&format!(
+                "{} {} source={} verified={}",
+                c.name,
+                encode_public(&c.identity),
+                c.source.as_str(),
+                u8::from(c.verified)
+            ));
+            if let Some(n) = &c.nickname {
+                text.push_str(&format!(" nickname={n}"));
+            }
+            text.push('\n');
+        }
+        let tmp = self.dir.join("contacts.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, self.contacts_path())?;
+        Ok(())
+    }
+
+    pub fn contact(&self, name: &str) -> Result<Option<Contact>> {
+        Ok(self.load_contacts()?.into_iter().find(|c| c.name == name))
+    }
+
     /// Bu kimlik kişi listesinde varsa adını döndürür.
     pub fn contact_name_for(&self, identity: &PublicIdentity) -> Result<Option<String>> {
+        let pid = identity.peer_id();
         Ok(self
             .load_contacts()?
             .into_iter()
-            .find(|c| &c.identity == identity)
+            .find(|c| c.peer_id() == pid)
             .map(|c| c.name))
     }
 
     /// Yeni bir kişi adı geçerli ve boş mu?
     pub fn check_new_name(&self, name: &str) -> Result<()> {
-        if name.is_empty() || name.chars().any(char::is_whitespace) {
-            bail!("kişi adı boş olamaz ve boşluk içeremez");
+        if name.is_empty() || name.chars().any(char::is_whitespace) || name.contains('=') {
+            bail!("kişi adı boş olamaz, boşluk ve '=' içeremez");
         }
         if self.load_contacts()?.iter().any(|c| c.name == name) {
             bail!("'{name}' adında bir kişi zaten var");
@@ -297,18 +421,116 @@ impl Store {
         Ok(())
     }
 
+    /// Elle eklenen (doğrulanmamış) kişi.
     pub fn add_contact(&self, name: &str, identity: &PublicIdentity) -> Result<()> {
+        self.add_contact_with(name, identity, Source::Manual, false, None)
+    }
+
+    pub fn add_contact_with(
+        &self,
+        name: &str,
+        identity: &PublicIdentity,
+        source: Source,
+        verified: bool,
+        nickname: Option<&str>,
+    ) -> Result<()> {
         self.check_new_name(name)?;
         if let Some(existing) = self.contact_name_for(identity)? {
             bail!("bu kimlik zaten '{existing}' adıyla kayıtlı");
         }
-        fs::create_dir_all(&self.dir)?;
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(self.contacts_path())?;
-        writeln!(f, "{name} {}", encode_public(identity))?;
-        Ok(())
+        let mut list = self.load_contacts()?;
+        list.push(Contact {
+            name: name.to_string(),
+            identity: identity.clone(),
+            source,
+            verified,
+            nickname: nickname.map(Into::into),
+        });
+        self.save_contacts(&list)
+    }
+
+    /// Kişiyi siler; yoksa `false`.
+    pub fn remove_contact(&self, name: &str) -> Result<bool> {
+        let mut list = self.load_contacts()?;
+        let before = list.len();
+        list.retain(|c| c.name != name);
+        if list.len() == before {
+            return Ok(false);
+        }
+        self.save_contacts(&list)?;
+        Ok(true)
+    }
+
+    pub fn set_verified(&self, name: &str, verified: bool) -> Result<()> {
+        let mut list = self.load_contacts()?;
+        let c = list
+            .iter_mut()
+            .find(|c| c.name == name)
+            .with_context(|| format!("'{name}' adında kişi yok"))?;
+        c.verified = verified;
+        self.save_contacts(&list)
+    }
+
+    // Sunucu komutları (2.9) kullanacak.
+    #[allow(dead_code)]
+    /// Sunucunun bir nickname için gösterdiği kimliği kişi listesiyle karşılaştırır
+    /// (yazmaz). Kimlik doğrulanmış olmalı (`signaling::verify_peer`).
+    pub fn check_server_identity(
+        &self,
+        nickname: &str,
+        identity: &PublicIdentity,
+    ) -> Result<std::result::Result<Trust, KeyChanged>> {
+        let pid = identity.peer_id();
+        let list = self.load_contacts()?;
+        if let Some(c) = list.iter().find(|c| c.peer_id() == pid) {
+            return Ok(Ok(Trust::Known(c.clone())));
+        }
+        if let Some(c) = list
+            .iter()
+            .find(|c| c.nickname.as_deref() == Some(nickname))
+        {
+            return Ok(Err(KeyChanged {
+                name: c.name.clone(),
+                pinned: c.peer_id().grouped(),
+                presented: pid.grouped(),
+            }));
+        }
+        Ok(Ok(Trust::Unknown))
+    }
+
+    // Sunucu komutları (2.9) kullanacak.
+    #[allow(dead_code)]
+    /// Sunucudan gelen kimliği ilk kullanımda sabitler (TOFU). Kayıtlıysa onu döndürür
+    /// (nickname değiştiyse ya da cihaz sertifikası yenilendiyse günceller, doğrulama
+    /// durumu korunur); nickname başka bir kimliğe kayıtlıysa [`KeyChanged`].
+    pub fn pin_server_identity(
+        &self,
+        name: &str,
+        nickname: &str,
+        identity: &PublicIdentity,
+    ) -> Result<std::result::Result<Contact, KeyChanged>> {
+        match self.check_server_identity(nickname, identity)? {
+            Err(changed) => Ok(Err(changed)),
+            Ok(Trust::Known(c)) => {
+                let mut list = self.load_contacts()?;
+                let entry = list
+                    .iter_mut()
+                    .find(|x| x.name == c.name)
+                    .expect("az önce bulundu");
+                // Aynı imza anahtarı, yeni cihaz sertifikası: yalnızca sahibi imzalayabilir.
+                entry.identity = identity.clone();
+                entry.nickname = Some(nickname.to_string());
+                let updated = entry.clone();
+                if updated != c {
+                    self.save_contacts(&list)?;
+                }
+                Ok(Ok(updated))
+            }
+            Ok(Trust::Unknown) => {
+                self.add_contact_with(name, identity, Source::Server, false, Some(nickname))?;
+                Ok(Ok(self.contact(name)?.expect("az önce eklendi")))
+            }
+        }
     }
 }
 
@@ -530,6 +752,129 @@ mod tests {
         assert!(store.check_new_name("").is_err());
         assert!(store.check_new_name("iki kelime").is_err());
         store.check_new_name("veli").unwrap();
+        fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn legacy_contact_lines_still_load() {
+        let store = temp_store("legacy-contacts");
+        let a = Identity::generate(1);
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(
+            store.contacts_path(),
+            format!("# eski\nali {}\n", encode_public(a.public())),
+        )
+        .unwrap();
+        let c = store.contact("ali").unwrap().unwrap();
+        assert_eq!(c.source, Source::Unknown);
+        assert!(!c.verified);
+        // Yeniden yazılınca yeni biçime geçer, bilgi kaybolmaz.
+        store.set_verified("ali", true).unwrap();
+        let text = fs::read_to_string(store.contacts_path()).unwrap();
+        assert!(text.contains("verified=1"), "{text}");
+        assert!(store.contact("ali").unwrap().unwrap().verified);
+        fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn contact_fields_roundtrip_and_remove() {
+        let store = temp_store("fields");
+        let a = Identity::generate(1);
+        let b = Identity::generate(1);
+        store
+            .add_contact_with("ali", a.public(), Source::Pair, true, None)
+            .unwrap();
+        store
+            .add_contact_with("bob", b.public(), Source::Server, false, Some("bobby"))
+            .unwrap();
+        let list = store.load_contacts().unwrap();
+        assert_eq!(list[0].source, Source::Pair);
+        assert!(list[0].verified);
+        assert_eq!(list[1].nickname.as_deref(), Some("bobby"));
+        assert!(!list[1].verified);
+        assert!(store.check_new_name("a=b").is_err());
+        assert!(store.remove_contact("ali").unwrap());
+        assert!(!store.remove_contact("ali").unwrap());
+        assert_eq!(store.load_contacts().unwrap().len(), 1);
+        fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn tofu_pins_and_detects_key_change() {
+        let store = temp_store("tofu");
+        let bob = Identity::generate(1);
+        let mallory = Identity::generate(1);
+
+        // İlk görüş: kaydedilir, doğrulanmamış.
+        assert_eq!(
+            store.check_server_identity("bob", bob.public()).unwrap(),
+            Ok(Trust::Unknown)
+        );
+        let c = store
+            .pin_server_identity("bob", "bob", bob.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.source, Source::Server);
+        assert!(!c.verified);
+        store.set_verified("bob", true).unwrap();
+
+        // Aynı kimlik: tanınır, doğrulama korunur.
+        let again = store
+            .pin_server_identity("baska_ad", "bob", bob.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.name, "bob");
+        assert!(again.verified);
+
+        // Sunucu aynı nickname için başka kimlik gösterir: reddedilir, liste değişmez.
+        let changed = store
+            .pin_server_identity("bob2", "bob", mallory.public())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(changed.name, "bob");
+        assert_eq!(changed.presented, mallory.peer_id().grouped());
+        assert!(changed.to_string().contains("değişti"));
+        assert_eq!(store.load_contacts().unwrap().len(), 1);
+        assert!(store
+            .check_server_identity("bob", mallory.public())
+            .unwrap()
+            .is_err());
+
+        // Bob nickname değiştirdi: aynı kimlik, yeni nickname güncellenir.
+        let renamed = store
+            .pin_server_identity("x", "robert", bob.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed.nickname.as_deref(), Some("robert"));
+        assert!(renamed.verified);
+
+        // Kullanıcı açıkça silerse yeni kimlik kabul edilebilir (doğrulanmamış olarak).
+        store.remove_contact("bob").unwrap();
+        let fresh = store
+            .pin_server_identity("bob", "bob", mallory.public())
+            .unwrap()
+            .unwrap();
+        assert!(!fresh.verified);
+        fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn rotated_device_cert_keeps_trust() {
+        let store = temp_store("rotate");
+        let old = Identity::from_secrets(&[9; 32], &[1; 32], 1);
+        let new = Identity::from_secrets(&[9; 32], &[2; 32], 2);
+        assert_eq!(old.peer_id(), new.peer_id());
+        store
+            .pin_server_identity("bob", "bob", old.public())
+            .unwrap()
+            .unwrap();
+        store.set_verified("bob", true).unwrap();
+        let c = store
+            .pin_server_identity("bob", "bob", new.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(&c.identity, new.public());
+        assert!(c.verified);
         fs::remove_dir_all(store.dir()).unwrap();
     }
 

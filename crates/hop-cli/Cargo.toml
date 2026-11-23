@@ -17,6 +17,7 @@ data-encoding = "2.11.1"
 hop-core.workspace = true
 hop-net.workspace = true
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "time", "io-util", "io-std", "macros", "sync", "signal"] }
+thiserror = "2.0.20"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 zeroize = "1.8"

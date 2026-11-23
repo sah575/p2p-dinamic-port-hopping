@@ -281,6 +281,38 @@ fn hex_prefix(bytes: &[u8]) -> String {
         + ".."
 }
 
+/// Güvenlik numarası basamak sayısı (5'li gruplar).
+pub const SAFETY_NUMBER_DIGITS: usize = 25;
+
+/// İki kimliğin güvenlik numarası (`docs/FAZ2-PLAN.md` §4): iki tarafta aynı görünür,
+/// telefonda ya da yüz yüze karşılaştırılır. Yalnızca imza anahtarlarına bağlıdır;
+/// sıra fark etmez.
+///
+/// `SHA-256("hop/v2 safety number" ‖ küçük sign_pub ‖ büyük sign_pub)`'ın ilk 25 baytı, 5'er
+/// baytlık parçalar halinde `u40 mod 100000` → 25 hane (~83 bit). 12 hane (~40 bit)
+/// planlanmıştı; o boyda bir numara, numarası tutan bir anahtar bulana kadar anahtar üreterek
+/// makul bir donanımla aşılabilir.
+pub fn safety_number(a: &PublicIdentity, b: &PublicIdentity) -> String {
+    let (lo, hi) = if a.sign_pub <= b.sign_pub {
+        (&a.sign_pub, &b.sign_pub)
+    } else {
+        (&b.sign_pub, &a.sign_pub)
+    };
+    let mut h = Sha256::new();
+    h.update(b"hop/v2 safety number");
+    h.update(lo);
+    h.update(hi);
+    let digest = h.finalize();
+    let groups: Vec<String> = digest[..25]
+        .chunks(5)
+        .map(|c| {
+            let v = c.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+            format!("{:05}", v % 100_000)
+        })
+        .collect();
+    groups.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +391,35 @@ mod tests {
         let dbg = format!("{id:?}");
         assert!(dbg.contains(id.peer_id().as_str()));
         assert!(!dbg.contains("signing"));
+    }
+
+    #[test]
+    fn safety_number_symmetric_and_distinct() {
+        let a = Identity::generate(1);
+        let b = Identity::generate(1);
+        let c = Identity::generate(1);
+        let ab = safety_number(a.public(), b.public());
+        assert_eq!(ab, safety_number(b.public(), a.public()));
+        assert_ne!(ab, safety_number(a.public(), c.public()));
+        assert_eq!(ab.len(), SAFETY_NUMBER_DIGITS + 4);
+        assert!(ab
+            .split(' ')
+            .all(|g| g.len() == 5 && g.bytes().all(|d| d.is_ascii_digit())));
+        // Sertifika (noise anahtarı) yenilense de numara değişmez.
+        let b2 = Identity::from_secrets(&[5; 32], &[6; 32], 1);
+        let b3 = Identity::from_secrets(&[5; 32], &[7; 32], 2);
+        assert_eq!(
+            safety_number(a.public(), b2.public()),
+            safety_number(a.public(), b3.public())
+        );
+    }
+
+    #[test]
+    fn safety_number_vector() {
+        // Sabit girdi, sabit çıktı: biçim ve türetme değişirse iki sürüm uyuşmaz.
+        let a = Identity::from_secrets(&[1; 32], &[2; 32], 1);
+        let b = Identity::from_secrets(&[3; 32], &[4; 32], 1);
+        let n = safety_number(a.public(), b.public());
+        assert_eq!(n, "08465 33741 64257 73563 69891");
     }
 }

@@ -59,6 +59,8 @@ Gizli anahtarlar varsayılan olarak işletim sisteminin anahtar zincirinde (macO
 
 Alternatif olarak kimlik metinleri elle de eklenebilir (`hop id` çıktısındaki `hop2:...` metni): `./target/release/hop add ali hop2:....`
 
+Elle (ya da ileride sunucudan) eklenen kişiler **doğrulanmamış** başlar. İki taraf da `hop verify <ad>` çalıştırıp ekrandaki 25 haneli güvenlik numarasını telefonda ya da yüz yüze karşılaştırmalı; aynıysa onaylanır. `hop contacts` doğrulanmış kişileri ✓ ile gösterir. `hop pair` ile eklenenler zaten doğrulanmıştır.
+
 Bir taraf dinler, diğeri bağlanır:
 
 ```bash
