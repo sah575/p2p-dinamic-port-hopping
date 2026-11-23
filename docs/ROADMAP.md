@@ -10,7 +10,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 
 | Faz | Kapsam | Durum |
 |---|---|---|
-| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟡 Çekirdek bitti, LAN'da UDP/TCP/AUTO ve acil durum iki gerçek makinede doğrulandı; config değişikliği ve küçük işler kaldı |
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟢 LAN'daki tüm protokol özellikleri iki gerçek makinede doğrulandı; kalanlar: saat düzeltmesi, `hop pair`, yeniden el sıkışma, benchmark, fuzzing, anahtar zinciri |
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
@@ -38,6 +38,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 14 | TCP taşıma (doğrudan yol), geç hop, düzgün TCP kapanışı | §11.1, §10.2 | `--mode tcp`; lider dinler; Mac ↔ Linux 5 hop doğrulandı; 60 ardışık e2e çalıştırma hatasız |
 | 15 | AUTO kararı: ölçüm penceresi, lider duyurusu, yansıtma, süre aşımında UDP | §11 | `hop-core/src/auto.rs`; simülasyonda anlaşma/süre aşımı/tıkanıklık testleri; Mac ↔ Linux 9 adımda iki taraf aynı |
 | 16 | Koordineli acil durum geçişi (LAN): pasif acil port, benimseme, seviye 2 | §12 | Simülasyonda iki yönlü/tek yönlü engel ve seviye 2; Mac ↔ Linux gerçek ağda engellenen adımlarda mesaj kaybı yok |
+| 17 | Çalışırken config değişikliği (`/mode`, `/set port-range`) | §13 | Öneri/kabul, etkin adımda iki tarafta aynı anda uygulama, geç kabulde yakalama; Mac ↔ Linux'ta port aralığı ve UDP → TCP canlı değişti |
 
 ## 🔵 Devam ediyor
 
@@ -47,7 +48,6 @@ _(şu an yok)_
 
 | # | Görev | Spec | Bitti sayılması için |
 |---|---|---|---|
-| 17 | Çalışırken config değişikliği (`/mode`, `/set port-range`) | §13 | Öneri/kabul + config_id ile ayrışma koruması |
 | 18 | PING/PONG ile sürekli saat düzeltmesi | §7 | Uzun oturumda saat kayması toleransı aşmaz |
 | 19 | `hop pair`: XX + SAS ile eşleştirme | §4.2 | Kimlik metni elle kopyalanmadan eşleşme |
 | 20 | Oturum süresi dolunca otomatik yeniden el sıkışma | §6.3 | 1 saat sonra kesintisiz yeni oturum |

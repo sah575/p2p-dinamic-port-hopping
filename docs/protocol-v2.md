@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.9 — §4, §6, §8, §9, §11, §12 (LAN), kontrol mesajları, LAN modu (UDP + TCP + AUTO) uygulandı |
+| **Durum** | Taslak 1.0 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -442,11 +442,17 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 **Test benzetimi:** `HOP_DEBUG_BLOCK_STEPS=3,4` ortam değişkeni, sürücünün bu adımların **ana** yoluna gelen paketleri düşürmesini sağlar (güvenlik duvarı engeli benzetimi, root gerektirmez). Bir tarafta verilirse tek yönlü, iki tarafta verilirse iki yönlü engel olur.
 
 ## 13. Çalışırken konfigürasyon değişikliği
-- Sadece `mode` ve `port_min/max` değiştirilebilir. `interval` değişikliği yeni oturum gerektirir (v2.0).
-- Akış: öneren taraf `CONFIG_PROPOSE { config_id, effective_step ≥ n+3, değişiklikler }` gönderir → karşı taraf doğrular → `CONFIG_ACCEPT { config_id, kabul, sebep }`.
-- Öneren, değişikliği **sadece** `CONFIG_ACCEPT`'i `start(effective_step) − L`'den önce alırsa uygular. Kabul eden, kabul ettiği an uygulamayı planlar.
-- **Ayrışma koruması:** Her `HOP_ANNOUNCE` aktif `config_id`'yi taşır. Değerler farklıysa iki tarafın da bildiği config'ler arasından **en yüksek id** seçilir. Öneren, önerdiği config'i bildiği için kabul edene uyar.
+- Sadece `mode` ve `port_min/max` değiştirilebilir. `interval` değişikliği yeni oturum gerektirir (v2.0). CLI'da `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` komutlarıyla yapılır.
+- Aynı anda en fazla **bir** bekleyen değişiklik olabilir (iki tarafta toplam).
+- **Akış:**
+  1. Öneren `CONFIG_PROPOSE { config_id, effective_step = n+3, değişiklikler }` gönderir (`n` mevcut adım).
+  2. Karşı taraf doğrular ve `CONFIG_ACCEPT { config_id, kabul, sebep }` ile cevap verir. Kabul ettiyse `effective_step`'ten itibaren uygular.
+  3. Değişiklikler, etkin adım **hazırlanırken** (`start(e) − L`), portlar ve taşıma kararı hesaplanmadan önce uygulanır. Böylece iki taraf aynı adımdan itibaren yeni aralıkta ve modda çalışır. Acil portları da yeni aralıktan hesaplanır.
+- **Red sebepleri** (`sebep`): 1 etkin adım uygun değil (karşı tarafta zaten hazırlanmış ya da 100 adımdan uzak), 2 desteklenmiyor (ör. doğrudan TCP yok), 3 meşgul (bekleyen başka değişiklik var). Yerel olarak 4 = kabul zamanında gelmedi.
+- **Öneren** değişikliği **sadece** `CONFIG_ACCEPT`'i etkin adımı hazırlamadan önce aldıysa uygular; aksi halde öneriyi bırakır.
+- **Geç kabulde yakalama (ayrışmanın kapanması):** Kabul, öneren etkin adımı hazırladıktan sonra gelirse iki taraf geçici olarak ayrışır (kabul eden yeni, öneren eski ayarla). Öneren geç gelen kabulü görünce değişikliği **bir sonraki hazırladığı adımda** uygular. Arada kalan en fazla 1–2 adımda ana ve acil portlar uyuşmayabilir; trafik ARQ ile bekletilir, yakalama sonrası iletilir. Bu durum ancak kontrol kanalı yaklaşık bir adım süresi kadar kesikse oluşur.
 - `config_id`'ler iki taraf arasında çakışmasın diye öneren peer indeksini içerir: `id = sayaç × 2 + indeks`.
+- *İleride:* `HOP_ANNOUNCE.config_id` (şu an 0) ile her adımda iki tarafın etkin config'inin karşılaştırılması ve ayrışmanın daha erken tespiti.
 
 ## 14. Güvenlik özellikleri ve sınırlar
 

@@ -13,10 +13,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hop_core::control::Transport;
+use hop_core::control::{ConfigChanges, Transport};
 use hop_core::packet::{tcp_frame, TcpDeframer};
 use hop_core::session::{
-    CloseReason, Output, PathId, PathKind, Session, Slot, Status, CHANNEL_CHAT,
+    CloseReason, ConfigEvent, Output, PathId, PathKind, ProposeError, Session, Slot, Status,
+    CHANNEL_CHAT,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
@@ -35,6 +36,11 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum Command {
     Send(Vec<u8>),
     Status(oneshot::Sender<Status>),
+    /// Çalışırken config değişikliği öner; cevap: (kimlik, etkin adım).
+    ProposeConfig(
+        ConfigChanges,
+        oneshot::Sender<Result<(u32, u64), ProposeError>>,
+    ),
     Close,
 }
 
@@ -55,6 +61,7 @@ pub enum Event {
         level: u8,
         initiated_by_us: bool,
     },
+    Config(ConfigEvent),
     Closed(CloseReason),
 }
 
@@ -268,6 +275,9 @@ async fn run(
                         })
                         .await;
                 }
+                Output::Config(ev) => {
+                    let _ = events.send(Event::Config(ev)).await;
+                }
                 Output::Control(msg) => {
                     tracing::debug!(?msg, "kontrol mesajı (henüz işlenmiyor)");
                 }
@@ -319,6 +329,9 @@ async fn run(
                 }
                 Some(Command::Status(reply)) => {
                     let _ = reply.send(session.status(clock.now_ms()));
+                }
+                Some(Command::ProposeConfig(changes, reply)) => {
+                    let _ = reply.send(session.propose_config(changes, clock.now_ms()));
                 }
                 Some(Command::Close) => session.close(clock.now_ms()),
                 None => {

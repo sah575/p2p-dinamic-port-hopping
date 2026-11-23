@@ -24,6 +24,12 @@
 //! geçiş sorunu yok). Sessizlik sürerse seviye 2 denenir. Acil yollar her zaman UDP'dir;
 //! sonraki adım normal ana yolla başlar.
 //!
+//! **Çalışırken config değişikliği** (§13): `mode` ve `port_range` öneri/kabul ile
+//! değişir. Öneren `CONFIG_PROPOSE { effective_step = n+3 }` gönderir; karşı taraf
+//! doğrulayıp `CONFIG_ACCEPT` ile cevap verir ve o adımdan itibaren uygular. Öneren,
+//! kabulü adım hazırlanmadan önce aldıysa aynı adımda uygular; geç aldıysa bir sonraki
+//! hazırladığı adımda uygular (kısa ayrışma; acil durum ve ARQ toparlar).
+//!
 //! Karşı tarafın o adımdaki gerçek adresi doğrulanmış paketlerin kaynağından öğrenilir
 //! (peer-reflexive, §10.2); bu sayede bind yedeği (`attempt` 1..3) de çalışır.
 
@@ -34,7 +40,7 @@ use crate::arq::{ArqError, ArqReceiver, ArqSender};
 use crate::auto::{self, LinkMonitor, NetState};
 use crate::config::Mode;
 use crate::config::{SessionParams, GRACE_MS};
-use crate::control::{ControlError, ControlMsg, PathStats, Transport};
+use crate::control::{ConfigChanges, ControlError, ControlMsg, PathStats, Transport};
 use crate::frame::{Frame, ACK_LEN};
 use crate::keys::{KeyChain, SessionSecret, StepKeys};
 use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
@@ -144,8 +150,102 @@ pub enum Output {
     },
     /// Oturum bitti; başka çıktı gelmeyecek.
     Closed(CloseReason),
+    /// Çalışırken config değişikliğiyle ilgili olay (§13).
+    Config(ConfigEvent),
     /// Oturumun kendisinin işlemediği bir kontrol mesajı (§8.2 kanal 0).
     Control(ControlMsg),
+}
+
+/// Config değişikliği olayları.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigEvent {
+    /// Karşı taraf önerimizi kabul etti; `effective_step`'te uygulanacak.
+    Accepted { id: u32, effective_step: u64 },
+    /// Önerimiz reddedildi ya da zamanında kabul edilmedi.
+    Rejected { id: u32, reason: RejectReason },
+    /// Karşı tarafın önerisini kabul ettik.
+    PeerProposed {
+        id: u32,
+        effective_step: u64,
+        changes: ConfigChanges,
+    },
+    /// Değişiklik bu adımdan itibaren yürürlükte.
+    Applied {
+        id: u32,
+        step: u64,
+        changes: ConfigChanges,
+    },
+}
+
+/// Bir config önerisinin reddedilme sebebi (`CONFIG_ACCEPT.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    /// Etkin adım çok yakın (hazırlanmış) ya da çok uzak.
+    BadStep,
+    /// İstenen değişiklik desteklenmiyor (ör. TCP mümkün değil).
+    Unsupported,
+    /// Zaten bekleyen bir değişiklik var.
+    Busy,
+    /// Kabul, adım hazırlanana kadar gelmedi (yerel karar).
+    Timeout,
+    /// Bilinmeyen sebep kodu.
+    Other(u8),
+}
+
+impl RejectReason {
+    fn to_u8(self) -> u8 {
+        match self {
+            RejectReason::BadStep => 1,
+            RejectReason::Unsupported => 2,
+            RejectReason::Busy => 3,
+            RejectReason::Timeout => 4,
+            RejectReason::Other(v) => v,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => RejectReason::BadStep,
+            2 => RejectReason::Unsupported,
+            3 => RejectReason::Busy,
+            4 => RejectReason::Timeout,
+            other => RejectReason::Other(other),
+        }
+    }
+}
+
+/// Config önerisi yapılamadı.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ProposeError {
+    #[error("değişiklik boş")]
+    Empty,
+    #[error("zaten bekleyen bir config değişikliği var")]
+    Busy,
+    #[error("TCP modu bu bağlantıda kullanılamıyor")]
+    Unsupported,
+    #[error("kontrol kanalı dolu")]
+    QueueFull,
+}
+
+/// Önerilen config bu kadar adım sonra yürürlüğe girer (§13: ≥ n+3).
+pub const CONFIG_LEAD_STEPS: u64 = 3;
+/// Bundan uzak etkin adımlar reddedilir.
+const MAX_CONFIG_AHEAD_STEPS: u64 = 100;
+
+#[derive(Debug, Clone, Copy)]
+enum ConfigRole {
+    /// Biz önerdik; `accepted`: karşı taraf kabul etti.
+    Proposer { accepted: bool },
+    /// Karşı taraf önerdi, biz kabul ettik.
+    Acceptor,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingConfig {
+    id: u32,
+    effective_step: u64,
+    changes: ConfigChanges,
+    role: ConfigRole,
 }
 
 /// Bir yolun türü.
@@ -186,6 +286,11 @@ pub struct Status {
     pub net_state: NetState,
     /// Mevcut adımın acil durum seviyesi (0 = normal).
     pub emergency_level: u8,
+    /// Yürürlükteki taşıma modu ve port aralığı.
+    pub mode: Mode,
+    pub port_range: crate::schedule::PortRange,
+    /// Bekleyen config değişikliğinin etkin adımı.
+    pub pending_config_step: Option<u64>,
 }
 
 /// Bir acil durum yolu.
@@ -309,6 +414,13 @@ pub struct Session {
     negotiation: Option<Negotiation>,
     /// İki taraf da doğrudan TCP kullanabiliyor mu (AUTO'da TCP seçilebilir mi)?
     tcp_allowed: bool,
+    /// Bekleyen config değişikliği (§13); aynı anda en fazla bir tane.
+    pending_config: Option<PendingConfig>,
+    /// Kabulü zamanında gelmediği için bırakılan önerimiz (geç kabulde yakalama).
+    abandoned_config: Option<PendingConfig>,
+    /// Geç gelen kabul: bir sonraki hazırlanan adımda uygulanacak.
+    late_config: Option<PendingConfig>,
+    config_counter: u32,
     last_sent_ms: u64,
     last_recv_ms: u64,
     silent: bool,
@@ -356,6 +468,10 @@ impl Session {
             monitor: LinkMonitor::default(),
             negotiation: None,
             tcp_allowed: false,
+            pending_config: None,
+            abandoned_config: None,
+            late_config: None,
+            config_counter: 0,
             last_sent_ms: now_ms,
             last_recv_ms: now_ms,
             silent: false,
@@ -502,6 +618,163 @@ impl Session {
         self.arq_tx.send_message(CHANNEL_CONTROL, &bytes)?;
         self.flush(now_ms);
         Ok(())
+    }
+
+    /// Çalışırken config değişikliği önerir (§13). Döner: (öneri kimliği, etkin adım).
+    pub fn propose_config(
+        &mut self,
+        changes: ConfigChanges,
+        now_ms: u64,
+    ) -> Result<(u32, u64), ProposeError> {
+        if changes.is_empty() {
+            return Err(ProposeError::Empty);
+        }
+        if self.pending_config.is_some() {
+            return Err(ProposeError::Busy);
+        }
+        if changes.mode == Some(Mode::Tcp) && !self.tcp_allowed {
+            return Err(ProposeError::Unsupported);
+        }
+        self.config_counter += 1;
+        // Kimlikler iki taraf arasında çakışmasın: sayaç × 2 + indeks.
+        let id = self.config_counter * 2 + u32::from(self.local.as_u8());
+        let effective_step = self.current.step + CONFIG_LEAD_STEPS;
+        let msg = ControlMsg::ConfigPropose {
+            config_id: id,
+            effective_step,
+            changes,
+        };
+        let bytes = msg.encode().map_err(|_| ProposeError::Empty)?;
+        self.arq_tx
+            .send_message(CHANNEL_CONTROL, &bytes)
+            .map_err(|_| ProposeError::QueueFull)?;
+        self.pending_config = Some(PendingConfig {
+            id,
+            effective_step,
+            changes,
+            role: ConfigRole::Proposer { accepted: false },
+        });
+        self.flush(now_ms);
+        Ok((id, effective_step))
+    }
+
+    fn send_config_accept(&mut self, id: u32, accepted: bool, reason: u8) {
+        let msg = ControlMsg::ConfigAccept {
+            config_id: id,
+            accepted,
+            reason,
+        };
+        if let Ok(bytes) = msg.encode() {
+            let _ = self.arq_tx.send_message(CHANNEL_CONTROL, &bytes);
+        }
+    }
+
+    /// Karşıdan gelen CONFIG_PROPOSE.
+    fn on_config_propose(&mut self, id: u32, effective_step: u64, changes: ConfigChanges) {
+        // Etkin adım henüz hazırlanmamış olmalı (hazırlanan en ileri adım: next ya da current).
+        let prepared = self.next.as_ref().map_or(self.current.step, |n| n.step);
+        let reject = if self.pending_config.is_some() {
+            Some(RejectReason::Busy)
+        } else if effective_step <= prepared
+            || effective_step > self.current.step + MAX_CONFIG_AHEAD_STEPS
+        {
+            Some(RejectReason::BadStep)
+        } else if changes.mode == Some(Mode::Tcp) && !self.tcp_allowed {
+            Some(RejectReason::Unsupported)
+        } else {
+            None
+        };
+        match reject {
+            Some(r) => self.send_config_accept(id, false, r.to_u8()),
+            None => {
+                self.send_config_accept(id, true, 0);
+                self.pending_config = Some(PendingConfig {
+                    id,
+                    effective_step,
+                    changes,
+                    role: ConfigRole::Acceptor,
+                });
+                self.outputs
+                    .push_back(Output::Config(ConfigEvent::PeerProposed {
+                        id,
+                        effective_step,
+                        changes,
+                    }));
+            }
+        }
+    }
+
+    /// Karşıdan gelen CONFIG_ACCEPT.
+    fn on_config_accept(&mut self, id: u32, accepted: bool, reason: u8) {
+        if let Some(p) = self.pending_config.as_mut() {
+            if p.id == id {
+                if let ConfigRole::Proposer { accepted: done } = &mut p.role {
+                    if accepted {
+                        *done = true;
+                        let effective_step = p.effective_step;
+                        self.outputs
+                            .push_back(Output::Config(ConfigEvent::Accepted {
+                                id,
+                                effective_step,
+                            }));
+                    } else {
+                        self.pending_config = None;
+                        self.outputs
+                            .push_back(Output::Config(ConfigEvent::Rejected {
+                                id,
+                                reason: RejectReason::from_u8(reason),
+                            }));
+                    }
+                }
+                return;
+            }
+        }
+        // Geç kabul: önerimizi bırakmıştık ama karşı taraf onu uyguluyor. Ayrışmayı
+        // kapatmak için bir sonraki hazırlanan adımda biz de uygularız.
+        if accepted {
+            if let Some(a) = self.abandoned_config.take().filter(|a| a.id == id) {
+                self.late_config = Some(a);
+            }
+        }
+    }
+
+    /// Hazırlanan `step` için yürürlüğe giren config değişikliklerini uygular.
+    fn apply_config_for(&mut self, step: u64) {
+        if let Some(late) = self.late_config.take() {
+            self.apply_changes(late.id, step, late.changes);
+        }
+        let Some(p) = self.pending_config else {
+            return;
+        };
+        if step < p.effective_step {
+            return;
+        }
+        self.pending_config = None;
+        match p.role {
+            ConfigRole::Acceptor | ConfigRole::Proposer { accepted: true } => {
+                self.apply_changes(p.id, step, p.changes);
+            }
+            ConfigRole::Proposer { accepted: false } => {
+                // Kabul zamanında gelmedi: değiştirmiyoruz (§13).
+                self.abandoned_config = Some(p);
+                self.outputs
+                    .push_back(Output::Config(ConfigEvent::Rejected {
+                        id: p.id,
+                        reason: RejectReason::Timeout,
+                    }));
+            }
+        }
+    }
+
+    fn apply_changes(&mut self, id: u32, step: u64, changes: ConfigChanges) {
+        if let Some(m) = changes.mode {
+            self.params.mode = m;
+        }
+        if let Some(r) = changes.port_range {
+            self.params.port_range = r;
+        }
+        self.outputs
+            .push_back(Output::Config(ConfigEvent::Applied { id, step, changes }));
     }
 
     /// Uygulamadan gelen mesajı güvenilir kanala koyar ve gönderir.
@@ -667,6 +940,16 @@ impl Session {
                 Ok(ControlMsg::HopAnnounce { step, proto, .. }) => {
                     self.on_hop_announce(step, proto);
                 }
+                Ok(ControlMsg::ConfigPropose {
+                    config_id,
+                    effective_step,
+                    changes,
+                }) => self.on_config_propose(config_id, effective_step, changes),
+                Ok(ControlMsg::ConfigAccept {
+                    config_id,
+                    accepted,
+                    reason,
+                }) => self.on_config_accept(config_id, accepted, reason),
                 Ok(other) => self.outputs.push_back(Output::Control(other)),
                 // İleriye uyumluluk: bilinmeyen kontrol mesajı yok sayılır.
                 Err(ControlError::UnknownType(_)) => {}
@@ -793,6 +1076,8 @@ impl Session {
             self.close_with(CloseReason::Expired);
             return false;
         }
+        // Bu adımdan itibaren geçerli config değişiklikleri (§13) portlardan önce uygulanır.
+        self.apply_config_for(step);
         let keys = self.chain.keys();
         self.next = Some(StepState::new(
             &keys,
@@ -1078,6 +1363,9 @@ impl Session {
             peer_stats: self.peer_stats,
             net_state: self.monitor.state(self.arq_tx.rtt().srtt_ms()),
             emergency_level: self.current.active_level,
+            mode: self.params.mode,
+            port_range: self.params.port_range,
+            pending_config_step: self.pending_config.map(|p| p.effective_step),
         }
     }
 }
@@ -1115,6 +1403,9 @@ mod tests {
         blocked: Vec<u16>,
         /// (A mı, adım, seviye, biz mi başlattık)
         emergencies: Vec<(bool, u64, u8, bool)>,
+        configs: Vec<(bool, ConfigEvent)>,
+        /// B'den A'ya giden her şey düşer.
+        drop_to_a: bool,
         a_msgs: Vec<Vec<u8>>,
         b_msgs: Vec<Vec<u8>>,
         a_steps: Vec<u64>,
@@ -1155,6 +1446,8 @@ mod tests {
                 transports: Vec::new(),
                 blocked: Vec::new(),
                 emergencies: Vec::new(),
+                configs: Vec::new(),
+                drop_to_a: false,
             };
             n.pump();
             n
@@ -1182,7 +1475,9 @@ mod tests {
                         Output::Transmit { path, to, packet } => {
                             let from_ip = if is_a { A_IP } else { B_IP };
                             let from_port = socks.iter().find(|(p, _)| *p == path).unwrap().1;
-                            if !self.drop_all && !self.blocked.contains(&to.port()) {
+                            let to_a_dropped = self.drop_to_a && !is_a;
+                            if !self.drop_all && !to_a_dropped && !self.blocked.contains(&to.port())
+                            {
                                 // Alıcı, hedef portu dinleyen soketin adımına teslim eder.
                                 self.wire.push((
                                     self.now + self.delay,
@@ -1216,6 +1511,7 @@ mod tests {
                         } => self.emergencies.push((is_a, step, level, initiated_by_us)),
                         Output::Closed(r) => self.closed.push((is_a, r)),
                         Output::Control(m) => self.controls.push((is_a, m)),
+                        Output::Config(e) => self.configs.push((is_a, e)),
                     }
                 }
             }
@@ -1353,10 +1649,11 @@ mod tests {
     fn other_control_messages_surface_as_output() {
         let mut n = Net::new();
         n.run_until(600);
-        let msg = ControlMsg::ConfigAccept {
-            config_id: 1,
-            accepted: true,
-            reason: 0,
+        // EMERGENCY (sinyal kanalı mesajı, WAN) LAN oturumunda işlenmez, dışarı verilir.
+        let msg = ControlMsg::Emergency {
+            step: 0,
+            level: 1,
+            candidates: vec![],
         };
         n.a.send_control(&msg, n.now).unwrap();
         n.pump();
@@ -1756,6 +2053,191 @@ mod tests {
         assert_eq!(n.b_msgs, vec![b"seviye iki".to_vec()]);
         assert_eq!(n.a.status(n.now).emergency_level, 2);
         assert_eq!(n.b.status(n.now).emergency_level, 2);
+        assert!(n.closed.is_empty());
+    }
+
+    fn applied(n: &Net, a: bool) -> Vec<(u32, u64)> {
+        n.configs
+            .iter()
+            .filter(|c| c.0 == a)
+            .filter_map(|c| match c.1 {
+                ConfigEvent::Applied { id, step, .. } => Some((id, step)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Port aralığı değişikliği iki tarafta aynı adımda uygulanır; sonra portlar yeni
+    /// aralıkta ve trafik akmaya devam eder.
+    #[test]
+    fn config_port_range_change_applies_on_both_sides() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        let range = crate::schedule::PortRange::new(40_000, 40_999).unwrap();
+        let (id, eff) =
+            n.a.propose_config(
+                ConfigChanges {
+                    mode: None,
+                    port_range: Some(range),
+                },
+                n.now,
+            )
+            .unwrap();
+        assert_eq!(eff, 3);
+        assert_eq!(id % 2, 0); // A'nın kimlikleri çift
+        n.pump();
+        n.run_until(1_200);
+        assert!(n.configs.contains(&(
+            true,
+            ConfigEvent::Accepted {
+                id,
+                effective_step: 3
+            }
+        )));
+        assert!(matches!(
+            n.configs.iter().find(|c| !c.0).unwrap().1,
+            ConfigEvent::PeerProposed {
+                effective_step: 3,
+                ..
+            }
+        ));
+        n.run_until(7_000);
+        assert_eq!(applied(&n, true), vec![(id, 3)]);
+        assert_eq!(applied(&n, false), vec![(id, 3)]);
+        for s in [&n.a, &n.b] {
+            let st = s.status(n.now);
+            assert_eq!(st.step, 3);
+            assert_eq!(st.port_range, range);
+            assert!((40_000..=40_999).contains(&st.local_port.unwrap()));
+            assert_eq!(st.pending_config_step, None);
+        }
+        n.a.send_message(CHANNEL_CHAT, b"yeni aralik", n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(7_300);
+        assert_eq!(n.b_msgs, vec![b"yeni aralik".to_vec()]);
+        assert!(n.emergencies.is_empty());
+    }
+
+    #[test]
+    fn config_mode_change_to_tcp() {
+        let mut n = Net::with(params(), true, 5);
+        n.run_until(1_000);
+        n.b.propose_config(
+            ConfigChanges {
+                mode: Some(Mode::Tcp),
+                port_range: None,
+            },
+            n.now,
+        )
+        .unwrap();
+        n.pump();
+        n.run_until(9_000);
+        let a = side(&n, true);
+        assert_eq!(a, side(&n, false));
+        assert!(a
+            .iter()
+            .filter(|(s, _)| *s < 3)
+            .all(|(_, t)| *t == Transport::Udp));
+        assert!(a
+            .iter()
+            .filter(|(s, _)| *s >= 3)
+            .all(|(_, t)| *t == Transport::Tcp));
+        assert_eq!(n.a.status(n.now).mode, Mode::Tcp);
+    }
+
+    #[test]
+    fn config_rejections() {
+        // Karşı taraf TCP desteklemiyor.
+        let mut n = Net::new();
+        n.a.set_tcp_allowed(true);
+        n.run_until(1_000);
+        let (id, _) =
+            n.a.propose_config(
+                ConfigChanges {
+                    mode: Some(Mode::Tcp),
+                    port_range: None,
+                },
+                n.now,
+            )
+            .unwrap();
+        n.pump();
+        n.run_until(8_000);
+        assert!(n.configs.contains(&(
+            true,
+            ConfigEvent::Rejected {
+                id,
+                reason: RejectReason::Unsupported
+            }
+        )));
+        assert!(applied(&n, true).is_empty() && applied(&n, false).is_empty());
+        assert_eq!(n.a.status(n.now).mode, Mode::Udp);
+
+        // Bekleyen öneri varken ikincisi yapılamaz; boş öneri yapılamaz.
+        let mut n = Net::new();
+        n.run_until(1_000);
+        let range = ConfigChanges {
+            mode: None,
+            port_range: Some(crate::schedule::PortRange::new(30_000, 31_000).unwrap()),
+        };
+        n.a.propose_config(range, n.now).unwrap();
+        assert_eq!(n.a.propose_config(range, n.now), Err(ProposeError::Busy));
+        assert_eq!(
+            n.b.propose_config(ConfigChanges::default(), n.now),
+            Err(ProposeError::Empty)
+        );
+        // Çapraz öneri: B'nin önerisi A'nın bekleyeni yüzünden reddedilir.
+        let (bid, _) = n.b.propose_config(range, n.now).unwrap();
+        n.pump();
+        n.run_until(1_500);
+        assert!(n.configs.contains(&(
+            false,
+            ConfigEvent::Rejected {
+                id: bid,
+                reason: RejectReason::Busy
+            }
+        )));
+    }
+
+    /// Kabul öneren tarafa geç ulaşırsa öneren değişikliği bırakır, karşı taraf
+    /// uygular; geç kabul gelince öneren de bir sonraki adımda uygular ve iki taraf
+    /// yeniden aynı aralıkta buluşur.
+    #[test]
+    fn config_late_accept_converges() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        let range = crate::schedule::PortRange::new(40_000, 40_999).unwrap();
+        // Öneri B'ye ulaşsın ama B'nin kabulü A'ya gitmesin.
+        n.a.propose_config(
+            ConfigChanges {
+                mode: None,
+                port_range: Some(range),
+            },
+            n.now,
+        )
+        .unwrap();
+        // B → A yönü kesik: öneri B'ye ulaşır, kabul A'ya gidemez.
+        n.drop_to_a = true;
+        n.pump();
+        // Adım 3'ün hazırlanması (4500) geçene kadar kesik kalsın.
+        n.run_until(4_700);
+        n.drop_to_a = false;
+        n.run_until(14_000);
+        assert!(n.configs.iter().any(|c| c.0
+            && matches!(
+                c.1,
+                ConfigEvent::Rejected {
+                    reason: RejectReason::Timeout,
+                    ..
+                }
+            )));
+        // Sonunda iki taraf da yeni aralıkta ve konuşabiliyor.
+        assert_eq!(n.a.status(n.now).port_range, range);
+        assert_eq!(n.b.status(n.now).port_range, range);
+        n.a.send_message(CHANNEL_CHAT, b"bulustuk", n.now).unwrap();
+        n.pump();
+        n.run_until(16_000);
+        assert_eq!(n.b_msgs, vec![b"bulustuk".to_vec()]);
         assert!(n.closed.is_empty());
     }
 

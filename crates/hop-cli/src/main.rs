@@ -18,9 +18,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use hop_core::config::{Mode, SessionParams};
+use hop_core::control::ConfigChanges;
 use hop_core::handshake::{Capabilities, LocalHello};
 use hop_core::identity::{Identity, PublicIdentity};
-use hop_core::session::{CloseReason, Session};
+use hop_core::schedule::PortRange;
+use hop_core::session::{CloseReason, ConfigEvent, RejectReason, Session};
 use hop_net::driver::{self, Command, Event, SessionHandle};
 use hop_net::lan::{self, LanError, LanListener, DEFAULT_DISCOVERY_PORT};
 use hop_net::MonoClock;
@@ -261,7 +263,7 @@ async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Res
         Mode::Tcp => "TCP",
     };
     println!(
-        "Bağlandı: {peer_name} ({}) · {mode} · her {} sn'de port değişir · /status, /quit",
+        "Bağlandı: {peer_name} ({}) · {mode} · her {} sn'de port değişir · /help",
         e.remote_peer_id.grouped(),
         e.params.interval_ms / 1000
     );
@@ -279,6 +281,68 @@ async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Res
     chat_loop(&mut handle, &peer_name).await
 }
 
+fn print_help() {
+    println!("  Komutlar:");
+    println!("    /status                 anlık adım, port, RTT, ağ durumu");
+    println!("    /mode auto|udp|tcp      taşıma modunu iki tarafta değiştir");
+    println!("    /set port-range MIN-MAX port aralığını iki tarafta değiştir (örn. 40000-45000)");
+    println!("    /quit                   çıkış");
+}
+
+/// `/mode ...` ve `/set port-range ...` komutlarını ayrıştırır.
+fn parse_config_command(cmd: &str) -> std::result::Result<ConfigChanges, String> {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.as_slice() {
+        ["/mode", m] => {
+            let mode = match m.to_ascii_lowercase().as_str() {
+                "auto" => Mode::Auto,
+                "udp" => Mode::Udp,
+                "tcp" => Mode::Tcp,
+                _ => return Err("Kullanım: /mode auto|udp|tcp".into()),
+            };
+            Ok(ConfigChanges {
+                mode: Some(mode),
+                port_range: None,
+            })
+        }
+        ["/set", "port-range", r] => {
+            let usage = "Kullanım: /set port-range MIN-MAX (1024 ≤ MIN ≤ MAX ≤ 65535)";
+            let (a, b) = r.split_once('-').ok_or(usage)?;
+            let (a, b) = (
+                a.parse::<u16>().map_err(|_| usage)?,
+                b.parse::<u16>().map_err(|_| usage)?,
+            );
+            let range = PortRange::new(a, b).map_err(|e| e.to_string())?;
+            Ok(ConfigChanges {
+                mode: None,
+                port_range: Some(range),
+            })
+        }
+        _ => Err("Bilinmeyen komut. /help yazın.".into()),
+    }
+}
+
+fn changes_text(c: &ConfigChanges) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = c.mode {
+        parts.push(format!("mod {m:?}"));
+    }
+    if let Some(r) = c.port_range {
+        parts.push(format!("port aralığı {}-{}", r.min(), r.max()));
+    }
+    parts.join(", ")
+}
+
+fn reject_text(r: RejectReason) -> &'static str {
+    match r {
+        RejectReason::BadStep => "etkin adım uygun değil",
+        RejectReason::Unsupported => "karşı taraf bu ayarı desteklemiyor",
+        RejectReason::Busy => "bekleyen başka bir değişiklik var",
+        RejectReason::Timeout => "kabul zamanında gelmedi",
+        RejectReason::Other(_) => "bilinmeyen sebep",
+    }
+}
+
 async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
@@ -290,6 +354,21 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                     match l {
                         "" => {}
                         "/quit" | "/q" => { h.commands.send(Command::Close).await.ok(); }
+                        "/help" => print_help(),
+                        cmd if cmd.starts_with('/') && cmd != "/status" => {
+                            match parse_config_command(cmd) {
+                                Ok(changes) => {
+                                    let (tx, rx) = oneshot::channel();
+                                    h.commands.send(Command::ProposeConfig(changes, tx)).await.ok();
+                                    match rx.await {
+                                        Ok(Ok((_, step))) => println!("  → öneri gönderildi; karşı taraf kabul ederse adım {step}'te geçerli olacak"),
+                                        Ok(Err(e)) => println!("  ✗ öneri yapılamadı: {e}"),
+                                        Err(_) => {}
+                                    }
+                                }
+                                Err(msg) => println!("  {msg}"),
+                            }
+                        }
                         "/status" => {
                             let (tx, rx) = oneshot::channel();
                             h.commands.send(Command::Status(tx)).await.ok();
@@ -345,6 +424,12 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                     if initiated_by_us { "sessizlik algılandı, acil porta geçildi" } else { "karşı taraf acil porta geçti, uyuldu" }
                 ),
                 Some(Event::PeerSilent(false)) => tracing::info!("{peer} tekrar ulaşılabilir"),
+                Some(Event::Config(ev)) => match ev {
+                    ConfigEvent::Accepted { effective_step, .. } => println!("  ✓ {peer} öneriyi kabul etti; adım {effective_step}'te geçerli"),
+                    ConfigEvent::Rejected { reason, .. } => println!("  ✗ öneri uygulanmadı: {}", reject_text(reason)),
+                    ConfigEvent::PeerProposed { effective_step, changes, .. } => println!("  ⚙ {peer} ayar değişikliği önerdi ve kabul edildi: {} (adım {effective_step}'ten itibaren)", changes_text(&changes)),
+                    ConfigEvent::Applied { step, changes, .. } => tracing::info!("⚙ yeni ayarlar yürürlükte (adım {step}): {}", changes_text(&changes)),
+                },
                 Some(Event::Closed(reason)) => {
                     let why = match reason {
                         CloseReason::Local => "oturum kapatıldı",
@@ -362,6 +447,29 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
             _ = tokio::signal::ctrl_c() => {
                 h.commands.send(Command::Close).await.ok();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_commands() {
+        let m = parse_config_command("/mode TCP").unwrap();
+        assert_eq!(m.mode, Some(Mode::Tcp));
+        assert_eq!(m.port_range, None);
+        let r = parse_config_command("/set port-range 40000-45000").unwrap();
+        assert_eq!(r.port_range, Some(PortRange::new(40000, 45000).unwrap()));
+        for bad in [
+            "/mode quic",
+            "/set port-range 500-600",
+            "/set port-range 5000",
+            "/set port-range 9000-8000",
+            "/foo",
+        ] {
+            assert!(parse_config_command(bad).is_err(), "{bad}");
         }
     }
 }
