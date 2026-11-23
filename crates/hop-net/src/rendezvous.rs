@@ -350,7 +350,7 @@ impl Rendezvous {
         let ct = est.signaling.encrypt(&body)?;
         self.send(peer, ty::SELECT, &sid, &ct).await?;
         let epoch_ms = clock.now_ms() + delay;
-        tracing::info!(%chosen, "sunucu üzerinden oturum kuruldu");
+        tracing::debug!(%chosen, "sunucu üzerinden oturum kuruldu");
         Ok(Connected {
             established: est,
             peer_ip: chosen.ip(),
@@ -454,7 +454,7 @@ impl Rendezvous {
         let peer = prober
             .heard_in_family(chosen.is_ipv6())
             .ok_or(WanError::NoPath)?;
-        tracing::info!(%peer, "sunucu üzerinden oturum kabul edildi");
+        tracing::debug!(%peer, "sunucu üzerinden oturum kabul edildi");
         Ok(Connected {
             established: est,
             peer_ip: peer.ip(),

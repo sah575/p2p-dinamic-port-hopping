@@ -98,7 +98,22 @@ hop-server turn-secret   --dir /var/lib/hop # coturn static-auth-secret
 # TURN açmak için: run ... --turn-url 'turn:<ip>:3478?transport=udp'
 ```
 
-İstemciler sunucuya `sha256:…` parmak iziyle bağlanır (sertifika otoritesi yok). `init` mevcut sertifikanın üzerine yazmaz; parmak izi değişirse istemciler bağlanamaz. İstemci komutları (`hop server`, `hop register` …) 2.9'da gelecek.
+İstemciler sunucuya `sha256:…` parmak iziyle bağlanır (sertifika otoritesi yok). `init` mevcut sertifikanın üzerine yazmaz; parmak izi değişirse istemciler bağlanamaz.
+
+### İstemci: sunucu üzerinden
+
+```bash
+hop server set 188.132.198.43:443 --pin sha256:…   # sunucu yöneticisinden
+hop register alice --invite ABCD-EFGH-IJKL-MNOP
+hop find bob                  # PeerId + güvenlik numarası
+hop request bob               # bob: hop requests → hop accept alice
+hop verify bob                # numarayı telefonda/yüz yüze karşılaştır
+hop friends                   # ● çevrimiçi / ○ çevrimdışı
+hop online                    # (bob) bekler, arkadaşlardan gelen bağlantıyı kabul eder
+hop connect bob               # (alice) sunucu üzerinden doğrudan şifreli oturum
+```
+
+Şu an doğrudan yollar kullanılır (aynı LAN ya da IPv6). İki taraf da IPv4 NAT arkasındaysa ve IPv6 yoksa bağlantı kurulamaz; hole punching ve TURN Faz 3'te.
 
 ## Durum
 

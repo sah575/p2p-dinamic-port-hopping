@@ -546,7 +546,7 @@ impl Actor {
         else {
             unreachable!()
         };
-        tracing::info!(addr = %self.cfg.addr, %peer_id, "sinyal sunucusuna bağlandı");
+        tracing::debug!(addr = %self.cfg.addr, %peer_id, "sinyal sunucusuna bağlandı");
         self.state.send_replace(ConnState::Connected {
             peer_id,
             registered,

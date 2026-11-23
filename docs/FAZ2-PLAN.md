@@ -188,15 +188,19 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 
 | Komut | İş |
 |---|---|
-| `hop server set <url> --pin <sha256>` | Sunucu adresi + TLS sertifikası sabitleme (`~/.hop/server`) |
-| `hop register <davet> <nickname>` | Hesap aç |
-| `hop find <nickname>` | Ara |
-| `hop request <nickname>` / `hop requests` / `hop accept` / `hop reject` | Arkadaşlık |
-| `hop friends` | Arkadaşlar + çevrimiçi durumu |
+| `hop server set <ip:port> --pin <sha256>` / `hop server show` | Sunucu adresi + TLS sertifikası sabitleme (`~/.hop/server`) (2.9 ✅) |
+| `hop register <nickname> [--invite KOD]` | Hesap aç; hesap varsa nickname'i değiştir (2.9 ✅) |
+| `hop find <nickname>` | Ara; PeerId, güvenlik numarası ve kişi listesindeki durumu göster (2.9 ✅) |
+| `hop request <nickname>` / `hop requests` / `hop accept <nick>` / `hop reject <nick>` | Arkadaşlık; istek ve kabulde kimlik TOFU ile sabitlenir, anahtar değiştiyse işlem durur (2.9 ✅) |
+| `hop friends` | Arkadaşlar + çevrimiçi durumu; kabul edilmiş arkadaşları kişi listesine eşitler (2.9 ✅) |
 | `hop verify <ad>` | Güvenlik numarasını göster, doğrulandı işaretle (2.8 ✅) |
 | `hop remove <ad>` | Kişiyi sil (anahtarı değişen kişiyi yeniden eklemek için) (2.8 ✅) |
-| `hop online` | Sunucuya bağlı bekle; gelen bağlantıları kabul et, kuyruktakileri teslim et |
-| `hop connect <nickname>` | Sunucu üzerinden bağlan |
+| `hop online` | Sunucuya bağlı bekle; kişi listesindeki arkadaşlardan gelen bağlantıyı kabul et; istek/varlık bildirimlerini göster (2.9 ✅; kuyruk teslimi 2.10) |
+| `hop connect <ad>` | Adres verilmezse sunucu üzerinden bağlan (arkadaş ve çevrimiçi olmalı) (2.9 ✅) |
+
+`HOP_CANDIDATES=ip,ip` ortam değişkeni aday adresleri elle verir (birden fazla ağ arayüzü, test).
+
+**Gerçek deneme (2.9):** Kali'de hop-server (davetli) + `hop online`, Mac'te `hop connect bob`: kayıt → arama → istek → kabul → iki tarafta aynı güvenlik numarası → global IPv6 üzerinden doğrudan oturum, port değişimleri boyunca iki yönde mesaj, AUTO'nun TCP seçimi, karşı RTT 8 ms, saat farkı −1 ms.
 
 - **Kişi listesi biçimi** genişler: `ad`, kimlik, `nickname`, `verified`, `source` (pair / sunucu / elle).
 - **hop-net'e eklenecekler:** `signaling.rs` (WSS istemcisi, sertifika sabitleme, yeniden bağlanma — **2.6'da yapıldı**) ve aday toplama (yerel arayüzlerin IPv4/IPv6 adresleri).
@@ -261,7 +265,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.6 ✅ | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
 | 2.7 ✅ | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
 | 2.8 ✅ | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
-| 2.9 | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
+| 2.9 ✅ | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
 | 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
 | 2.11 | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
 | 2.12 | Docker Compose dağıtımı, yedekleme, gerçek uçtan uca test | hepsi | 1 gün |

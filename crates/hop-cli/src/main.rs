@@ -8,8 +8,17 @@
 //! hop contacts                   # kişileri listele
 //! hop listen                     # LAN'da bağlantı bekle (TCP 55000)
 //! hop connect <ad> <ip[:port]>   # LAN'da bir kişiye bağlan
+//!
+//! hop server set <ip:port> --pin sha256:…   # sinyal sunucusu
+//! hop register <nick> [--invite KOD]        # hesap aç
+//! hop find <nick> / hop request <nick>      # ara / arkadaşlık isteği
+//! hop requests / hop accept <nick> / hop reject <nick>
+//! hop friends                               # arkadaşlar + çevrimiçi durumu
+//! hop online                                # çevrimiçi bekle, gelen bağlantıyı kabul et
+//! hop connect <ad>                          # sunucu üzerinden bağlan
 //! ```
 
+mod remote;
 mod store;
 
 use std::net::{IpAddr, SocketAddr};
@@ -103,15 +112,62 @@ enum Cmd {
         #[command(flatten)]
         session: SessionArgs,
     },
-    /// LAN'da bir kişiye bağlanır
+    /// Bir kişiye bağlanır: adres verilirse LAN'dan, verilmezse sinyal sunucusu üzerinden
     Connect {
         /// Kişi adı
         name: String,
-        /// Karşı tarafın IP adresi (isteğe bağlı `:port`)
-        host: String,
+        /// LAN: karşı tarafın IP adresi (isteğe bağlı `:port`)
+        host: Option<String>,
         #[command(flatten)]
         session: SessionArgs,
     },
+    /// Sinyal sunucusu ayarı
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
+    /// Sunucuda hesap açar (hesap varsa nickname'i değiştirir)
+    Register {
+        /// a–z, 0–9, _ ; 3–20 karakter
+        nickname: String,
+        /// Kapalı sunucuda davet kodu
+        #[arg(long)]
+        invite: Option<String>,
+    },
+    /// Nickname ile kişi arar; güvenlik numarasını gösterir
+    Find { nickname: String },
+    /// Arkadaşlık isteği gönderir
+    Request { nickname: String },
+    /// Bekleyen arkadaşlık isteklerini listeler
+    Requests,
+    /// Gelen isteği kabul eder
+    Accept {
+        /// nickname ya da PeerId
+        who: String,
+    },
+    /// Gelen isteği reddeder (karşı tarafa bildirilmez)
+    Reject { who: String },
+    /// Arkadaş listesi ve çevrimiçi durumu
+    Friends,
+    /// Sunucuya bağlı bekler; arkadaşlardan gelen bağlantıyı kabul eder
+    Online {
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    /// Sunucu adresini ve sertifika parmak izini kaydeder
+    Set {
+        /// `ip:port`, ör. 188.132.198.43:443
+        addr: String,
+        /// Sunucu yöneticisinin verdiği `sha256:…` parmak izi (`hop-server fingerprint`)
+        #[arg(long)]
+        pin: String,
+    },
+    /// Kayıtlı sunucuyu gösterir
+    Show,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -313,9 +369,49 @@ async fn main() -> Result<()> {
         Cmd::Listen { bind, session } => listen(&store, bind, session).await?,
         Cmd::Connect {
             name,
-            host,
+            host: Some(host),
             session,
         } => connect(&store, &name, &host, session).await?,
+        Cmd::Connect {
+            name,
+            host: None,
+            session,
+        } => {
+            let contact = store
+                .contact(&name)?
+                .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
+            let clock = MonoClock::new();
+            let c = remote::dial(&store, &contact, session.hello()?, &clock).await?;
+            run_chat(c, contact.name, clock, session).await?;
+        }
+        Cmd::Server { cmd } => match cmd {
+            ServerCmd::Set { addr, pin } => {
+                let pin = hop_proto::tls::parse_pin(&pin)?;
+                if addr.parse::<SocketAddr>().is_err() && !addr.contains(':') {
+                    bail!("adres `ip:port` biçiminde olmalı");
+                }
+                store.set_server(&addr, &pin)?;
+                println!("Sunucu kaydedildi: {addr}");
+            }
+            ServerCmd::Show => {
+                let (addr, pin) = store.server()?;
+                println!("{addr}  {}", hop_proto::tls::format_pin(&pin));
+            }
+        },
+        Cmd::Register { nickname, invite } => {
+            remote::register(&store, &nickname, invite.as_deref()).await?
+        }
+        Cmd::Find { nickname } => remote::find(&store, &nickname).await?,
+        Cmd::Request { nickname } => remote::request(&store, &nickname).await?,
+        Cmd::Requests => remote::requests(&store).await?,
+        Cmd::Accept { who } => remote::respond(&store, &who, true).await?,
+        Cmd::Reject { who } => remote::respond(&store, &who, false).await?,
+        Cmd::Friends => remote::friends(&store).await?,
+        Cmd::Online { session } => {
+            let clock = MonoClock::new();
+            let (c, name) = remote::online(&store, session.hello()?, &clock).await?;
+            run_chat(c, name, clock, session).await?;
+        }
     }
     Ok(())
 }

@@ -178,8 +178,6 @@ impl Contact {
 }
 
 /// Sunucunun gösterdiği kimlik, bu nickname için kaydedilmiş kimlikten farklı.
-// Sunucu komutları (2.9: `hop find`, `hop request`, `hop connect <nick>`) kullanacak.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "⚠ '{name}' kişisinin güvenlik anahtarı değişti! Kayıtlı: {pinned}, sunucunun gösterdiği: \
@@ -194,8 +192,6 @@ pub struct KeyChanged {
 }
 
 /// Sunucudan gelen bir kimliğin kişi listesine göre durumu.
-// Sunucu komutları (2.9: `hop find`, `hop request`, `hop connect <nick>`) kullanacak.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {
     /// Kayıtlı kişi, kimlik aynı.
@@ -229,6 +225,40 @@ impl Store {
 
     fn contacts_path(&self) -> PathBuf {
         self.dir.join("contacts")
+    }
+
+    fn server_path(&self) -> PathBuf {
+        self.dir.join("server")
+    }
+
+    /// Sinyal sunucusu: (adres, sertifika parmak izi).
+    pub fn server(&self) -> Result<(String, [u8; 32])> {
+        let path = self.server_path();
+        let text = fs::read_to_string(&path).with_context(|| {
+            "sunucu ayarlı değil; `hop server set <ip:port> --pin sha256:…` çalıştır".to_string()
+        })?;
+        let mut addr = None;
+        let mut pin = None;
+        for line in text.lines() {
+            match line.trim().split_once('=') {
+                Some(("addr", v)) => addr = Some(v.to_string()),
+                Some(("pin", v)) => pin = Some(hop_proto::tls::parse_pin(v)?),
+                _ => {}
+            }
+        }
+        Ok((
+            addr.with_context(|| format!("{}: addr yok", path.display()))?,
+            pin.with_context(|| format!("{}: pin yok", path.display()))?,
+        ))
+    }
+
+    pub fn set_server(&self, addr: &str, pin: &[u8; 32]) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        fs::write(
+            self.server_path(),
+            format!("addr={addr}\npin={}\n", hop_proto::tls::format_pin(pin)),
+        )?;
+        Ok(())
     }
 
     pub fn has_identity(&self) -> bool {
@@ -471,13 +501,11 @@ impl Store {
         self.save_contacts(&list)
     }
 
-    // Sunucu komutları (2.9) kullanacak.
-    #[allow(dead_code)]
     /// Sunucunun bir nickname için gösterdiği kimliği kişi listesiyle karşılaştırır
     /// (yazmaz). Kimlik doğrulanmış olmalı (`signaling::verify_peer`).
     pub fn check_server_identity(
         &self,
-        nickname: &str,
+        nickname: Option<&str>,
         identity: &PublicIdentity,
     ) -> Result<std::result::Result<Trust, KeyChanged>> {
         let pid = identity.peer_id();
@@ -485,9 +513,8 @@ impl Store {
         if let Some(c) = list.iter().find(|c| c.peer_id() == pid) {
             return Ok(Ok(Trust::Known(c.clone())));
         }
-        if let Some(c) = list
-            .iter()
-            .find(|c| c.nickname.as_deref() == Some(nickname))
+        if let Some(c) =
+            nickname.and_then(|n| list.iter().find(|c| c.nickname.as_deref() == Some(n)))
         {
             return Ok(Err(KeyChanged {
                 name: c.name.clone(),
@@ -498,15 +525,13 @@ impl Store {
         Ok(Ok(Trust::Unknown))
     }
 
-    // Sunucu komutları (2.9) kullanacak.
-    #[allow(dead_code)]
     /// Sunucudan gelen kimliği ilk kullanımda sabitler (TOFU). Kayıtlıysa onu döndürür
     /// (nickname değiştiyse ya da cihaz sertifikası yenilendiyse günceller, doğrulama
     /// durumu korunur); nickname başka bir kimliğe kayıtlıysa [`KeyChanged`].
     pub fn pin_server_identity(
         &self,
         name: &str,
-        nickname: &str,
+        nickname: Option<&str>,
         identity: &PublicIdentity,
     ) -> Result<std::result::Result<Contact, KeyChanged>> {
         match self.check_server_identity(nickname, identity)? {
@@ -519,7 +544,9 @@ impl Store {
                     .expect("az önce bulundu");
                 // Aynı imza anahtarı, yeni cihaz sertifikası: yalnızca sahibi imzalayabilir.
                 entry.identity = identity.clone();
-                entry.nickname = Some(nickname.to_string());
+                if let Some(n) = nickname {
+                    entry.nickname = Some(n.to_string());
+                }
                 let updated = entry.clone();
                 if updated != c {
                     self.save_contacts(&list)?;
@@ -527,7 +554,7 @@ impl Store {
                 Ok(Ok(updated))
             }
             Ok(Trust::Unknown) => {
-                self.add_contact_with(name, identity, Source::Server, false, Some(nickname))?;
+                self.add_contact_with(name, identity, Source::Server, false, nickname)?;
                 Ok(Ok(self.contact(name)?.expect("az önce eklendi")))
             }
         }
@@ -807,11 +834,13 @@ mod tests {
 
         // İlk görüş: kaydedilir, doğrulanmamış.
         assert_eq!(
-            store.check_server_identity("bob", bob.public()).unwrap(),
+            store
+                .check_server_identity(Some("bob"), bob.public())
+                .unwrap(),
             Ok(Trust::Unknown)
         );
         let c = store
-            .pin_server_identity("bob", "bob", bob.public())
+            .pin_server_identity("bob", Some("bob"), bob.public())
             .unwrap()
             .unwrap();
         assert_eq!(c.source, Source::Server);
@@ -820,7 +849,7 @@ mod tests {
 
         // Aynı kimlik: tanınır, doğrulama korunur.
         let again = store
-            .pin_server_identity("baska_ad", "bob", bob.public())
+            .pin_server_identity("baska_ad", Some("bob"), bob.public())
             .unwrap()
             .unwrap();
         assert_eq!(again.name, "bob");
@@ -828,7 +857,7 @@ mod tests {
 
         // Sunucu aynı nickname için başka kimlik gösterir: reddedilir, liste değişmez.
         let changed = store
-            .pin_server_identity("bob2", "bob", mallory.public())
+            .pin_server_identity("bob2", Some("bob"), mallory.public())
             .unwrap()
             .unwrap_err();
         assert_eq!(changed.name, "bob");
@@ -836,13 +865,13 @@ mod tests {
         assert!(changed.to_string().contains("değişti"));
         assert_eq!(store.load_contacts().unwrap().len(), 1);
         assert!(store
-            .check_server_identity("bob", mallory.public())
+            .check_server_identity(Some("bob"), mallory.public())
             .unwrap()
             .is_err());
 
         // Bob nickname değiştirdi: aynı kimlik, yeni nickname güncellenir.
         let renamed = store
-            .pin_server_identity("x", "robert", bob.public())
+            .pin_server_identity("x", Some("robert"), bob.public())
             .unwrap()
             .unwrap();
         assert_eq!(renamed.nickname.as_deref(), Some("robert"));
@@ -851,7 +880,7 @@ mod tests {
         // Kullanıcı açıkça silerse yeni kimlik kabul edilebilir (doğrulanmamış olarak).
         store.remove_contact("bob").unwrap();
         let fresh = store
-            .pin_server_identity("bob", "bob", mallory.public())
+            .pin_server_identity("bob", Some("bob"), mallory.public())
             .unwrap()
             .unwrap();
         assert!(!fresh.verified);
@@ -865,12 +894,12 @@ mod tests {
         let new = Identity::from_secrets(&[9; 32], &[2; 32], 2);
         assert_eq!(old.peer_id(), new.peer_id());
         store
-            .pin_server_identity("bob", "bob", old.public())
+            .pin_server_identity("bob", Some("bob"), old.public())
             .unwrap()
             .unwrap();
         store.set_verified("bob", true).unwrap();
         let c = store
-            .pin_server_identity("bob", "bob", new.public())
+            .pin_server_identity("bob", Some("bob"), new.public())
             .unwrap()
             .unwrap();
         assert_eq!(&c.identity, new.public());

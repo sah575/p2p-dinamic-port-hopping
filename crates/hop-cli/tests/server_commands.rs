@@ -1,0 +1,287 @@
+//! `hop` ikilisinin sunucu komutları, gerçek bir hop-server'a karşı (süreç olarak çalıştırılır).
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hop_proto::tls;
+use hop_server::db::Db;
+use hop_server::server::{serve, Options, Server};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+const HOP: &str = env!("CARGO_BIN_EXE_hop");
+
+async fn start_server() -> (String, String, Arc<Server>) {
+    let ck = rcgen::generate_simple_self_signed(vec![tls::SERVER_NAME.to_string()]).unwrap();
+    let pin = tls::fingerprint(ck.cert.der());
+    let server = Arc::new(Server::new(
+        Db::open_in_memory().unwrap(),
+        pin,
+        TlsAcceptor::from(
+            tls::server_config(
+                ck.cert.pem().as_bytes(),
+                ck.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap(),
+        ),
+        Options::default(), // kapalı sunucu: davet kodu gerekir
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(listener, server.clone()));
+    (addr, tls::format_pin(&pin), server)
+}
+
+fn home(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("hop-cli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn hop(home: &Path) -> Command {
+    let mut c = Command::new(HOP);
+    c.arg("--home")
+        .arg(home)
+        .env("HOP_CANDIDATES", "127.0.0.1")
+        .env("RUST_LOG", "warn")
+        .env_remove("HOP_HOME");
+    c
+}
+
+/// Komutu çalıştırır (ayrı thread'de; sunucu aynı süreçte çalışıyor). (başarılı mı, çıktı)
+async fn run(home: &Path, args: &[&str]) -> (bool, String) {
+    let mut c = hop(home);
+    c.args(args);
+    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
+        .await
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+async fn ok(home: &Path, args: &[&str]) -> String {
+    let (success, text) = run(home, args).await;
+    assert!(success, "hop {args:?} başarısız:\n{text}");
+    text
+}
+
+/// Arka planda çalışan `hop` ve satır satır çıktısı.
+struct Proc {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Proc {
+    fn spawn(home: &Path, args: &[&str]) -> Self {
+        let mut child = hop(home)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        for stream in [
+            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.stderr.take().unwrap()),
+        ] {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        Self { child, lines: rx }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// `needle` içeren satır gelene kadar bekler; görülen satırları döner.
+    async fn wait_for(&mut self, needle: &str) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        loop {
+            match self.lines.try_recv() {
+                Ok(l) => {
+                    let hit = l.contains(needle);
+                    seen.push(l);
+                    if hit {
+                        return seen;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "'{needle}' gelmedi; görülen:\n{}",
+                        seen.join("\n")
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("süreç bitti, '{needle}' gelmedi:\n{}", seen.join("\n"))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn safety_line(text: &str) -> String {
+    text.lines()
+        .find(|l| l.contains("Güvenlik numarası"))
+        .unwrap_or_else(|| panic!("güvenlik numarası yok:\n{text}"))
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_find_befriend_verify_and_chat_through_server() {
+    let (addr, pin, server) = start_server().await;
+    let (a, b) = (home("a"), home("b"));
+    for h in [&a, &b] {
+        ok(h, &["init", "--key-store", "file"]).await;
+        ok(h, &["server", "set", &addr, "--pin", &pin]).await;
+    }
+    assert!(ok(&a, &["server", "show"]).await.contains(&pin));
+
+    // Kapalı sunucu: davetsiz kayıt yok.
+    let (success, text) = run(&a, &["register", "alice"]).await;
+    assert!(!success && text.contains("davet"), "{text}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let inv_a = server.db.create_invite(now, 3600).unwrap();
+    let inv_b = server.db.create_invite(now, 3600).unwrap();
+    assert!(ok(&a, &["register", "Alice", "--invite", &inv_a])
+        .await
+        .contains("@alice"));
+    ok(&b, &["register", "bob", "--invite", &inv_b]).await;
+
+    // Arama ve istek.
+    let found = ok(&a, &["find", "bob"]).await;
+    assert!(
+        found.contains("@bob") && found.contains("Kişi listende yok"),
+        "{found}"
+    );
+    let (success, text) = run(&a, &["find", "kimse_yok"]).await;
+    assert!(!success && text.contains("bulunamadı"), "{text}");
+    let req = ok(&a, &["request", "bob"]).await;
+    assert!(req.contains("isteği gönderildi"), "{req}");
+    let reqs = ok(&b, &["requests"]).await;
+    assert!(reqs.contains("← @alice"), "{reqs}");
+    assert!(ok(&a, &["requests"]).await.contains("→ @bob"));
+
+    let acc = ok(&b, &["accept", "alice"]).await;
+    assert!(acc.contains("arkadaş oldunuz"), "{acc}");
+    assert!(ok(&b, &["requests"]).await.contains("Bekleyen istek yok"));
+
+    // Kişi listeleri sunucu kaynağıyla, doğrulanmamış olarak sabitlendi.
+    let fa = ok(&a, &["friends"]).await;
+    assert!(fa.contains("bob") && fa.contains("doğrulanmamış"), "{fa}");
+    let ca = std::fs::read_to_string(a.join("contacts")).unwrap();
+    assert!(
+        ca.contains("bob hop2:") && ca.contains("source=server") && ca.contains("nickname=bob"),
+        "{ca}"
+    );
+    let cb = std::fs::read_to_string(b.join("contacts")).unwrap();
+    assert!(
+        cb.contains("alice hop2:") && cb.contains("verified=0"),
+        "{cb}"
+    );
+
+    // İki tarafta aynı güvenlik numarası; doğrulandı işareti.
+    let va = ok(&a, &["verify", "bob", "--yes"]).await;
+    let vb = ok(&b, &["verify", "alice", "--yes"]).await;
+    assert_eq!(safety_line(&va), safety_line(&vb));
+    assert!(ok(&a, &["contacts"]).await.contains("✓ bob"));
+    assert!(ok(&a, &["find", "bob"]).await.contains("'bob' ✓"));
+
+    // Sunucu üzerinden oturum ve mesajlaşma.
+    let mut online = Proc::spawn(&b, &["online", "--interval", "2"]);
+    online.wait_for("Çevrimiçi @bob").await;
+    let mut dial = Proc::spawn(&a, &["connect", "bob", "--interval", "2"]);
+    dial.wait_for("Bağlandı: bob").await;
+    online.wait_for("Bağlandı: alice").await;
+    dial.send("merhaba sunucu ustunden");
+    online.wait_for("[alice] merhaba sunucu ustunden").await;
+    online.send("selam");
+    dial.wait_for("[bob] selam").await;
+    // Port değişiminden sonra da.
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    dial.send("hoplardan sonra");
+    online.wait_for("[alice] hoplardan sonra").await;
+    dial.send("/quit");
+    online.wait_for("karşı taraf oturumu kapattı").await;
+
+    for h in [a, b] {
+        std::fs::remove_dir_all(h).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_requires_friend_online_and_server_config() {
+    let (addr, pin, server) = start_server().await;
+    let (a, b) = (home("c"), home("d"));
+    for h in [&a, &b] {
+        ok(h, &["init", "--key-store", "file"]).await;
+    }
+    // Sunucu ayarı yok.
+    let (success, text) = run(&a, &["friends"]).await;
+    assert!(!success && text.contains("hop server set"), "{text}");
+    // Yanlış parmak izi: bağlanamaz.
+    let mut bad = pin.clone();
+    bad.replace_range(bad.len() - 1.., if bad.ends_with('0') { "1" } else { "0" });
+    ok(&a, &["server", "set", &addr, "--pin", &bad]).await;
+    let (success, text) = run(&a, &["friends"]).await;
+    assert!(!success && text.contains("bağlanılamadı"), "{text}");
+
+    for h in [&a, &b] {
+        ok(h, &["server", "set", &addr, "--pin", &pin]).await;
+    }
+    let now = 4_000_000_000;
+    for (h, n) in [(&a, "carol"), (&b, "dave")] {
+        let inv = server.db.create_invite(0, now).unwrap();
+        ok(h, &["register", n, "--invite", &inv]).await;
+    }
+    ok(&a, &["request", "dave"]).await;
+    // Arkadaşlık kabul edilmeden bağlantı yok.
+    let (success, text) = run(&a, &["connect", "dave"]).await;
+    assert!(!success && text.contains("arkadaşın değil"), "{text}");
+    ok(&b, &["accept", "carol"]).await;
+    ok(&a, &["friends"]).await;
+    // Dave çevrimdışı.
+    let (success, text) = run(&a, &["connect", "dave"]).await;
+    assert!(!success && text.contains("çevrimiçi değil"), "{text}");
+    // Var olmayan kişi.
+    let (success, text) = run(&a, &["connect", "yok"]).await;
+    assert!(!success && text.contains("kişi yok"), "{text}");
+
+    for h in [a, b] {
+        std::fs::remove_dir_all(h).unwrap();
+    }
+}
