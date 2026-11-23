@@ -18,6 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::arq::{ArqError, ArqReceiver, ArqSender};
 use crate::config::{SessionParams, GRACE_MS};
+use crate::control::{ControlError, ControlMsg, PathStats, RTT_UNKNOWN};
 use crate::frame::{Frame, ACK_LEN};
 use crate::keys::{KeyChain, SessionSecret, StepKeys};
 use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
@@ -75,6 +76,18 @@ pub enum Output {
     PeerSilent(bool),
     /// Oturum bitti; başka çıktı gelmeyecek.
     Closed(CloseReason),
+    /// Oturumun kendisinin işlemediği bir kontrol mesajı (§8.2 kanal 0).
+    /// Şimdilik sadece gözlem için; ilgili özellikler (#14–#17) bunları işleyecek.
+    Control(ControlMsg),
+}
+
+/// Kontrol mesajı gönderme hatası.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SendControlError {
+    #[error(transparent)]
+    Encode(#[from] ControlError),
+    #[error(transparent)]
+    Arq(#[from] ArqError),
 }
 
 /// Anlık durum (arayüz / `/status` için).
@@ -87,6 +100,8 @@ pub struct Status {
     pub clock_offset_ms: Option<i64>,
     pub last_recv_ago_ms: u64,
     pub unacked: bool,
+    /// Karşı tarafın son bildirdiği adım ölçümü (PATH_STATS).
+    pub peer_stats: Option<PathStats>,
 }
 
 struct StepState {
@@ -125,6 +140,7 @@ pub struct Session {
     pending_control: Vec<Frame>,
     next_ping_id: u32,
     clock_offset_ms: Option<i64>,
+    peer_stats: Option<PathStats>,
     last_sent_ms: u64,
     last_recv_ms: u64,
     silent: bool,
@@ -157,6 +173,7 @@ impl Session {
             pending_control: Vec::new(),
             next_ping_id: 0,
             clock_offset_ms: None,
+            peer_stats: None,
             last_sent_ms: now_ms,
             last_recv_ms: now_ms,
             silent: false,
@@ -218,6 +235,14 @@ impl Session {
     }
 
     /// Uygulamadan gelen mesajı güvenilir kanala koyar ve gönderir.
+    /// Kontrol kanalına (0) bir mesaj koyar ve gönderir.
+    pub fn send_control(&mut self, msg: &ControlMsg, now_ms: u64) -> Result<(), SendControlError> {
+        let bytes = msg.encode()?;
+        self.arq_tx.send_message(CHANNEL_CONTROL, &bytes)?;
+        self.flush(now_ms);
+        Ok(())
+    }
+
     pub fn send_message(&mut self, channel: u8, data: &[u8], now_ms: u64) -> Result<(), ArqError> {
         self.arq_tx.send_message(channel, data)?;
         self.flush(now_ms);
@@ -307,7 +332,20 @@ impl Session {
             }
         }
         for (channel, data) in self.arq_rx.take_delivered() {
-            self.outputs.push_back(Output::Message { channel, data });
+            if channel != CHANNEL_CONTROL {
+                self.outputs.push_back(Output::Message { channel, data });
+                continue;
+            }
+            match ControlMsg::decode(&data) {
+                Ok(ControlMsg::PathStats(stats)) => self.peer_stats = Some(stats),
+                Ok(other) => self.outputs.push_back(Output::Control(other)),
+                // İleriye uyumluluk: bilinmeyen kontrol mesajı yok sayılır.
+                Err(ControlError::UnknownType(_)) => {}
+                Err(_) => {
+                    self.close_with(CloseReason::ProtocolError);
+                    return;
+                }
+            }
         }
         self.flush(now_ms);
     }
@@ -394,11 +432,37 @@ impl Session {
         self.previous = Some((old, new_start.max(now_ms) + u64::from(GRACE_MS)));
         // Onaylanmamış her şey yeni yoldan hemen gitsin (§9).
         self.arq_tx.on_path_change();
+        // Biten adımın ölçümünü karşı tarafa bildir (§11.2).
+        let finished = self.previous.as_ref().map_or(0, |(p, _)| p.step);
+        let stats = self.local_path_stats(finished);
+        if let Ok(bytes) = ControlMsg::PathStats(stats).encode() {
+            // Kuyruk doluysa bu adımın ölçümü atlanır; kritik değil.
+            let _ = self.arq_tx.send_message(CHANNEL_CONTROL, &bytes);
+        }
         self.outputs.push_back(Output::StepStarted {
             step: self.current.step,
             local_port: self.current.local_port,
             peer_port: self.current.peer_addr.port(),
         });
+    }
+
+    /// Biten adım için yerel ölçüm; gönderim sayaçlarını sıfırlar.
+    fn local_path_stats(&mut self, step: u64) -> PathStats {
+        let st = self.arq_tx.take_stats();
+        let loss = (st.retransmitted * 1000)
+            .checked_div(st.sent)
+            .unwrap_or(0)
+            .min(1000);
+        PathStats {
+            step,
+            rtt_ms: self
+                .arq_tx
+                .rtt()
+                .srtt_ms()
+                .map_or(RTT_UNKNOWN, |r| u16::try_from(r).unwrap_or(RTT_UNKNOWN - 1)),
+            loss_permille: loss as u16,
+            samples: u16::try_from(st.sent).unwrap_or(u16::MAX),
+        }
     }
 
     fn close_with(&mut self, reason: CloseReason) {
@@ -516,6 +580,7 @@ impl Session {
             clock_offset_ms: self.clock_offset_ms,
             last_recv_ago_ms: now_ms.saturating_sub(self.last_recv_ms),
             unacked: !self.arq_tx.is_idle(),
+            peer_stats: self.peer_stats,
         }
     }
 }
@@ -552,6 +617,7 @@ mod tests {
         b_msgs: Vec<Vec<u8>>,
         a_steps: Vec<u64>,
         closed: Vec<(bool, CloseReason)>,
+        controls: Vec<(bool, ControlMsg)>,
         drop_all: bool,
     }
 
@@ -571,6 +637,7 @@ mod tests {
                 b_msgs: Vec::new(),
                 a_steps: Vec::new(),
                 closed: Vec::new(),
+                controls: Vec::new(),
                 drop_all: false,
             };
             n.pump();
@@ -622,6 +689,7 @@ mod tests {
                         }
                         Output::PeerSilent(_) => {}
                         Output::Closed(r) => self.closed.push((is_a, r)),
+                        Output::Control(m) => self.controls.push((is_a, m)),
                     }
                 }
             }
@@ -715,6 +783,63 @@ mod tests {
         n.run_until(1_100);
         assert!(n.closed.contains(&(true, CloseReason::Local)));
         assert!(n.closed.contains(&(false, CloseReason::Remote)));
+    }
+
+    #[test]
+    fn path_stats_exchanged_every_step() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        n.a.send_message(CHANNEL_CHAT, b"olcum icin", n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(5_000);
+        let a =
+            n.a.status(n.now)
+                .peer_stats
+                .expect("A, B'nin ölçümünü almadı");
+        let b =
+            n.b.status(n.now)
+                .peer_stats
+                .expect("B, A'nın ölçümünü almadı");
+        // 5000 ms'de adım 2; son biten adım 1.
+        assert_eq!((a.step, b.step), (1, 1));
+        assert_eq!(a.loss_permille, 0);
+        // Mesajlar sohbet kanalına sızmadı.
+        assert!(n.a_msgs.is_empty());
+        assert_eq!(n.b_msgs, vec![b"olcum icin".to_vec()]);
+    }
+
+    #[test]
+    fn other_control_messages_surface_as_output() {
+        let mut n = Net::new();
+        n.run_until(600);
+        let msg = ControlMsg::ConfigAccept {
+            config_id: 1,
+            accepted: true,
+            reason: 0,
+        };
+        n.a.send_control(&msg, n.now).unwrap();
+        n.pump();
+        n.run_until(800);
+        assert_eq!(n.controls, vec![(false, msg)]);
+    }
+
+    #[test]
+    fn unknown_control_type_ignored_but_malformed_closes() {
+        let mut n = Net::new();
+        n.run_until(600);
+        n.a.send_message(CHANNEL_CONTROL, &[0x7f, 1, 2, 3], n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(800);
+        assert!(n.closed.is_empty());
+
+        // Bilinen tip ama bozuk (kesik PATH_STATS) → protokol hatası.
+        n.a.send_message(CHANNEL_CONTROL, &[0x02, 0, 0], n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(1_000);
+        assert!(n.closed.contains(&(false, CloseReason::ProtocolError)));
     }
 
     #[test]

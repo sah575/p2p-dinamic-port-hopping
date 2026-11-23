@@ -34,6 +34,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 10 | Oturum durum makinesi, make-before-break hopping (UDP) | §10 (LAN) | `hop-core/src/session.rs` |
 | 11 | LAN el sıkışması + tokio sürücüsü + `hop` CLI | §6.4 | `hop-net`, `hop-cli`, localhost uçtan uca test |
 | 12 | Mac ↔ Linux gerçek LAN testi | §18 | İki rolde 4 ve 7 hop, tüm mesajlar sıralı; sonuçlar #12'de |
+| 13 | Kontrol kanalı mesajları + adım başı PATH_STATS alışverişi | §8.2 | `hop-core/src/control.rs`; `/status`'ta karşı tarafın ölçümü; Mac ↔ Linux doğrulandı |
 
 ## 🔵 Devam ediyor
 
@@ -43,7 +44,6 @@ _(şu an yok)_
 
 | # | Görev | Spec | Bitti sayılması için |
 |---|---|---|---|
-| 13 | Kontrol kanalı mesajları: HOP_ANNOUNCE, PATH_STATS, CONFIG_*, EMERGENCY | §8.2, §10.2 | Kanal 0 mesajları kodlanıp çözülüyor, testli |
 | 14 | TCP taşıma (doğrudan yol) | §11.1 | `--mode tcp` LAN'da hop'lar boyunca çalışır |
 | 15 | AUTO kararı: adım lideri duyurur, hata durumunda UDP | §11 | İki taraf her adımda aynı protokolü seçer; ayrışma testi |
 | 16 | Acil durum geçişi (LAN: pasif acil port) | §12 | Bir port engellendiğinde oturum kendini kurtarır |

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.5 — §4, §6, §8, §9 ve LAN modu (UDP) uygulandı |
+| **Durum** | Taslak 0.6 — §4, §6, §8, §9, kontrol mesajları ve LAN modu (UDP) uygulandı |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -258,8 +258,21 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 | 0x3F | CLOSE | `reason u8` | hayır |
 
 **Kanallar** (`MSG.channel`):
-- `0` = **kontrol**: `HOP_ANNOUNCE`, `PATH_STATS`, `CONFIG_PROPOSE`, `CONFIG_ACCEPT`, `EMERGENCY`. İçerik `postcard` (serde) ile serileştirilir.
+- `0` = **kontrol**: aşağıdaki mesajlar. Her MSG bir kontrol mesajı taşır (gerekirse parçalanır).
 - `1` = **sohbet**: UTF-8 metin. Büyük mesajlar parçalanır (`frag_*`).
+
+**Kontrol mesajları (kanal 0).** Sabit düzenli, big-endian. `aday` = `tür u8 (0 host, 1 srflx, 2 prflx, 3 relay, 4 mapped) ‖ aile u8 (4/6) ‖ IP (4/16 bayt) ‖ port u16 (≠ 0)`; bir mesajda en fazla 8 aday.
+
+| Tip | Mesaj | Alanlar |
+|---|---|---|
+| 0x01 | HOP_ANNOUNCE | `step u64`, `n u8`, `aday × n`, `proto u8` (0 UDP, 1 TCP), `config_id u32` |
+| 0x02 | PATH_STATS | `step u64`, `rtt_ms u16` (0xFFFF = ölçüm yok), `loss_permille u16` (≤ 1000), `samples u16` |
+| 0x10 | CONFIG_PROPOSE | `config_id u32`, `effective_step u64`, `bayraklar u8` (bit0 mod, bit1 port aralığı; en az biri), [`mode u8`], [`port_min u16`, `port_max u16`] |
+| 0x11 | CONFIG_ACCEPT | `config_id u32`, `kabul u8` (0/1), `sebep u8` |
+| 0x20 | EMERGENCY | `step u64`, `seviye u8` (1–3), `n u8`, `aday × n` |
+
+- Bilinen bir tipin bozuk gelmesi **protokol hatasıdır** ve oturumu kapatır. **Bilinmeyen tip yok sayılır** (ileriye uyumluluk).
+- Her adım geçişinde taraflar biten adımın `PATH_STATS`'ını gönderir: RTT ARQ'nun SRTT'si, kayıp `yeniden gönderilen / ilk kez gönderilen` (binde).
 
 **Kodlama kuralları:** Bir pakette en az bir frame bulunur. `MSG` için `frag_cnt ≥ 1` ve `frag_idx < frag_cnt` olmalıdır. Bilinmeyen frame tipi, kesik alan veya sıfır olmayan padding paketin tamamını geçersiz kılar. Boyut gizleme için (§14) paket, toplam uzunluğu 256'nın katı olacak şekilde padding'le büyütülebilir; 1200 bayt sınırı aşılmaz.
 

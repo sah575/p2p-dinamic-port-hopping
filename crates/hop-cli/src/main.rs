@@ -292,6 +292,15 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                                     s.last_recv_ago_ms,
                                     if s.unacked { " · onay bekleyen var" } else { "" },
                                 );
+                                if let Some(p) = s.peer_stats {
+                                    println!(
+                                        "  karşı tarafın ölçümü (adım {}): RTT {} · kayıp ‰{} · {} parça",
+                                        p.step,
+                                        if p.rtt_ms == hop_core::control::RTT_UNKNOWN { "—".into() } else { format!("{} ms", p.rtt_ms) },
+                                        p.loss_permille,
+                                        p.samples,
+                                    );
+                                }
                             }
                         }
                         text => { h.commands.send(Command::Send(text.as_bytes().to_vec())).await.ok(); }

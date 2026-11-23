@@ -133,6 +133,9 @@ async fn run(
                 Output::PeerSilent(s) => {
                     let _ = events.send(Event::PeerSilent(s)).await;
                 }
+                Output::Control(msg) => {
+                    tracing::debug!(?msg, "kontrol mesajı (henüz işlenmiyor)");
+                }
                 Output::Closed(reason) => {
                     let _ = events.send(Event::Closed(reason)).await;
                     closed = true;

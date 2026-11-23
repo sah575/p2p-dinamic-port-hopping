@@ -20,7 +20,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn to_u8(self) -> u8 {
+    pub(crate) fn to_u8(self) -> u8 {
         match self {
             Mode::Auto => 0,
             Mode::Udp => 1,
@@ -28,7 +28,7 @@ impl Mode {
         }
     }
 
-    fn from_u8(v: u8) -> Result<Self, DecodeError> {
+    pub(crate) fn from_u8(v: u8) -> Result<Self, DecodeError> {
         match v {
             0 => Ok(Mode::Auto),
             1 => Ok(Mode::Udp),
