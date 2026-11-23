@@ -229,6 +229,18 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
    - `min-port/max-port` = relay aralığı
    - `denied-peer-ip` = özel ağ aralıkları (sunucunun iç ağına relay yoluyla erişimi engeller)
    - `no-multicast-peers`, kullanıcı başı bant genişliği kotası, `fingerprint`
+
+   **Yapıldı (2.11, #25 — 2026-11-24):** Ubuntu paketi coturn 4.6.1 (systemd; Docker Compose'a geçiş 2.12'de değerlendirilir).
+   - Ortak sır `/etc/hop/turn.secret` (0600 root); `/etc/turnserver.conf` (0640 root:turnserver, orijinali `.orig`).
+   - `listening-ip`/`relay-ip` = 188.132.198.43 (genel IP doğrudan arayüzde, NAT yok), `listening-port=3478` (UDP+TCP), relay `49160–49200/udp`.
+   - `use-auth-secret`, `realm=hop`, `fingerprint`, `stale-nonce=600`; `no-tls`, `no-dtls`, `no-tcp-relay`, `no-cli`, `no-multicast-peers`.
+   - `denied-peer-ip`: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4+, `::1`, 64:ff9b::/96, fc00::/7, fe80::/10.
+   - Kota: kullanıcı başına 4, toplam 100 allocation, oturum başına 1 MB/s.
+   - UFW: 3478/udp, 3478/tcp, 49160:49200/udp (açıklamalı).
+   - **3479 yok:** coturn alternatif portu yalnızca ikinci bir IP ile kullanır (RFC 5780 CHANGE_REQUEST); tek IP olduğundan port ve kuralı kaldırıldı. NAT tipi tespiti Faz 3'te başka yöntemle (iki ayrı hedefe binding ve eşleme karşılaştırması) yapılmalı.
+   - **Bulunan hata:** İlk ayardaki `denied-peer-ip=::-::ffff` coturn'de **tüm IPv4 adreslerini** eşledi (genel adrese de izin verilmiyordu ve özel ağ reddi testleri yanlış kurala takılarak "geçiyordu"). `::1` ile değiştirildi; red nedenleri coturn logundan tek tek doğrulandı.
+   - **Dışarıdan doğrulama** (Mac, standart kütüphaneyle yazılmış küçük STUN/TURN istemcisi; VDS'de üretilen 10 dk'lık REST kimlik bilgisiyle, sır VDS'den çıkmadan): STUN binding (dış adres alındı), kimliksiz ve yanlış şifreli allocate 401, doğru kimlikle allocate (relay portu aralıkta, ömür 600 sn), 10/8, 192.168/16, 127/8, 169.254/16'ya izin 403, genel adrese izin verildi, relay üzerinden gerçek UDP paketi ulaştı, allocation bırakıldı.
+   - Kalan: TLS'li TURN (`turns:`, 5349) alan adı gerektirir; hop-server'ın `--turn-url turn:188.132.198.43:3478?transport=udp` ve aynı sırla çalıştırılması 2.12'de.
 4. **Docker Compose:** `hop-server` + `coturn`, `restart: unless-stopped`, veritabanı volume'u, loglarda mesaj içeriği zaten yok.
 5. **Doğrulama:**
    - `turnutils_uclient` ile TURN testi, STUN ile dış adres testi.
@@ -267,7 +279,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.8 ✅ | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
 | 2.9 ✅ | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
 | 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
-| 2.11 | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
+| 2.11 ✅ | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
 | 2.12 | Docker Compose dağıtımı, yedekleme, gerçek uçtan uca test | hepsi | 1 gün |
 | — | QR ile eşleştirme (#26) | Arayüze (Faz 4) taşınır | — |
 
