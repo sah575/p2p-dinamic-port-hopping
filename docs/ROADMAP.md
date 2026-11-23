@@ -14,7 +14,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
-| **Faz 5** — Mobil | Android, ardından iOS | ⚪ Başlamadı |
+| **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
 
 ---
 
@@ -63,6 +63,7 @@ Faz 1 tamamlandı. Sıradaki faz: **Faz 2 — Sunucu** (aşağıda).
 | 24 | Rendezvous sunucusu (axum + WSS, kimlik doğrulama, blob iletimi, oran sınırı) | §6.1 |
 | 25 | coturn kurulumu (docker-compose, TURN REST kimlik bilgileri, TLS) | §5, §6.1 |
 | 26 | QR kod ile eşleştirme | §4.2 |
+| 37 | Çevrimdışı mesaj kuyruğu (gönderende) ve teslim durumları ⏳ ✓ ✓✓ — içerik sunucuya uğramaz | §9 |
 
 ### Faz 3 — WAN
 | # | Görev | Spec |
@@ -83,7 +84,8 @@ Faz 1 tamamlandı. Sıradaki faz: **Faz 2 — Sunucu** (aşağıda).
 | # | Görev | Spec |
 |---|---|---|
 | 34 | Android: foreground service, ağ değişimi, pil ayarları | §16 |
-| 35 | iOS: arka plan davranışı, Keychain, local network izni | §16 |
+| 38 | Android push ile uyandırma (FCM): sunucu içeriksiz "uyan" bildirimi gönderir, uygulama P2P bağlanıp mesajı alır | §16 |
+| 35 | iOS: arka plan davranışı, Keychain, local network izni — **opsiyonel** (belki yapılmayacak; APNs için Apple Developer hesabı gerekir) | §16 |
 
 ## ❓ Açık kararlar
 
