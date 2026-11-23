@@ -10,7 +10,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 
 | Faz | Kapsam | Durum |
 |---|---|---|
-| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟢 LAN'daki tüm protokol özellikleri iki gerçek makinede doğrulandı; kalanlar: fuzzing, anahtar zinciri |
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟢 LAN'daki tüm protokol özellikleri iki gerçek makinede doğrulandı; kalanlar: anahtar zinciri |
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
@@ -43,6 +43,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 19 | `hop pair`: Noise XX + 6 haneli SAS ile eşleştirme | §4.2 | İki onayla kayıt, tek ret iki tarafta iptal; Mac ↔ Linux'ta eşleşme, ret ve sonrasında oturum doğrulandı |
 | 20 | Kesintisiz anahtar yenileme (DH ratchet) | §6.3 | Oturum içi X25519, n+4'te geçiş, ACK kaybında iptal ve yeniden deneme; Python vektörleri; Mac ↔ Linux'ta 3 yenileme iki tarafta aynı adımda |
 | 21 | Benchmark: v1 Python ↔ v2 Rust | §18 | [`docs/BENCHMARK.md`](BENCHMARK.md): v2 her senaryoda %100 teslim, ortanca RTT ~0.2 ms (v1: 264 ms – 3.6 sn), 6–10× az bellek |
+| 22 | Fuzzing: 8 hedef (paket, frame, kontrol, hello, kimlik, TCP, ARQ, şifreli oturum) | §18 | [`docs/FUZZING.md`](FUZZING.md): ~95 milyon girdi, hata yok |
 
 ## 🔵 Devam ediyor
 
@@ -52,7 +53,6 @@ _(şu an yok)_
 
 | # | Görev | Spec | Bitti sayılması için |
 |---|---|---|---|
-| 22 | Fuzzing: paket, frame, hello ayrıştırıcıları | §18 | `cargo-fuzz` hedefleri, çökme yok |
 | 23 | Kimliği OS anahtar zincirinde saklama | §16 | macOS Keychain / Linux Secret Service |
 
 ## ⚪ Planlanan

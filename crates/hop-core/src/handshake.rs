@@ -167,6 +167,16 @@ impl Hello {
     }
 }
 
+/// Fuzzing: hello ayrıştırıcısı; başarılıysa kodla-çöz gidiş-dönüşü tutarlı olmalı.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_hello(data: &[u8]) {
+    if let Ok(h) = Hello::decode(data) {
+        let again = Hello::decode(&h.encode()).expect("kodlanmış hello yeniden çözülmeli");
+        assert_eq!(again, h);
+    }
+}
+
 /// NTP tarzı dört zaman damgası. §7
 ///
 /// `t1`/`t4` yerel saatle, `t2`/`t3` karşı tarafın saatiyle (ms).

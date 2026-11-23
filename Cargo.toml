@@ -17,6 +17,8 @@ sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# cargo-fuzz `--cfg fuzzing` ile derler (fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [profile.release]
 lto = "thin"

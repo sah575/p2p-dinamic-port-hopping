@@ -81,8 +81,10 @@ impl SessionSecret {
         Self(s)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+    /// Testler ve fuzzing için: sabit bir oturum sırrı.
+    #[cfg(any(test, fuzzing))]
+    #[doc(hidden)]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(Zeroizing::new(bytes))
     }
 
