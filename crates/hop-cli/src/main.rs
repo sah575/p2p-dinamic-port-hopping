@@ -1,9 +1,332 @@
-//! `hop` — masaüstü komut satırı istemcisi (Python `main.py`'nin yerine geçecek).
+//! `hop` — masaüstü komut satırı istemcisi.
+//!
+//! ```text
+//! hop init                       # kimlik üret
+//! hop id                         # PeerId ve paylaşılacak kimlik metnini göster
+//! hop add <ad> <hop2:...>        # kişi ekle
+//! hop contacts                   # kişileri listele
+//! hop listen                     # LAN'da bağlantı bekle (TCP 55000)
+//! hop connect <ad> <ip[:port]>   # LAN'da bir kişiye bağlan
+//! ```
 
-fn main() {
+mod store;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use hop_core::config::{Mode, SessionParams};
+use hop_core::handshake::{Capabilities, LocalHello};
+use hop_core::identity::{Identity, PublicIdentity};
+use hop_core::session::{CloseReason, Session};
+use hop_net::driver::{self, Command, Event, SessionHandle};
+use hop_net::lan::{self, LanError, LanListener, DEFAULT_DISCOVERY_PORT};
+use hop_net::MonoClock;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::oneshot;
+
+use crate::store::{decode_public, encode_public, Store};
+
+#[derive(Parser)]
+#[command(
+    name = "hop",
+    version,
+    about = "P2P dinamik port hopping ile şifreli mesajlaşma"
+)]
+struct Cli {
+    /// Kimlik ve kişilerin tutulduğu klasör (varsayılan: $HOP_HOME ya da ~/.hop)
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Yeni kimlik üretir
+    Init {
+        /// Var olan kimliğin üzerine yaz (eski kimlik kaybolur!)
+        #[arg(long)]
+        force: bool,
+    },
+    /// PeerId'yi ve karşı tarafa verilecek kimlik metnini gösterir
+    Id,
+    /// Kişi listesine ekler
+    Add {
+        name: String,
+        /// Karşı tarafın `hop id` çıktısındaki `hop2:...` metni
+        identity: String,
+    },
+    /// Kişileri listeler
+    Contacts,
+    /// LAN'da gelen bağlantıyı bekler
+    Listen {
+        /// Dinlenecek TCP keşif adresi
+        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_DISCOVERY_PORT)))]
+        bind: SocketAddr,
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+    /// LAN'da bir kişiye bağlanır
+    Connect {
+        /// Kişi adı
+        name: String,
+        /// Karşı tarafın IP adresi (isteğe bağlı `:port`)
+        host: String,
+        #[command(flatten)]
+        session: SessionArgs,
+    },
+}
+
+#[derive(clap::Args, Clone, Copy)]
+struct SessionArgs {
+    /// Port değiştirme aralığı (saniye)
+    #[arg(long, default_value_t = 10)]
+    interval: u32,
+    /// Taşıma modu
+    #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
+    mode: ModeArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Auto,
+    Udp,
+    Tcp,
+}
+
+impl SessionArgs {
+    fn hello(self) -> Result<LocalHello> {
+        let mode = match self.mode {
+            ModeArg::Auto => Mode::Auto,
+            ModeArg::Udp => Mode::Udp,
+            ModeArg::Tcp => bail!("TCP modu henüz desteklenmiyor (şimdilik sadece UDP)"),
+        };
+        let params = SessionParams {
+            interval_ms: self.interval.saturating_mul(1000),
+            mode,
+            ..SessionParams::desktop()
+        };
+        params.validate().context("geçersiz oturum parametresi")?;
+        Ok(LocalHello {
+            params,
+            caps: Capabilities::default(),
+        })
+    }
+}
+
+fn home_dir(arg: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(p) = arg {
+        return Ok(p);
+    }
+    if let Some(p) = std::env::var_os("HOP_HOME") {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME").context("HOME tanımlı değil; --home kullan")?;
+    Ok(PathBuf::from(home).join(".hop"))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let store = Store::new(home_dir(cli.home)?);
+
+    match cli.command {
+        Cmd::Init { force } => {
+            if store.has_identity() && !force {
+                bail!(
+                    "{} içinde zaten bir kimlik var (`hop id` ile bak; üzerine yazmak için --force)",
+                    store.dir().display()
+                );
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let id = Identity::generate(now);
+            store.save_identity(&id)?;
+            println!("Kimlik oluşturuldu: {}", store.dir().display());
+            print_id(&id);
+        }
+        Cmd::Id => print_id(&store.load_identity()?),
+        Cmd::Add { name, identity } => {
+            let id = decode_public(&identity)?;
+            store.add_contact(&name, &id)?;
+            println!("'{name}' eklendi. PeerId: {}", id.peer_id().grouped());
+            println!("Bu PeerId'yi karşı tarafın ekranındakiyle karşılaştır.");
+        }
+        Cmd::Contacts => {
+            let contacts = store.load_contacts()?;
+            if contacts.is_empty() {
+                println!("Kişi yok. `hop add <ad> <hop2:...>` ile ekle.");
+            }
+            for c in contacts {
+                println!("{:<16} {}", c.name, c.identity.peer_id().grouped());
+            }
+        }
+        Cmd::Listen { bind, session } => listen(&store, bind, session).await?,
+        Cmd::Connect {
+            name,
+            host,
+            session,
+        } => connect(&store, &name, &host, session).await?,
+    }
+    Ok(())
+}
+
+fn print_id(id: &Identity) {
+    println!("PeerId: {}", id.peer_id().grouped());
+    println!();
+    println!("Karşı tarafa bunu ver (`hop add <ad> <metin>`):");
+    println!("{}", encode_public(id.public()));
+}
+
+async fn listen(store: &Store, bind: SocketAddr, args: SessionArgs) -> Result<()> {
+    let identity = store.load_identity()?;
+    let contacts = store.load_contacts()?;
+    if contacts.is_empty() {
+        bail!("kişi listesi boş; önce `hop add` ile karşı tarafı ekle");
+    }
+    let known: Vec<PublicIdentity> = contacts.iter().map(|c| c.identity.clone()).collect();
+    let hello = args.hello()?;
+    let clock = MonoClock::new();
+    let listener = LanListener::bind(bind)
+        .await
+        .with_context(|| format!("{bind} dinlenemedi"))?;
     println!(
-        "hop {} (protokol v{}) — henüz geliştirme aşamasında",
-        env!("CARGO_PKG_VERSION"),
-        hop_core::PROTOCOL_VERSION
+        "Bağlantı bekleniyor: {} (PeerId {})",
+        listener.local_addr()?,
+        identity.peer_id().grouped()
     );
+    loop {
+        match listener.accept(&identity, &known, hello, &clock).await {
+            Ok(c) => {
+                let name = contacts
+                    .iter()
+                    .find(|k| k.identity == c.established.remote)
+                    .map(|k| k.name.clone())
+                    .unwrap_or_default();
+                return run_chat(c, name, clock).await;
+            }
+            Err(LanError::UnknownPeer(id)) => {
+                tracing::warn!("tanınmayan cihaz reddedildi: {id}");
+            }
+            Err(e) => tracing::warn!("bağlantı başarısız: {e}"),
+        }
+    }
+}
+
+async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Result<()> {
+    let identity = store.load_identity()?;
+    let contact = store
+        .load_contacts()?
+        .into_iter()
+        .find(|c| c.name == name)
+        .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
+    let addr = match host.parse::<SocketAddr>() {
+        Ok(a) => a,
+        Err(_) => SocketAddr::new(
+            host.parse::<IpAddr>()
+                .with_context(|| format!("geçersiz adres: {host}"))?,
+            DEFAULT_DISCOVERY_PORT,
+        ),
+    };
+    let clock = MonoClock::new();
+    println!("{name} ({addr}) ile bağlantı kuruluyor...");
+    let c = lan::connect(addr, &identity, &contact.identity, args.hello()?, &clock)
+        .await
+        .with_context(|| format!("{addr} ile el sıkışma başarısız"))?;
+    run_chat(c, contact.name, clock).await
+}
+
+async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Result<()> {
+    let e = c.established;
+    if e.params.mode == Mode::Tcp {
+        bail!("karşı taraf TCP modu istiyor; bu sürüm sadece UDP destekliyor");
+    }
+    println!(
+        "Bağlandı: {peer_name} ({}) · her {} sn'de port değişir · /status, /quit",
+        e.remote_peer_id.grouped(),
+        e.params.interval_ms / 1000
+    );
+    let session = Session::new(
+        &e.secret,
+        e.local_index,
+        e.params,
+        c.peer_ip,
+        c.epoch_ms,
+        clock.now_ms(),
+    );
+    let mut handle = driver::spawn(session, c.peer_ip, clock);
+    chat_loop(&mut handle, &peer_name).await
+}
+
+async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
+    loop {
+        tokio::select! {
+            line = lines.next_line(), if stdin_open => match line? {
+                Some(l) => {
+                    let l = l.trim();
+                    match l {
+                        "" => {}
+                        "/quit" | "/q" => { h.commands.send(Command::Close).await.ok(); }
+                        "/status" => {
+                            let (tx, rx) = oneshot::channel();
+                            h.commands.send(Command::Status(tx)).await.ok();
+                            if let Ok(s) = rx.await {
+                                println!(
+                                    "  adım {} · yerel port {} · karşı {} · RTT {} · son paket {} ms önce{}",
+                                    s.step,
+                                    s.local_port.map_or("—".into(), |p| p.to_string()),
+                                    s.peer_addr,
+                                    s.srtt_ms.map_or("—".into(), |r| format!("{r} ms")),
+                                    s.last_recv_ago_ms,
+                                    if s.unacked { " · onay bekleyen var" } else { "" },
+                                );
+                            }
+                        }
+                        text => { h.commands.send(Command::Send(text.as_bytes().to_vec())).await.ok(); }
+                    }
+                }
+                None => {
+                    stdin_open = false;
+                    h.commands.send(Command::Close).await.ok();
+                }
+            },
+            ev = h.events.recv() => match ev {
+                Some(Event::Message(m)) => println!("[{peer}] {}", String::from_utf8_lossy(&m)),
+                Some(Event::StepStarted { step, local_port, peer_port }) => tracing::info!(
+                    "↻ adım {step} · yerel port {} · karşı port {peer_port}",
+                    local_port.map_or("—".into(), |p| p.to_string())
+                ),
+                Some(Event::PeerSilent(true)) => tracing::warn!("{peer} bir süredir sessiz..."),
+                Some(Event::PeerSilent(false)) => tracing::info!("{peer} tekrar ulaşılabilir"),
+                Some(Event::Closed(reason)) => {
+                    let why = match reason {
+                        CloseReason::Local => "oturum kapatıldı",
+                        CloseReason::Remote => "karşı taraf oturumu kapattı",
+                        CloseReason::IdleTimeout => "karşı taraftan uzun süre haber alınamadı",
+                        CloseReason::BindFailed => "port açılamadı",
+                        CloseReason::ProtocolError => "karşı taraf protokol hatası yaptı",
+                        CloseReason::Expired => "oturum süresi doldu",
+                    };
+                    println!("Bağlantı bitti: {why}");
+                    return Ok(());
+                }
+                None => return Ok(()),
+            },
+            _ = tokio::signal::ctrl_c() => {
+                h.commands.send(Command::Close).await.ok();
+            }
+        }
+    }
 }

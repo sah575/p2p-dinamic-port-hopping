@@ -11,8 +11,14 @@ name = "hop"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.5.61", features = ["derive"] }
+data-encoding = "2.11.1"
 hop-core.workspace = true
 hop-net.workspace = true
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "time", "io-util", "io-std", "macros", "sync", "signal"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [lints]
 workspace = true

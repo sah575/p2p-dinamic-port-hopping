@@ -1,1 +1,731 @@
-//! Oturum durum makinesi: hop zaman çizelgesi, AUTO kararı, acil durum — §10–§12.
+//! Oturum durum makinesi — `docs/protocol-v2.md` §7, §10 (LAN alt kümesi).
+//!
+//! I/O yapmaz (quinn-proto tarzı "sans-io"). Ağ katmanı:
+//! 1. Soket olaylarını `handle_packet`, zamanı `handle_timeout` ile verir,
+//! 2. `poll_output` ile çıkan işleri (soket aç/kapat, paket gönder, mesaj teslim) uygular,
+//! 3. Bir sonraki uyanma anını `poll_timeout` ile öğrenir.
+//!
+//! Her adımın kendi UDP soketi vardır. Adım `n+1`'in soketi `start(n+1) − L` anında açılır
+//! (make-before-break), gönderim `start(n+1)`'de yeni sokete geçer, eski soket `G` süre
+//! daha dinlenip kapatılır.
+//!
+//! Bu sürümün kapsamı (LAN): yalnızca UDP, NAT yok, STUN/HOP_ANNOUNCE/acil durum yok.
+//! Karşı tarafın o adımdaki gerçek adresi doğrulanmış paketlerin kaynağından öğrenilir
+//! (peer-reflexive, §10.2); bu sayede bind yedeği (`attempt` 1..3) de çalışır.
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+
+use crate::arq::{ArqError, ArqReceiver, ArqSender};
+use crate::config::{SessionParams, GRACE_MS};
+use crate::frame::{Frame, ACK_LEN};
+use crate::keys::{KeyChain, SessionSecret, StepKeys};
+use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
+use crate::schedule::{port, PeerIndex};
+
+/// Sohbet mesajları için kanal (§8.2).
+pub const CHANNEL_CHAT: u8 = 1;
+/// Kontrol mesajları için kanal.
+pub const CHANNEL_CONTROL: u8 = 0;
+
+/// Bu kadar heartbeat süresi boyunca paket gelmezse karşı taraf "sessiz" sayılır.
+const SILENT_AFTER_HEARTBEATS: u64 = 3;
+/// Bu süre boyunca paket gelmezse oturum kapanır.
+const MIN_IDLE_TIMEOUT_MS: u64 = 30_000;
+
+/// Oturumun kapanma sebebi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Yerel kullanıcı kapattı.
+    Local,
+    /// Karşı taraf CLOSE gönderdi.
+    Remote,
+    /// Uzun süre hiç doğrulanmış paket gelmedi.
+    IdleTimeout,
+    /// Bir adım için hiçbir aday porta bağlanılamadı.
+    BindFailed,
+    /// Karşı taraf protokolü ihlal etti.
+    ProtocolError,
+    /// Oturumun adım sınırı doldu; yeniden el sıkışma gerekli.
+    Expired,
+}
+
+/// Ağ katmanının yapması gereken işler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// `step` için bir UDP soketi aç: adayları sırayla dene, başarılıyı `on_bound` ile bildir.
+    Bind { step: u64, candidates: [u16; 4] },
+    /// `step`'in soketini kapat.
+    CloseSocket { step: u64 },
+    /// Paketi `step`'in soketinden `to` adresine gönder.
+    Transmit {
+        step: u64,
+        to: SocketAddr,
+        packet: Vec<u8>,
+    },
+    /// Uygulamaya teslim edilecek mesaj.
+    Message { channel: u8, data: Vec<u8> },
+    /// Gönderim yeni adıma geçti.
+    StepStarted {
+        step: u64,
+        local_port: Option<u16>,
+        peer_port: u16,
+    },
+    /// Karşı taraftan bir süredir paket gelmiyor (`true`) ya da tekrar geliyor (`false`).
+    PeerSilent(bool),
+    /// Oturum bitti; başka çıktı gelmeyecek.
+    Closed(CloseReason),
+}
+
+/// Anlık durum (arayüz / `/status` için).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub step: u64,
+    pub local_port: Option<u16>,
+    pub peer_addr: SocketAddr,
+    pub srtt_ms: Option<u64>,
+    pub clock_offset_ms: Option<i64>,
+    pub last_recv_ago_ms: u64,
+    pub unacked: bool,
+}
+
+struct StepState {
+    step: u64,
+    sealer: Sealer,
+    opener: Opener,
+    local_port: Option<u16>,
+    peer_addr: SocketAddr,
+}
+
+impl StepState {
+    fn new(keys: &StepKeys, local: PeerIndex, params: &SessionParams, peer_ip: IpAddr) -> Self {
+        let peer_port = port(keys.ports(), params.port_range, local.other(), 0);
+        Self {
+            step: keys.step(),
+            sealer: Sealer::new(keys, local),
+            opener: Opener::new(keys, local),
+            local_port: None,
+            peer_addr: SocketAddr::new(peer_ip, peer_port),
+        }
+    }
+}
+
+pub struct Session {
+    local: PeerIndex,
+    params: SessionParams,
+    peer_ip: IpAddr,
+    /// Adım 0'ın başladığı an (yerel monotonik ms).
+    epoch_ms: u64,
+    chain: KeyChain,
+    current: StepState,
+    next: Option<StepState>,
+    previous: Option<(StepState, u64)>,
+    arq_tx: ArqSender,
+    arq_rx: ArqReceiver,
+    pending_control: Vec<Frame>,
+    next_ping_id: u32,
+    clock_offset_ms: Option<i64>,
+    last_sent_ms: u64,
+    last_recv_ms: u64,
+    silent: bool,
+    closed: bool,
+    outputs: VecDeque<Output>,
+}
+
+impl Session {
+    /// El sıkışmadan sonra oturumu kurar. Adım 0'ın soketi hemen istenir.
+    pub fn new(
+        secret: &SessionSecret,
+        local: PeerIndex,
+        params: SessionParams,
+        peer_ip: IpAddr,
+        epoch_ms: u64,
+        now_ms: u64,
+    ) -> Self {
+        let chain = KeyChain::new(secret);
+        let mut s = Self {
+            local,
+            params,
+            peer_ip,
+            epoch_ms,
+            current: StepState::new(&chain.keys(), local, &params, peer_ip),
+            chain,
+            next: None,
+            previous: None,
+            arq_tx: ArqSender::new(),
+            arq_rx: ArqReceiver::new(),
+            pending_control: Vec::new(),
+            next_ping_id: 0,
+            clock_offset_ms: None,
+            last_sent_ms: now_ms,
+            last_recv_ms: now_ms,
+            silent: false,
+            closed: false,
+            outputs: VecDeque::new(),
+        };
+        s.request_bind(0);
+        s
+    }
+
+    fn start_of(&self, step: u64) -> u64 {
+        self.epoch_ms + step * u64::from(self.params.interval_ms)
+    }
+
+    /// `now`'da hangi adımda olunmalı (epoch'tan önce 0).
+    fn step_at(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.epoch_ms) / u64::from(self.params.interval_ms)
+    }
+
+    fn idle_timeout_ms(&self) -> u64 {
+        (u64::from(self.params.heartbeat_ms) * 10).max(MIN_IDLE_TIMEOUT_MS)
+    }
+
+    fn candidates(&self, keys: &StepKeys) -> [u16; 4] {
+        [0u8, 1, 2, 3].map(|j| port(keys.ports(), self.params.port_range, self.local, j))
+    }
+
+    fn request_bind(&mut self, step: u64) {
+        let candidates = self.candidates(&self.chain.keys());
+        debug_assert_eq!(self.chain.step(), step);
+        self.outputs.push_back(Output::Bind { step, candidates });
+    }
+
+    fn state_mut(&mut self, step: u64) -> Option<&mut StepState> {
+        if self.current.step == step {
+            return Some(&mut self.current);
+        }
+        if let Some(n) = self.next.as_mut().filter(|n| n.step == step) {
+            return Some(n);
+        }
+        self.previous
+            .as_mut()
+            .map(|(p, _)| p)
+            .filter(|p| p.step == step)
+    }
+
+    // ---------- Girdiler ----------
+
+    /// Ağ katmanı `step` için `port`'a bağlandı.
+    pub fn on_bound(&mut self, step: u64, port: u16) {
+        if let Some(s) = self.state_mut(step) {
+            s.local_port = Some(port);
+        }
+    }
+
+    /// Ağ katmanı `step` için hiçbir adaya bağlanamadı.
+    pub fn on_bind_failed(&mut self, _step: u64) {
+        self.close_with(CloseReason::BindFailed);
+    }
+
+    /// Uygulamadan gelen mesajı güvenilir kanala koyar ve gönderir.
+    pub fn send_message(&mut self, channel: u8, data: &[u8], now_ms: u64) -> Result<(), ArqError> {
+        self.arq_tx.send_message(channel, data)?;
+        self.flush(now_ms);
+        Ok(())
+    }
+
+    /// Oturumu kapatır ve karşı tarafa CLOSE gönderir.
+    pub fn close(&mut self, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        self.pending_control.push(Frame::Close { reason: 0 });
+        self.flush(now_ms);
+        self.close_with(CloseReason::Local);
+    }
+
+    /// `step`'in soketine `from`'dan gelen paket.
+    pub fn handle_packet(&mut self, step: u64, from: SocketAddr, packet: &[u8], now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        let Some(state) = self.state_mut(step) else {
+            return;
+        };
+        let Ok(opened) = state.opener.open(packet) else {
+            // §8.3: sessizce at.
+            return;
+        };
+        // Peer-reflexive: karşı tarafın bu adımdaki gerçek adresi.
+        if state.peer_addr != from {
+            state.peer_addr = from;
+        }
+        self.last_recv_ms = now_ms;
+        if self.silent {
+            self.silent = false;
+            self.outputs.push_back(Output::PeerSilent(false));
+        }
+
+        for frame in opened.frames {
+            match frame {
+                Frame::Msg {
+                    channel,
+                    seq,
+                    frag_idx,
+                    frag_cnt,
+                    data,
+                } => {
+                    if self
+                        .arq_rx
+                        .on_msg(channel, seq, frag_idx, frag_cnt, data, now_ms)
+                        .is_err()
+                    {
+                        self.close_with(CloseReason::ProtocolError);
+                        return;
+                    }
+                }
+                Frame::Ack {
+                    cumulative,
+                    largest,
+                    delay_ms,
+                    bitmap,
+                } => self
+                    .arq_tx
+                    .on_ack(cumulative, largest, delay_ms, bitmap, now_ms),
+                Frame::Ping { id, t_send } => self.pending_control.push(Frame::Pong {
+                    id,
+                    t_echo: t_send,
+                    t_recv: now_ms,
+                    t_send: 0, // gönderirken doldurulur
+                }),
+                Frame::Pong {
+                    t_echo,
+                    t_recv,
+                    t_send,
+                    ..
+                } => {
+                    let a = t_recv as i128 - t_echo as i128;
+                    let b = t_send as i128 - now_ms as i128;
+                    self.clock_offset_ms = Some(((a + b) / 2) as i64);
+                }
+                Frame::Probe(c) => self.pending_control.push(Frame::ProbeAck(c)),
+                Frame::Close { .. } => {
+                    self.close_with(CloseReason::Remote);
+                    return;
+                }
+                Frame::ProbeAck(_) | Frame::Datagram(_) | Frame::Padding(_) => {}
+            }
+        }
+        for (channel, data) in self.arq_rx.take_delivered() {
+            self.outputs.push_back(Output::Message { channel, data });
+        }
+        self.flush(now_ms);
+    }
+
+    /// Zamanlayıcı tetiklendi (ya da herhangi bir anda çağrılabilir).
+    pub fn handle_timeout(&mut self, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        // Eski adımın tolerans süresi doldu mu?
+        if let Some((prev, close_at)) = &self.previous {
+            if now_ms >= *close_at {
+                let step = prev.step;
+                self.previous = None;
+                self.outputs.push_back(Output::CloseSocket { step });
+            }
+        }
+
+        let target = self.step_at(now_ms);
+        if target > self.current.step {
+            // Normalde target = current + 1; uyku/askı sonrası birden fazla adım atlanabilir.
+            if self.next.as_ref().map(|n| n.step) != Some(target) && !self.prepare(target) {
+                return;
+            }
+            self.switch(now_ms);
+        } else if self.next.is_none()
+            && now_ms + u64::from(self.params.lead_ms()) >= self.start_of(self.current.step + 1)
+            && !self.prepare(self.current.step + 1)
+        {
+            return;
+        }
+
+        // Canlılık.
+        let quiet = now_ms.saturating_sub(self.last_recv_ms);
+        if quiet >= self.idle_timeout_ms() {
+            self.close_with(CloseReason::IdleTimeout);
+            return;
+        }
+        if !self.silent && quiet >= SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms) {
+            self.silent = true;
+            self.outputs.push_back(Output::PeerSilent(true));
+        }
+        if now_ms.saturating_sub(self.last_sent_ms) >= u64::from(self.params.heartbeat_ms) {
+            self.pending_control.push(Frame::Ping {
+                id: self.next_ping_id,
+                t_send: now_ms,
+            });
+            self.next_ping_id = self.next_ping_id.wrapping_add(1);
+        }
+        self.flush(now_ms);
+    }
+
+    /// Bir sonraki adımı hazırlar (anahtar + soket isteği). Başarısızsa oturum kapanır.
+    fn prepare(&mut self, step: u64) -> bool {
+        if let Some(n) = self.next.take() {
+            // Atlanan bir adım için hazırlanmıştı.
+            self.outputs.push_back(Output::CloseSocket { step: n.step });
+        }
+        if self.chain.advance_to(step).is_err() {
+            self.close_with(CloseReason::Expired);
+            return false;
+        }
+        let keys = self.chain.keys();
+        self.next = Some(StepState::new(
+            &keys,
+            self.local,
+            &self.params,
+            self.peer_ip,
+        ));
+        self.request_bind(step);
+        true
+    }
+
+    fn switch(&mut self, now_ms: u64) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        if let Some((old, _)) = self.previous.take() {
+            self.outputs
+                .push_back(Output::CloseSocket { step: old.step });
+        }
+        let new_start = self.start_of(next.step);
+        let old = std::mem::replace(&mut self.current, next);
+        self.previous = Some((old, new_start.max(now_ms) + u64::from(GRACE_MS)));
+        // Onaylanmamış her şey yeni yoldan hemen gitsin (§9).
+        self.arq_tx.on_path_change();
+        self.outputs.push_back(Output::StepStarted {
+            step: self.current.step,
+            local_port: self.current.local_port,
+            peer_port: self.current.peer_addr.port(),
+        });
+    }
+
+    fn close_with(&mut self, reason: CloseReason) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let mut steps = vec![self.current.step];
+        steps.extend(self.next.as_ref().map(|n| n.step));
+        steps.extend(self.previous.as_ref().map(|(p, _)| p.step));
+        for step in steps {
+            self.outputs.push_back(Output::CloseSocket { step });
+        }
+        self.outputs.push_back(Output::Closed(reason));
+    }
+
+    /// Bekleyen ACK/kontrol/veri frame'lerini paketleyip mevcut adımın soketinden gönderir.
+    fn flush(&mut self, now_ms: u64) {
+        let Some(_) = self.current.local_port else {
+            // Soket henüz hazır değil; bağlanınca bir sonraki zamanlayıcıda gönderilir.
+            return;
+        };
+        loop {
+            let mut frames = Vec::new();
+            let mut budget = MAX_PLAINTEXT_LEN;
+            if let Some(ack) = self.arq_rx.poll_ack(now_ms) {
+                budget -= ACK_LEN;
+                frames.push(ack);
+            }
+            while let Some(f) = self.pending_control.pop() {
+                let f = match f {
+                    Frame::Pong {
+                        id, t_echo, t_recv, ..
+                    } => Frame::Pong {
+                        id,
+                        t_echo,
+                        t_recv,
+                        t_send: now_ms,
+                    },
+                    other => other,
+                };
+                budget -= f.encoded_len();
+                frames.push(f);
+            }
+            let data = self.arq_tx.poll_frames(now_ms, budget);
+            let more = !data.is_empty();
+            frames.extend(data);
+            if frames.is_empty() {
+                break;
+            }
+            match self.current.sealer.seal(&frames) {
+                Ok(packet) => {
+                    self.outputs.push_back(Output::Transmit {
+                        step: self.current.step,
+                        to: self.current.peer_addr,
+                        packet,
+                    });
+                    self.last_sent_ms = now_ms;
+                }
+                Err(_) => {
+                    self.close_with(CloseReason::Expired);
+                    return;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+
+    // ---------- Çıktılar ----------
+
+    pub fn poll_output(&mut self) -> Option<Output> {
+        self.outputs.pop_front()
+    }
+
+    /// Bir sonraki `handle_timeout` çağrısının yapılması gereken an.
+    pub fn poll_timeout(&self) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        let next_start = self.start_of(self.current.step + 1);
+        let mut t = vec![
+            if self.next.is_some() {
+                next_start
+            } else {
+                next_start.saturating_sub(u64::from(self.params.lead_ms()))
+            },
+            self.last_sent_ms + u64::from(self.params.heartbeat_ms),
+            self.last_recv_ms + self.idle_timeout_ms(),
+        ];
+        if !self.silent {
+            t.push(
+                self.last_recv_ms + SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms),
+            );
+        }
+        t.extend(self.previous.as_ref().map(|(_, at)| *at));
+        t.extend(self.arq_tx.next_timeout());
+        if self.arq_tx.has_pending() && self.current.local_port.is_some() {
+            t.push(0);
+        }
+        t.into_iter().min()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn status(&self, now_ms: u64) -> Status {
+        Status {
+            step: self.current.step,
+            local_port: self.current.local_port,
+            peer_addr: self.current.peer_addr,
+            srtt_ms: self.arq_tx.rtt().srtt_ms(),
+            clock_offset_ms: self.clock_offset_ms,
+            last_recv_ago_ms: now_ms.saturating_sub(self.last_recv_ms),
+            unacked: !self.arq_tx.is_idle(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SessionParams;
+    use std::net::Ipv4Addr;
+
+    const A_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    const B_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+    fn params() -> SessionParams {
+        SessionParams {
+            interval_ms: 2_000,
+            heartbeat_ms: 500,
+            start_delay_ms: 500,
+            ..SessionParams::desktop()
+        }
+    }
+
+    /// İki oturumu bellek içi bir "ağ" ile birbirine bağlayan simülasyon.
+    struct Net {
+        a: Session,
+        b: Session,
+        now: u64,
+        /// (varış anı, alıcı A mı, adım, kaynak, paket)
+        wire: Vec<(u64, bool, u64, SocketAddr, Vec<u8>)>,
+        /// Her tarafın açık soketleri: (adım, port)
+        a_socks: Vec<(u64, u16)>,
+        b_socks: Vec<(u64, u16)>,
+        a_msgs: Vec<Vec<u8>>,
+        b_msgs: Vec<Vec<u8>>,
+        a_steps: Vec<u64>,
+        closed: Vec<(bool, CloseReason)>,
+        drop_all: bool,
+    }
+
+    impl Net {
+        fn new() -> Self {
+            let secret = SessionSecret::from_bytes([42; 32]);
+            let a = Session::new(&secret, PeerIndex::A, params(), B_IP, 500, 0);
+            let b = Session::new(&secret, PeerIndex::B, params(), A_IP, 500, 0);
+            let mut n = Self {
+                a,
+                b,
+                now: 0,
+                wire: Vec::new(),
+                a_socks: Vec::new(),
+                b_socks: Vec::new(),
+                a_msgs: Vec::new(),
+                b_msgs: Vec::new(),
+                a_steps: Vec::new(),
+                closed: Vec::new(),
+                drop_all: false,
+            };
+            n.pump();
+            n
+        }
+
+        fn pump(&mut self) {
+            for is_a in [true, false] {
+                loop {
+                    let s = if is_a { &mut self.a } else { &mut self.b };
+                    let Some(out) = s.poll_output() else { break };
+                    let socks = if is_a {
+                        &mut self.a_socks
+                    } else {
+                        &mut self.b_socks
+                    };
+                    match out {
+                        Output::Bind { step, candidates } => {
+                            socks.push((step, candidates[0]));
+                            let s = if is_a { &mut self.a } else { &mut self.b };
+                            s.on_bound(step, candidates[0]);
+                        }
+                        Output::CloseSocket { step } => socks.retain(|(st, _)| *st != step),
+                        Output::Transmit { step, to, packet } => {
+                            let from_ip = if is_a { A_IP } else { B_IP };
+                            let from_port = socks.iter().find(|(s, _)| *s == step).unwrap().1;
+                            if !self.drop_all {
+                                // Alıcı, hedef portu dinleyen soketin adımına teslim eder.
+                                self.wire.push((
+                                    self.now + 5,
+                                    !is_a,
+                                    u64::from(to.port()),
+                                    SocketAddr::new(from_ip, from_port),
+                                    packet,
+                                ));
+                            }
+                        }
+                        Output::Message { data, .. } => {
+                            if is_a {
+                                self.a_msgs.push(data)
+                            } else {
+                                self.b_msgs.push(data)
+                            }
+                        }
+                        Output::StepStarted { step, .. } => {
+                            if is_a {
+                                self.a_steps.push(step)
+                            }
+                        }
+                        Output::PeerSilent(_) => {}
+                        Output::Closed(r) => self.closed.push((is_a, r)),
+                    }
+                }
+            }
+        }
+
+        fn run_until(&mut self, end: u64) {
+            while self.now < end {
+                self.now += 5;
+                let now = self.now;
+                let (due, rest): (Vec<_>, Vec<_>) =
+                    self.wire.drain(..).partition(|(t, ..)| *t <= now);
+                self.wire = rest;
+                for (_, to_a, port, from, packet) in due {
+                    let socks = if to_a { &self.a_socks } else { &self.b_socks };
+                    // Port'u dinleyen soket yoksa paket kaybolur.
+                    if let Some((step, _)) = socks.iter().find(|(_, p)| u64::from(*p) == port) {
+                        let s = if to_a { &mut self.a } else { &mut self.b };
+                        s.handle_packet(*step, from, &packet, now);
+                    }
+                }
+                for s in [&mut self.a, &mut self.b] {
+                    if s.poll_timeout().is_some_and(|t| t <= now) {
+                        s.handle_timeout(now);
+                    }
+                }
+                self.pump();
+            }
+        }
+    }
+
+    #[test]
+    fn messages_flow_across_hops() {
+        let mut n = Net::new();
+        n.run_until(600);
+        n.a.send_message(CHANNEL_CHAT, b"merhaba", n.now).unwrap();
+        n.pump();
+        n.run_until(1_000);
+        assert_eq!(n.b_msgs, vec![b"merhaba".to_vec()]);
+
+        // Birkaç hop sonra iki yönde de çalışıyor.
+        n.run_until(7_000);
+        assert!(n.a_steps.len() >= 3, "adımlar: {:?}", n.a_steps);
+        n.b.send_message(CHANNEL_CHAT, b"selam", n.now).unwrap();
+        n.pump();
+        n.run_until(7_500);
+        assert_eq!(n.a_msgs, vec![b"selam".to_vec()]);
+        assert!(n.closed.is_empty());
+        // Aynı anda en fazla üç soket açık: önceki (G süresince), mevcut, sonraki (L önceden).
+        assert!(n.a_socks.len() <= 3, "{:?}", n.a_socks);
+    }
+
+    #[test]
+    fn message_sent_right_before_hop_survives() {
+        let mut n = Net::new();
+        // Adım 1, 2500 ms'de başlıyor; tam sınırdan hemen önce gönder.
+        n.run_until(2_495);
+        n.a.send_message(CHANNEL_CHAT, b"sinirda", n.now).unwrap();
+        n.pump();
+        n.run_until(3_500);
+        assert_eq!(n.b_msgs, vec![b"sinirda".to_vec()]);
+    }
+
+    #[test]
+    fn ports_change_every_step() {
+        let mut n = Net::new();
+        let mut seen = Vec::new();
+        for end in [1_000, 3_000, 5_000, 7_000] {
+            n.run_until(end);
+            seen.push(n.a.status(n.now).local_port.unwrap());
+        }
+        seen.dedup();
+        assert!(seen.len() >= 3, "portlar: {seen:?}");
+    }
+
+    #[test]
+    fn silence_and_idle_timeout() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        n.drop_all = true;
+        n.run_until(1_000 + 3 * 500 + 100);
+        n.run_until(1_000 + MIN_IDLE_TIMEOUT_MS + 100);
+        assert!(n.closed.contains(&(true, CloseReason::IdleTimeout)));
+    }
+
+    #[test]
+    fn close_reaches_peer() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        n.a.close(n.now);
+        n.pump();
+        n.run_until(1_100);
+        assert!(n.closed.contains(&(true, CloseReason::Local)));
+        assert!(n.closed.contains(&(false, CloseReason::Remote)));
+    }
+
+    #[test]
+    fn forged_packet_ignored() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        let before = n.b.status(n.now);
+        let step = before.step;
+        n.b.handle_packet(step, "10.9.9.9:1234".parse().unwrap(), &[0x40; 64], n.now);
+        // Sahte paket karşı adresi değiştirmedi, oturum açık.
+        assert_eq!(n.b.status(n.now).peer_addr, before.peer_addr);
+        assert!(!n.b.is_closed());
+    }
+}

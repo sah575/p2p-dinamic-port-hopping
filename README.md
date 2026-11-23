@@ -32,6 +32,34 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 ```
 
+## Kullanım (LAN)
+
+Her iki bilgisayarda:
+
+```bash
+cargo build --release
+./target/release/hop init        # kimlik üret
+./target/release/hop id          # PeerId + paylaşılacak hop2:... metni
+```
+
+Kimlik metinlerini karşılıklı ekleyin ve ekranlardaki PeerId'leri karşılaştırın:
+
+```bash
+./target/release/hop add ali hop2:....
+```
+
+Bir taraf dinler, diğeri bağlanır:
+
+```bash
+./target/release/hop listen
+```
+
+```bash
+./target/release/hop connect ali 192.168.1.22
+```
+
+Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
+
 ## Durum
 
 - [x] Protokol v2 taslağı
@@ -39,7 +67,8 @@ cargo fmt --all
 - [x] Kimlik, anahtar çizelgesi ve Noise IK/XX el sıkışması (§4, §6)
 - [x] Paket formatı, ChaCha20-Poly1305 şifreleme, replay penceresi, TCP çerçeveleme (§8)
 - [x] Güvenilir mesaj kanalı: ARQ, RTO, parçalama, sıralı teslim (§9)
-- [ ] LAN modunda uçtan uca çalışan CLI
+- [x] LAN modunda uçtan uca çalışan CLI (UDP, make-before-break hopping)
+- [ ] TCP/AUTO, acil durum, çalışırken config değişikliği (§11–§13)
 - [ ] Rendezvous sunucusu + coturn
 - [ ] WAN: STUN, hole punching, relay
 - [ ] Masaüstü uygulaması (Tauri), Android, iOS

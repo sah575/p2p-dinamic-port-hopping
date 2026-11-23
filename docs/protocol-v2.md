@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.4 — §4, §6, §8 ve §9 uygulandı (`hop-core`) |
+| **Durum** | Taslak 0.5 — §4, §6, §8, §9 ve LAN modu (UDP) uygulandı |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -190,7 +190,16 @@ Adım n için (chain_n'den):
 - Oturum en fazla **1 saat** ya da **2^20 adım** sürer; sonra yeni bir Noise el sıkışmasıyla yeni oturum açılır (yeni geçici DH → ele geçirme sonrası güvenlik).
 
 ### 6.4 LAN modu (sunucusuz)
-Rendezvous yoksa (`--lan`), v1'e benzer şekilde: A sabit bir keşif portunda (varsayılan 55000) dinler, B bağlanır; ancak bu soket üzerinden **sadece Noise el sıkışma mesajları** taşınır (düz metin public key takası yok, çünkü anahtarlar eşleştirmeden bilinir). Adım 0 için `HOP_ANNOUNCE`'lar da bu soket üzerinden, Noise transport ile şifreli gönderilir; ardından keşif soketi kapanır. Adım 0'da henüz ölçüm olmadığı için ağ durumu STABLE kabul edilir.
+Rendezvous yoksa dinleyen taraf bir **TCP keşif portunda** (varsayılan 55000) bekler. Bu bağlantı üzerinden yalnızca şunlar geçer (her biri `u16 uzunluk ‖ veri`):
+
+1. Noise IK mesaj 0 (başlatan → dinleyen)
+2. Noise IK mesaj 1 (dinleyen → başlatan)
+3. **START** (başlatan → dinleyen, sinyal kanalının Noise transport şifrelemesiyle): `start_in_ms u32`, yani adım 0'a kalan süre.
+
+- Düz metin public key takası yoktur; anahtarlar eşleştirmeden bilinir. Dinleyen taraf yalnızca kişi listesindeki kimlikleri kabul eder.
+- **Adım 0'ın zamanlaması:** Başlatan için `epoch = el sıkışma sonu + start_delay`. Başlatan `start_in = start_delay − RTT/2` gönderir (RTT, el sıkışmadaki saat örneğinden). Dinleyen için `epoch = START'ın alındığı an + start_in`. Böylece iki taraf adım 0'a aynı anda girer.
+- Ardından keşif bağlantısı kapanır. Adım 0'da henüz ölçüm olmadığı için ağ durumu STABLE kabul edilir.
+- **LAN'da HOP_ANNOUNCE gerekmez:** NAT olmadığı için karşı tarafın her adımdaki portu `port(n, karşı, 0)` ile hesaplanır. Karşı taraf bind yedeğine (`j ≥ 1`) düştüyse gerçek adresi, ondan gelen ilk doğrulanmış paketin kaynağından öğrenilir (peer-reflexive).
 
 ### 6.5 Oturum parametreleri
 Her taraf kendi tercihini hello'da gönderir. Sonuç iki tercihin **simetrik** bir fonksiyonudur; bu yüzden iki taraf mesaj sırasından bağımsız olarak aynı sonuca ulaşır:
@@ -463,7 +472,7 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 
 | Faz | İçerik | Bu dokümandaki bölümler |
 |---|---|---|
-| 1 | `hop-core` (paket, anahtar çizelgesi, PRF, ARQ, durum makinesi) + `hop-cli`, LAN modu | §4, §6.3–6.5, §7–§11, §13 |
+| 1 | `hop-core` (paket, anahtar çizelgesi, PRF, ARQ, durum makinesi) + `hop-cli`, LAN modu — **v0 tamam:** UDP, make-before-break hopping, sohbet. Eksik: TCP/AUTO (§11), acil durum (§12), config değişikliği (§13), PING/PONG ile sürekli saat düzeltmesi (§7) | §4, §6.3–6.5, §7–§11, §13 |
 | 2 | `hop-server` (rendezvous) + coturn (docker-compose) | §6.1 |
 | 3 | WAN: STUN, NAT testi, hole punching, relay, acil durum koordinasyonu | §10.2–10.6, §12 |
 | 4 | Masaüstü uygulaması (Tauri 2) | §15 |
