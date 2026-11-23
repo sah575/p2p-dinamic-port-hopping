@@ -28,7 +28,9 @@ use hop_proto::nickname;
 use crate::db::{
     Account, Db, FriendError, PeerEntry, RegisterError, RequestOutcome, SetNicknameError,
 };
-use crate::online::{Event, Online, OnlineGuard};
+use crate::online::{Delivery, Event, Online, OnlineGuard};
+use crate::turn::TurnConfig;
+use hop_proto::msg::MAX_SIGNAL_BYTES;
 use tokio::sync::mpsc;
 
 /// Sunucu ayarları.
@@ -47,6 +49,8 @@ pub struct Options {
     pub lookups_per_min: f64,
     /// Bağlantı başına saatte `friend_request` (spam'e karşı).
     pub friend_requests_per_hour: f64,
+    /// TURN (coturn) ayarlıysa kimlik bilgisi verilir.
+    pub turn: Option<TurnConfig>,
 }
 
 impl Default for Options {
@@ -59,6 +63,7 @@ impl Default for Options {
             idle_timeout: Duration::from_secs(90),
             lookups_per_min: 30.0,
             friend_requests_per_hour: 20.0,
+            turn: None,
         }
     }
 }
@@ -450,7 +455,9 @@ impl Conn {
                 | ClientMsg::FriendRequest { .. }
                 | ClientMsg::Requests
                 | ClientMsg::Respond { .. }
-                | ClientMsg::Friends,
+                | ClientMsg::Friends
+                | ClientMsg::Signal { .. }
+                | ClientMsg::TurnCredentials,
             ) => reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı")),
             (State::Authenticated { peer_id, .. }, ClientMsg::FriendRequest { to }) => {
                 if !self.request_limiter.allow() {
@@ -464,7 +471,7 @@ impl Conn {
                             Ok(info) => {
                                 self.server
                                     .online
-                                    .notify(&to, ServerMsg::FriendRequestIn { from: info });
+                                    .deliver(&to, ServerMsg::FriendRequestIn { from: info });
                             }
                             Err(e) => return internal(e),
                         }
@@ -493,6 +500,58 @@ impl Conn {
                     Ok(Err(e)) => reply(friend_error(e)),
                     Err(e) => internal(e),
                 }
+            }
+            (State::Authenticated { peer_id, .. }, ClientMsg::Signal { to, blob }) => {
+                if blob.0.len() > MAX_SIGNAL_BYTES {
+                    return reply(error(ErrorCode::BadRequest, "sinyal en fazla 4 KiB"));
+                }
+                match self.server.db.are_friends(peer_id, &to) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return reply(error(
+                            ErrorCode::NotFriends,
+                            "sinyal yalnızca arkadaşlara gönderilebilir",
+                        ))
+                    }
+                    Err(e) => return internal(e),
+                }
+                let msg = ServerMsg::SignalIn {
+                    from: peer_id.clone(),
+                    blob,
+                };
+                match self.server.online.deliver(&to, msg) {
+                    Delivery::Delivered => reply(ServerMsg::Ok),
+                    Delivery::Offline => {
+                        reply(error(ErrorCode::PeerOffline, "alıcı çevrimiçi değil"))
+                    }
+                    Delivery::Full => {
+                        reply(error(ErrorCode::PeerBusy, "alıcı meşgul, tekrar dene"))
+                    }
+                }
+            }
+            (State::Authenticated { peer_id, .. }, ClientMsg::TurnCredentials) => {
+                let Some(turn) = &self.server.opts.turn else {
+                    return reply(error(ErrorCode::Unavailable, "bu sunucuda TURN yok"));
+                };
+                // Relay bant genişliği yabancılara açılmaz: en az bir arkadaş gerekir.
+                match self.server.db.friends(peer_id) {
+                    Ok(f) if !f.is_empty() => {}
+                    Ok(_) => {
+                        return reply(error(
+                            ErrorCode::NotFriends,
+                            "TURN için en az bir arkadaş gerekli",
+                        ))
+                    }
+                    Err(e) => return internal(e),
+                }
+                let (username, password) =
+                    crate::turn::credentials(&turn.secret, peer_id, now(), turn.ttl);
+                reply(ServerMsg::TurnCredentials {
+                    username,
+                    password,
+                    ttl: turn.ttl.as_secs(),
+                    urls: turn.urls.clone(),
+                })
             }
             (State::Authenticated { peer_id, .. }, ClientMsg::Friends) => {
                 match self.server.db.friends(peer_id) {
@@ -571,19 +630,28 @@ impl Conn {
         };
         match self.me(since) {
             Ok(me) => {
-                self.server
-                    .online
-                    .notify(other, ServerMsg::FriendAdded { friend: me });
+                self.server.online.deliver(
+                    other,
+                    ServerMsg::FriendAdded {
+                        friend: Friend {
+                            info: me,
+                            online: true,
+                        },
+                    },
+                );
             }
             Err(e) => return internal(e),
         }
         tracing::info!(peer = %other, "arkadaşlık kuruldu");
         reply(ServerMsg::FriendAdded {
-            friend: PeerInfo {
-                peer_id: other_acc.peer_id,
-                nickname: other_acc.nickname,
-                identity: B64(other_acc.identity),
-                since,
+            friend: Friend {
+                online: self.server.online.is_online(&other_acc.peer_id),
+                info: PeerInfo {
+                    peer_id: other_acc.peer_id,
+                    nickname: other_acc.nickname,
+                    identity: B64(other_acc.identity),
+                    since,
+                },
             },
         })
     }

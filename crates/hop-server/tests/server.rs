@@ -6,10 +6,11 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use hop_core::identity::Identity;
 use hop_proto::client::{connect, ClientStream};
-use hop_proto::msg::{ClientMsg, Envelope, ErrorCode, ServerMsg, B64};
+use hop_proto::msg::{ClientMsg, Envelope, ErrorCode, ServerMsg, B64, MAX_SIGNAL_BYTES};
 use hop_proto::{auth, tls};
 use hop_server::db::{format_invite, Db};
 use hop_server::server::{serve, Options, Server};
+use hop_server::turn::TurnConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
@@ -669,15 +670,15 @@ async fn friend_request_accept_with_live_notifications() {
     };
     match req(&mut b, accept.clone()).await {
         Some(ServerMsg::FriendAdded { friend }) => {
-            assert_eq!(friend.peer_id, alice.peer_id().to_string());
-            assert_eq!(friend.identity.0, alice.public().encode());
+            assert_eq!(friend.info.peer_id, alice.peer_id().to_string());
+            assert_eq!(friend.info.identity.0, alice.public().encode());
         }
         other => panic!("{other:?}"),
     }
     match recv(&mut a).await {
         Some(ServerMsg::FriendAdded { friend }) => {
-            assert_eq!(friend.peer_id, bob.peer_id().to_string());
-            assert_eq!(friend.nickname.as_deref(), Some("bob"));
+            assert_eq!(friend.info.peer_id, bob.peer_id().to_string());
+            assert_eq!(friend.info.nickname.as_deref(), Some("bob"));
         }
         other => panic!("{other:?}"),
     }
@@ -696,17 +697,19 @@ async fn friend_request_accept_with_live_notifications() {
         ErrorCode::AlreadyFriends
     );
 
-    // Bob çıkınca listede çevrimdışı görünür.
+    // Bob çıkınca Alice'e varlık bildirimi gelir; listede çevrimdışı görünür.
     drop(b);
-    let mut online = true;
-    for _ in 0..50 {
-        online = friends(&mut a).await[0].1;
-        if !online {
-            break;
+    match recv(&mut a).await {
+        Some(ServerMsg::Presence { peer_id, online }) => {
+            assert_eq!(peer_id, bob.peer_id().to_string());
+            assert!(!online);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        other => panic!("presence bekleniyordu: {other:?}"),
     }
-    assert!(!online, "bob hâlâ çevrimiçi görünüyor");
+    assert_eq!(
+        friends(&mut a).await,
+        vec![(bob.peer_id().to_string(), false)]
+    );
 }
 
 #[tokio::test]
@@ -759,11 +762,11 @@ async fn mutual_requests_become_friends() {
     ));
     assert!(matches!(
         req(&mut b, friend_request(&alice)).await,
-        Some(ServerMsg::FriendAdded { friend }) if friend.peer_id == alice.peer_id().to_string()
+        Some(ServerMsg::FriendAdded { friend }) if friend.info.peer_id == alice.peer_id().to_string()
     ));
     assert!(matches!(
         recv(&mut a).await,
-        Some(ServerMsg::FriendAdded { friend }) if friend.peer_id == bob.peer_id().to_string()
+        Some(ServerMsg::FriendAdded { friend }) if friend.info.peer_id == bob.peer_id().to_string()
     ));
 }
 
@@ -850,4 +853,164 @@ async fn friend_request_rate_limit() {
         ErrorCode::RateLimited
     );
     assert!(recv(&mut a).await.is_none());
+}
+
+// ---- Varlık, sinyal, TURN (2.5) ----
+
+/// İki arkadaş, ikisi de bağlı; bildirimler tüketilmiş.
+async fn friends_pair(ts: &TestServer) -> (Identity, Identity, ClientStream, ClientStream) {
+    let (alice, bob) = (Identity::generate(1), Identity::generate(1));
+    let mut a = registered(ts, &alice, None).await;
+    let mut b = registered(ts, &bob, None).await;
+    req(&mut a, friend_request(&bob)).await.unwrap();
+    assert!(matches!(
+        recv(&mut b).await,
+        Some(ServerMsg::FriendRequestIn { .. })
+    ));
+    let accept = ClientMsg::Respond {
+        from: alice.peer_id().to_string(),
+        accept: true,
+    };
+    match req(&mut b, accept).await {
+        Some(ServerMsg::FriendAdded { friend }) => assert!(friend.online),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::FriendAdded { .. })
+    ));
+    (alice, bob, a, b)
+}
+
+#[tokio::test]
+async fn presence_goes_only_to_friends() {
+    let ts = start(open()).await;
+    let (alice, bob, mut a, b) = friends_pair(&ts).await;
+    let mut stranger = registered(&ts, &Identity::generate(1), None).await;
+
+    drop(b);
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::Presence { peer_id, online: false }) if peer_id == bob.peer_id().to_string()
+    ));
+    let (_b, _) = login(&ts, &bob).await;
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::Presence { peer_id, online: true }) if peer_id == bob.peer_id().to_string()
+    ));
+    // Arkadaş olmayan hiçbir varlık bildirimi almadı: sıradaki mesajı kendi cevabı.
+    assert!(matches!(
+        req(&mut stranger, ClientMsg::Ping).await,
+        Some(ServerMsg::Pong)
+    ));
+    let _ = alice;
+}
+
+#[tokio::test]
+async fn signal_between_friends() {
+    let ts = start(open()).await;
+    let (alice, bob, mut a, mut b) = friends_pair(&ts).await;
+    let blob = vec![0xAB; MAX_SIGNAL_BYTES];
+    let sig = |to: &Identity, blob: Vec<u8>| ClientMsg::Signal {
+        to: to.peer_id().to_string(),
+        blob: B64(blob),
+    };
+
+    assert!(matches!(
+        req(&mut a, sig(&bob, blob.clone())).await,
+        Some(ServerMsg::Ok)
+    ));
+    match recv(&mut b).await {
+        Some(ServerMsg::SignalIn { from, blob: got }) => {
+            assert_eq!(from, alice.peer_id().to_string());
+            assert_eq!(got.0, blob, "içerik değişmeden iletilmeli");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Ters yön.
+    assert!(matches!(
+        req(&mut b, sig(&alice, b"cevap".to_vec())).await,
+        Some(ServerMsg::Ok)
+    ));
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::SignalIn { blob, .. }) if blob.0 == b"cevap"
+    ));
+
+    // 4 KiB sınırı.
+    assert_eq!(
+        error_code(req(&mut a, sig(&bob, vec![0; MAX_SIGNAL_BYTES + 1])).await),
+        ErrorCode::BadRequest
+    );
+    // Arkadaş olmayana sinyal yok.
+    let carol = Identity::generate(1);
+    let _c = registered(&ts, &carol, None).await;
+    assert_eq!(
+        error_code(req(&mut a, sig(&carol, b"x".to_vec())).await),
+        ErrorCode::NotFriends
+    );
+    // Çevrimdışı arkadaşa sinyal yok.
+    drop(b);
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::Presence { online: false, .. })
+    ));
+    assert_eq!(
+        error_code(req(&mut a, sig(&bob, b"x".to_vec())).await),
+        ErrorCode::PeerOffline
+    );
+}
+
+#[tokio::test]
+async fn turn_credentials_rules() {
+    // TURN ayarlı değil.
+    let ts = start(open()).await;
+    let (_, _, mut a, _b) = friends_pair(&ts).await;
+    assert_eq!(
+        error_code(req(&mut a, ClientMsg::TurnCredentials).await),
+        ErrorCode::Unavailable
+    );
+
+    let ts = start(Options {
+        turn: Some(TurnConfig {
+            secret: "hop-test-secret".into(),
+            urls: vec!["turn:192.0.2.1:3478?transport=udp".into()],
+            ttl: Duration::from_secs(600),
+        }),
+        ..open()
+    })
+    .await;
+    // Arkadaşı olmayan alamaz.
+    let mut lonely = registered(&ts, &Identity::generate(1), None).await;
+    assert_eq!(
+        error_code(req(&mut lonely, ClientMsg::TurnCredentials).await),
+        ErrorCode::NotFriends
+    );
+
+    let (alice, _, mut a, _b) = friends_pair(&ts).await;
+    let before = now();
+    match req(&mut a, ClientMsg::TurnCredentials).await {
+        Some(ServerMsg::TurnCredentials {
+            username,
+            password,
+            ttl,
+            urls,
+        }) => {
+            assert_eq!(ttl, 600);
+            assert_eq!(urls, vec!["turn:192.0.2.1:3478?transport=udp"]);
+            let (expiry, pid) = username.split_once(':').unwrap();
+            assert_eq!(pid, alice.peer_id().to_string());
+            let expiry: i64 = expiry.parse().unwrap();
+            assert!((before + 600..=now() + 600).contains(&expiry));
+            // coturn'ün yapacağı kontrol.
+            let (_, want) = hop_server::turn::credentials(
+                "hop-test-secret",
+                pid,
+                expiry - 600,
+                Duration::from_secs(600),
+            );
+            assert_eq!(password, want);
+        }
+        other => panic!("{other:?}"),
+    }
 }

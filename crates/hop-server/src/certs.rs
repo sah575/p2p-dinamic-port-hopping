@@ -4,6 +4,7 @@
 //! <dizin>/cert.pem   sertifika (istemciler parmak izini sabitler)
 //! <dizin>/key.pem    özel anahtar (0600)
 //! <dizin>/hop.db     SQLite veritabanı
+//! <dizin>/turn.secret coturn `static-auth-secret` (0600, ilk TURN kullanımında üretilir)
 //! ```
 
 use std::fs;
@@ -32,6 +33,29 @@ impl ServerDir {
 
     pub fn db_path(&self) -> PathBuf {
         self.dir.join("hop.db")
+    }
+
+    pub fn turn_secret_path(&self) -> PathBuf {
+        self.dir.join("turn.secret")
+    }
+
+    /// coturn ile paylaşılan sır; yoksa üretir (32 rastgele bayt, hex).
+    pub fn turn_secret(&self) -> Result<String> {
+        let path = self.turn_secret_path();
+        if !path.exists() {
+            let mut raw = [0u8; 32];
+            getrandom::fill(&mut raw).expect("işletim sisteminin rastgele sayı üreteci");
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            write_private(&path, hex.as_bytes())?;
+        }
+        let secret = fs::read_to_string(&path)
+            .with_context(|| format!("{} okunamadı", path.display()))?
+            .trim()
+            .to_string();
+        if secret.len() < 16 {
+            bail!("{} çok kısa (en az 16 karakter)", path.display());
+        }
+        Ok(secret)
     }
 
     /// Yeni sertifika ve anahtar üretir. Varsa üzerine yazmaz (istemcilerin sabitlediği

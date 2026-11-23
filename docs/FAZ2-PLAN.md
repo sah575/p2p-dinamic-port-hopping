@@ -138,16 +138,16 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 | C→S | `requests` | → `requests_list {incoming, outgoing}` |
 | C→S | `respond {from, accept}` | Kabulde iki tarafa `friend_added {friend}` (kabul edene cevap, gönderene bildirim). Ret → `ok`; gönderene **bildirilmez** |
 | C→S | `friends` | → `friends_list {friends}`: her biri `peer_id, nickname, identity, since, online` |
-| S→C | `presence {peer_id, online}` | **Sadece arkadaşlara** bildirilir |
-| C→S | `signal {to, blob}` | Sadece arkadaş + çevrimiçi; `blob` Noise mesajı (sunucu okuyamaz), ≤ 4 KiB |
-| S→C | `signal_in {from, blob}` | |
-| C→S | `turn_credentials` | coturn REST: `username = bitiş:peer_id`, `password = HMAC-SHA1(sır, username)`, 10 dk |
+| S→C | `presence {peer_id, online}` | Hesap bağlanınca/çıkınca **yalnızca çevrimiçi arkadaşlarına** bildirilir (ikinci girişte tekrar bildirilmez) |
+| C→S | `signal {to, blob}` | Sadece arkadaş + çevrimiçi; `blob` Noise mesajı (sunucu okuyamaz), ≤ 4 KiB → `ok`, ya da `not_friends` / `peer_offline` / `peer_busy` |
+| S→C | `signal_in {from, blob}` | İçerik değiştirilmeden iletilir |
+| C→S | `turn_credentials` | coturn REST: `username = bitiş:peer_id`, `password = base64(HMAC-SHA1(sır, username))`, 10 dk → `turn_credentials {username, password, ttl, urls}`. En az bir arkadaş gerekir; TURN ayarlı değilse `unavailable`. Formül OpenSSL ile üretilmiş test vektörüyle doğrulanır |
 | C→S | `push_register {platform, token}` | Faz 5 |
 | C↔S | `ping` / `pong` | 25 sn'de bir (NAT ve vekil sunucu zaman aşımlarına karşı) |
 
 WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. `hello`+`auth` 10 sn içinde bitmeli; kimlik doğrulanmadan gelen başka bir mesaj bağlantıyı kapatır. Kimliği doğrulanmış bağlantı 90 sn sessiz kalırsa kapatılır.
 
-**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `invalid_nickname`, `nickname_taken`, `not_found`, `already_friends`, `too_many_pending`, `session_replaced`, `rate_limited`, `internal`.
+**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `invalid_nickname`, `nickname_taken`, `not_found`, `already_friends`, `too_many_pending`, `session_replaced`, `not_friends`, `peer_offline`, `peer_busy`, `unavailable`, `rate_limited`, `internal`.
 
 **Tek bağlantı:** Faz 2'de bir hesap = bir cihaz. Aynı hesap yeniden bağlanırsa eski bağlantı `session_replaced` ile kapatılır, bildirimler yenisine gider. Çevrimiçi bilgisi yalnızca bellekte tutulur.
 
@@ -246,7 +246,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.2 ✅ | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
 | 2.3 ✅ | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
 | 2.4 ✅ | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
-| 2.5 | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
+| 2.5 ✅ | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
 | 2.6 | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
 | 2.7 | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
 | 2.8 | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |

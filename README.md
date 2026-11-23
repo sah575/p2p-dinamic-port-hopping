@@ -92,6 +92,8 @@ hop-server init --dir /var/lib/hop          # sertifika + veritabanı; parmak iz
 hop-server run  --dir /var/lib/hop --listen 0.0.0.0:443
 hop-server invite create --dir /var/lib/hop # tek kullanımlık davet kodu (72 saat)
 hop-server invite list   --dir /var/lib/hop
+hop-server turn-secret   --dir /var/lib/hop # coturn static-auth-secret
+# TURN açmak için: run ... --turn-url 'turn:<ip>:3478?transport=udp'
 ```
 
 İstemciler sunucuya `sha256:…` parmak iziyle bağlanır (sertifika otoritesi yok). `init` mevcut sertifikanın üzerine yazmaz; parmak izi değişirse istemciler bağlanamaz. İstemci komutları (`hop server`, `hop register` …) 2.9'da gelecek.

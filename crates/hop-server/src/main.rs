@@ -6,6 +6,7 @@
 //! hop-server invite create --dir /var/lib/hop [--ttl-hours 72]
 //! hop-server invite list   --dir /var/lib/hop
 //! hop-server fingerprint   --dir /var/lib/hop
+//! hop-server turn-secret   --dir /var/lib/hop      # coturn static-auth-secret
 //! ```
 
 use std::net::SocketAddr;
@@ -19,6 +20,7 @@ use hop_proto::tls;
 use hop_server::certs::ServerDir;
 use hop_server::db::{format_invite, Db};
 use hop_server::server::{serve, Options, Server};
+use hop_server::turn::TurnConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
@@ -49,6 +51,18 @@ enum Cmd {
         /// Davet kodu olmadan kayda izin ver (açık sunucu)
         #[arg(long)]
         open_registration: bool,
+        /// İstemcilere verilecek TURN adresi (tekrarlanabilir), ör.
+        /// `turn:188.132.198.43:3478?transport=udp`. Verilmezse TURN kapalı.
+        #[arg(long = "turn-url")]
+        turn_urls: Vec<String>,
+        /// TURN kimlik bilgisinin geçerlilik süresi (dakika)
+        #[arg(long, default_value_t = 10)]
+        turn_ttl_min: u64,
+    },
+    /// coturn `static-auth-secret` değerini yazdırır (yoksa üretir)
+    TurnSecret {
+        #[arg(long)]
+        dir: PathBuf,
     },
     /// Davet kodları
     Invite {
@@ -103,6 +117,9 @@ async fn main() -> Result<()> {
             println!("İstemcilerin sabitleyeceği parmak izi:");
             println!("{}", tls::format_pin(&fp));
         }
+        Cmd::TurnSecret { dir } => {
+            println!("{}", ServerDir::new(dir).turn_secret()?);
+        }
         Cmd::Fingerprint { dir } => {
             println!("{}", tls::format_pin(&ServerDir::new(dir).fingerprint()?));
         }
@@ -130,8 +147,20 @@ async fn main() -> Result<()> {
             dir,
             listen,
             open_registration,
+            turn_urls,
+            turn_ttl_min,
         } => {
             let d = ServerDir::new(dir);
+            let turn = if turn_urls.is_empty() {
+                None
+            } else {
+                Some(TurnConfig {
+                    secret: d.turn_secret()?,
+                    urls: turn_urls,
+                    ttl: std::time::Duration::from_secs(turn_ttl_min.max(1) * 60),
+                })
+            };
+            let turn_enabled = turn.is_some();
             let (cert, key) = d.load_cert()?;
             let fingerprint = tls::fingerprint_pem(&cert)?;
             let server = Arc::new(Server::new(
@@ -140,6 +169,7 @@ async fn main() -> Result<()> {
                 TlsAcceptor::from(tls::server_config(&cert, &key)?),
                 Options {
                     open_registration,
+                    turn,
                     ..Options::default()
                 },
             ));
@@ -150,6 +180,7 @@ async fn main() -> Result<()> {
                 %listen,
                 pin = %tls::format_pin(&fingerprint),
                 open_registration,
+                turn = turn_enabled,
                 "hop-server çalışıyor"
             );
             tokio::select! {

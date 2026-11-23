@@ -46,6 +46,9 @@ impl<T> Envelope<T> {
     }
 }
 
+/// `signal` içeriğinin en fazla boyutu.
+pub const MAX_SIGNAL_BYTES: usize = 4 * 1024;
+
 /// İstemciden sunucuya.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -87,6 +90,14 @@ pub enum ClientMsg {
     },
     /// Arkadaş listesi → `friends_list`.
     Friends,
+    /// Çevrimiçi bir arkadaşa opak veri (Noise el sıkışması, adaylar). Sunucu içeriği
+    /// okuyamaz; en fazla [`MAX_SIGNAL_BYTES`]. → `ok` ya da hata.
+    Signal {
+        to: String,
+        blob: B64,
+    },
+    /// coturn REST kimlik bilgisi → `turn_credentials`. En az bir arkadaş gerekir.
+    TurnCredentials,
     Ping,
 }
 
@@ -132,12 +143,32 @@ pub enum ServerMsg {
     /// Arkadaşlık kuruldu (kabul eden tarafa cevap, gönderene bildirim). İstemci kimliği
     /// doğrulayıp kişi listesine sabitler (TOFU).
     FriendAdded {
-        friend: PeerInfo,
+        friend: Friend,
     },
     FriendsList {
         friends: Vec<Friend>,
     },
-    /// Cevabı olmayan isteklerin onayı (ör. ret).
+    /// Bildirim: bir arkadaş çevrimiçi oldu ya da çıktı. Yalnızca arkadaşlara gider.
+    Presence {
+        peer_id: String,
+        online: bool,
+    },
+    /// Bildirim: bir arkadaştan sinyal.
+    SignalIn {
+        from: String,
+        blob: B64,
+    },
+    /// TURN kimlik bilgisi (RFC 8489 uzun süreli kimlik bilgisi, coturn `use-auth-secret`):
+    /// `username = "<bitiş_unix>:<peer_id>"`, `password = base64(HMAC-SHA1(sır, username))`.
+    TurnCredentials {
+        username: String,
+        password: String,
+        /// Saniye cinsinden geçerlilik.
+        ttl: u64,
+        /// ör. `turn:188.132.198.43:3478?transport=udp`
+        urls: Vec<String>,
+    },
+    /// Cevabı olmayan isteklerin onayı (ör. ret, sinyal).
     Ok,
     Pong,
     Error {
@@ -185,6 +216,14 @@ pub enum ErrorCode {
     TooManyPending,
     /// Aynı hesap başka bir bağlantıdan girdi; bu bağlantı kapatılıyor.
     SessionReplaced,
+    /// Bu işlem yalnızca arkadaşlar arasında yapılabilir.
+    NotFriends,
+    /// Alıcı çevrimiçi değil.
+    PeerOffline,
+    /// Alıcının kuyruğu dolu; biraz sonra tekrar denenmeli.
+    PeerBusy,
+    /// Bu sunucuda bu hizmet yok (ör. TURN ayarlanmamış).
+    Unavailable,
     RateLimited,
     Internal,
 }
