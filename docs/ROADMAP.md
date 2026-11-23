@@ -1,7 +1,7 @@
 # Yol Haritası Panosu
 
-Projenin neresinde olduğumuzu gösteren pano. GitHub Projects panosu
-`scripts/create-github-board.sh` ile aynı görevlerden oluşturulur. Bu dosya ve
+Projenin neresinde olduğumuzu gösteren pano. Canlı pano: **[GitHub Projects — Hop v2 Yol Haritası](https://github.com/users/sah575/projects/2)** (issue #1–#36).
+GitHub panosu `scripts/create-github-board.sh` ile aynı görevlerden oluşturulur. Bu dosya ve
 script birlikte güncellenmeli.
 
 Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm numaraları (§) spec'e aittir.
