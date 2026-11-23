@@ -30,7 +30,7 @@ use hop_net::MonoClock;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 
-use crate::store::{decode_public, encode_public, Store};
+use crate::store::{decode_public, encode_public, KeyStore, Store};
 
 #[derive(Parser)]
 #[command(
@@ -53,9 +53,18 @@ enum Cmd {
         /// Var olan kimliğin üzerine yaz (eski kimlik kaybolur!)
         #[arg(long)]
         force: bool,
+        /// Gizli anahtarların saklanacağı yer
+        #[arg(long, value_enum, default_value_t = KeyStoreArg::Auto)]
+        key_store: KeyStoreArg,
     },
     /// PeerId'yi ve karşı tarafa verilecek kimlik metnini gösterir
     Id,
+    /// Gizli anahtarların nerede durduğunu gösterir ya da diğer depoya taşır
+    KeyStore {
+        /// Taşınacak yer (verilmezse sadece gösterir)
+        #[arg(value_enum)]
+        to: Option<KeyStoreTarget>,
+    },
     /// Başka bir cihazla eşleşir: iki ekranda aynı 6 haneli kod görünür, ikiniz de
     /// onaylarsanız kişi kaydedilir. Bir taraf adres vermeden bekler, diğeri adres verir.
     Pair {
@@ -93,6 +102,31 @@ enum Cmd {
         #[command(flatten)]
         session: SessionArgs,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KeyStoreArg {
+    /// Anahtar zinciri; kullanılamıyorsa dosya
+    Auto,
+    /// İşletim sisteminin anahtar zinciri (Keychain, Secret Service)
+    Keyring,
+    /// ~/.hop/identity dosyası (0600)
+    File,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KeyStoreTarget {
+    Keyring,
+    File,
+}
+
+impl From<KeyStoreTarget> for KeyStore {
+    fn from(t: KeyStoreTarget) -> Self {
+        match t {
+            KeyStoreTarget::Keyring => KeyStore::Keyring,
+            KeyStoreTarget::File => KeyStore::File,
+        }
+    }
 }
 
 #[derive(clap::Args, Clone, Copy)]
@@ -164,7 +198,7 @@ async fn main() -> Result<()> {
     let store = Store::new(home_dir(cli.home)?);
 
     match cli.command {
-        Cmd::Init { force } => {
+        Cmd::Init { force, key_store } => {
             if store.has_identity() && !force {
                 bail!(
                     "{} içinde zaten bir kimlik var (`hop id` ile bak; üzerine yazmak için --force)",
@@ -173,11 +207,57 @@ async fn main() -> Result<()> {
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let id = Identity::generate(now);
-            store.save_identity(&id)?;
+            let used = match key_store {
+                KeyStoreArg::File => {
+                    store.save_identity(&id, KeyStore::File)?;
+                    KeyStore::File
+                }
+                KeyStoreArg::Keyring => {
+                    store.save_identity(&id, KeyStore::Keyring)?;
+                    KeyStore::Keyring
+                }
+                KeyStoreArg::Auto => match store.save_identity(&id, KeyStore::Keyring) {
+                    Ok(()) => KeyStore::Keyring,
+                    Err(e) => {
+                        tracing::warn!(
+                            "anahtar zinciri kullanılamadı ({e:#}); gizli anahtarlar dosyaya yazılıyor"
+                        );
+                        store.save_identity(&id, KeyStore::File)?;
+                        KeyStore::File
+                    }
+                },
+            };
             println!("Kimlik oluşturuldu: {}", store.dir().display());
+            println!("Gizli anahtarlar: {}", used.describe());
             print_id(&id);
         }
-        Cmd::Id => print_id(&store.load_identity()?),
+        Cmd::Id => {
+            let id = store.load_identity()?;
+            println!("Gizli anahtarlar: {}", store.key_store()?.describe());
+            print_id(&id);
+        }
+        Cmd::KeyStore { to } => {
+            let current = store.key_store()?;
+            match to.map(KeyStore::from) {
+                None => println!("Gizli anahtarlar: {}", current.describe()),
+                Some(t) if t == current => {
+                    println!("Gizli anahtarlar zaten burada: {}", t.describe())
+                }
+                Some(t) => {
+                    store.move_keys(t)?;
+                    println!(
+                        "Gizli anahtarlar taşındı: {} → {}",
+                        current.describe(),
+                        t.describe()
+                    );
+                    if t == KeyStore::Keyring {
+                        println!(
+                            "Not: eski dosyanın üzerine yazıldı; SSD'lerde eski bloklar fiziksel olarak hemen silinmeyebilir."
+                        );
+                    }
+                }
+            }
+        }
         Cmd::Add { name, identity } => {
             let id = decode_public(&identity)?;
             store.add_contact(&name, &id)?;

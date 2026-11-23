@@ -4,13 +4,13 @@ Projenin neresinde olduğumuzu gösteren pano. Canlı pano: **[GitHub Projects �
 GitHub panosu `scripts/create-github-board.sh` ile aynı görevlerden oluşturulur. Bu dosya ve
 script birlikte güncellenmeli.
 
-Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm numaraları (§) spec'e aittir.
+Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm numaraları (§) spec'e aittir.
 
 ## Özet
 
 | Faz | Kapsam | Durum |
 |---|---|---|
-| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟢 LAN'daki tüm protokol özellikleri iki gerçek makinede doğrulandı; kalanlar: anahtar zinciri |
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | ✅ Tamamlandı: tüm görevler iki gerçek makinede doğrulandı |
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
@@ -44,16 +44,16 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 20 | Kesintisiz anahtar yenileme (DH ratchet) | §6.3 | Oturum içi X25519, n+4'te geçiş, ACK kaybında iptal ve yeniden deneme; Python vektörleri; Mac ↔ Linux'ta 3 yenileme iki tarafta aynı adımda |
 | 21 | Benchmark: v1 Python ↔ v2 Rust | §18 | [`docs/BENCHMARK.md`](BENCHMARK.md): v2 her senaryoda %100 teslim, ortanca RTT ~0.2 ms (v1: 264 ms – 3.6 sn), 6–10× az bellek |
 | 22 | Fuzzing: 8 hedef (paket, frame, kontrol, hello, kimlik, TCP, ARQ, şifreli oturum) | §18 | [`docs/FUZZING.md`](FUZZING.md): ~95 milyon girdi, hata yok |
+| 23 | Kimliği OS anahtar zincirinde saklama | §16 | macOS Keychain ve Linux Secret Service'te gerçek deneme; anahtar zinciri yoksa dosyaya geri düşüş; `hop key-store` ile taşıma |
 
 ## 🔵 Devam ediyor
 
 _(şu an yok)_
 
-## 🟢 Sıradaki (Faz 1'in kalanı)
+## 🟢 Sıradaki
 
-| # | Görev | Spec | Bitti sayılması için |
-|---|---|---|---|
-| 23 | Kimliği OS anahtar zincirinde saklama | §16 | macOS Keychain / Linux Secret Service |
+Faz 1 tamamlandı. Sıradaki faz: **Faz 2 — Sunucu** (aşağıda).
+
 
 ## ⚪ Planlanan
 

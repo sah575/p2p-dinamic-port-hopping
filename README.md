@@ -39,7 +39,7 @@ Her iki bilgisayarda:
 
 ```bash
 cargo build --release
-./target/release/hop init        # kimlik üret
+./target/release/hop init        # kimlik üret (gizli anahtarlar Keychain / Secret Service'te)
 ```
 
 Cihazları **eşleştirin** (bir kez). Bir taraf bekler, diğeri onun IP'sini verir:
@@ -53,6 +53,8 @@ Cihazları **eşleştirin** (bir kez). Bir taraf bekler, diğeri onun IP'sini ve
 ```
 
 İki ekranda aynı 6 haneli doğrulama kodu görünür. Kodları karşılaştırın (telefonla, yüz yüze); aynıysa iki tarafta da onaylayıp kişiye bir ad verin. Kişi yalnızca iki taraf da onaylarsa kaydedilir. Kodlar farklıysa araya biri girmiş olabilir; onaylamayın.
+
+Gizli anahtarlar varsayılan olarak işletim sisteminin anahtar zincirinde (macOS Keychain, Linux Secret Service) saklanır; yoksa `~/.hop/identity` dosyasına (0600) yazılır. `hop key-store` nerede olduklarını gösterir, `hop key-store keyring` / `hop key-store file` taşır. Eski sürümle oluşturulmuş kimlikler dosyada kalır; `hop key-store keyring` ile taşınabilir.
 
 Alternatif olarak kimlik metinleri elle de eklenebilir (`hop id` çıktısındaki `hop2:...` metni): `./target/release/hop add ali hop2:....`
 
@@ -93,6 +95,7 @@ Sohbette `/status` anlık port/adım/ağ bilgisini gösterir. `/mode auto|udp|tc
 - [x] AUTO taşıma kararı (§11)
 - [x] Koordineli acil durum geçişi — LAN (§12)
 - [x] Çalışırken config değişikliği (§13)
+- [x] Faz 1 tamamlandı: anahtar zinciri, fuzzing, benchmark dahil
 - [ ] Rendezvous sunucusu + coturn
 - [ ] WAN: STUN, hole punching, relay
 - [ ] Masaüstü uygulaması (Tauri), Android, iOS

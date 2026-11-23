@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 1.3 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi, SAS ile eşleştirme, anahtar yenileme) |
+| **Durum** | Taslak 1.4 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi, SAS ile eşleştirme, anahtar yenileme, OS anahtar zinciri) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -508,7 +508,7 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 
 | Konu | Masaüstü | Android | iOS |
 |---|---|---|---|
-| Anahtar deposu | OS keyring (macOS Keychain, Linux Secret Service) | Android Keystore (anahtar sarma) | Keychain / Secure Enclave (sarma) |
+| Anahtar deposu | **Uygulandı:** OS anahtar zinciri (macOS Keychain, Linux Secret Service, Windows Credential Manager); yoksa 0600 dosya. `hop key-store keyring\|file` ile taşıma | Android Keystore (anahtar sarma) | Keychain / Secure Enclave (sarma) |
 | Arka plan | Sorun yok | Foreground service gerekir; Doze'da heartbeat seyrekleşir | Arka planda soketler askıya alınır → oturum yeniden kurulur; ileride push ile uyandırma |
 | Ağ değişimi | Nadir | Wi-Fi ↔ hücresel sık | Aynı |
 | Ağ değişince | Adaylar yeniden toplanır, NAT testi tekrarlanır, hemen acil durum seviye 1 hop'u tetiklenir | | |
