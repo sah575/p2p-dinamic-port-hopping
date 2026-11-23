@@ -1,0 +1,16 @@
+//! # hop-core
+//!
+//! Protokol v2'nin I/O içermeyen çekirdeği (`docs/protocol-v2.md`).
+//! Soket, zamanlayıcı veya thread kullanmaz; girdileri alır, çıktı üretir.
+//! Bu sayede deterministik test edilebilir ve mobil platformlara taşınabilir.
+
+pub mod arq;
+pub mod clock;
+pub mod config;
+pub mod keys;
+pub mod packet;
+pub mod schedule;
+pub mod session;
+
+/// Kablo üzerindeki protokol sürümü (§8.1).
+pub const PROTOCOL_VERSION: u8 = 2;

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "UNLICENSED"
+repository = "https://github.com/sah575/p2p-dinamic-port-hopping"
+
+[workspace.dependencies]
+hop-core = { path = "crates/hop-core" }
+hop-net = { path = "crates/hop-net" }
+hmac = "0.12"
+sha2 = "0.10"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,13 @@
+[package]
+name = "hop-net"
+description = "Ağ katmanı: UDP/TCP soketleri, STUN, hole punching, relay, sinyal kanalı"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hop-core.workspace = true
+
+[lints]
+workspace = true
