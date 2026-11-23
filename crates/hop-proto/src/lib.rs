@@ -5,10 +5,12 @@
 //! - [`auth`]: Ed25519 meydan okumalı kimlik doğrulama
 //! - [`tls`]: TLS 1.3 yapılandırması ve sunucu sertifikası **sabitleme** (pinning)
 //! - [`client`]: sabitlenmiş sertifikayla WSS bağlantısı
+//! - [`nickname`]: nickname kuralları
 
 pub mod auth;
 pub mod client;
 pub mod msg;
+pub mod nickname;
 pub mod tls;
 
 /// WebSocket uç noktasının yolu.

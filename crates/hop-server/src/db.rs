@@ -9,7 +9,10 @@ use data_encoding::BASE32_NOPAD;
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// Bırakılan nickname bu süre boyunca başkasına verilmez (eski sahibi geri alabilir).
+pub const NICKNAME_HOLD_SECS: i64 = 30 * 24 * 3600;
 
 const SCHEMA: &str = r#"
 CREATE TABLE accounts (
@@ -47,6 +50,15 @@ CREATE TABLE push_tokens (
 );
 "#;
 
+/// v1 → v2: bırakılan nickname'ler.
+const SCHEMA_V2: &str = r#"
+CREATE TABLE nickname_holds (
+  nickname    TEXT PRIMARY KEY,
+  peer_id     TEXT NOT NULL REFERENCES accounts(peer_id),
+  released_at INTEGER NOT NULL
+);
+"#;
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("veritabanı hatası: {0}")]
@@ -61,6 +73,16 @@ pub enum RegisterError {
     AlreadyRegistered,
     #[error("davet kodu geçersiz, kullanılmış ya da süresi dolmuş")]
     InvalidInvite,
+    #[error("nickname alınmış")]
+    NicknameTaken,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SetNicknameError {
+    #[error("hesap yok")]
+    NotRegistered,
+    #[error("nickname alınmış")]
+    NicknameTaken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,14 +136,16 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        match version {
-            0 => {
-                conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))?;
-            }
-            SCHEMA_VERSION => {}
+        let migration = match version {
+            0 => format!("{SCHEMA}{SCHEMA_V2}"),
+            1 => SCHEMA_V2.to_string(),
+            SCHEMA_VERSION => String::new(),
             v => return Err(DbError::TooNew(v)),
+        };
+        if !migration.is_empty() {
+            conn.execute_batch(&format!(
+                "BEGIN; {migration} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -179,13 +203,34 @@ impl Db {
             .optional()?)
     }
 
+    /// Nickname ile hesap (yoksa `None`). `nickname` normalleştirilmiş olmalı.
+    pub fn find_by_nickname(&self, nickname: &str) -> Result<Option<Account>, DbError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT peer_id, identity, nickname, created_at FROM accounts WHERE nickname = ?1",
+                params![nickname],
+                |r| {
+                    Ok(Account {
+                        peer_id: r.get(0)?,
+                        identity: r.get(1)?,
+                        nickname: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Hesap açar. `invite` verilmişse (kapalı sunucu) tek kullanımlık kod atomik olarak
-    /// tüketilir; `None` sadece açık kayıt modunda kullanılmalı.
+    /// tüketilir; `None` sadece açık kayıt modunda kullanılmalı. `nickname` verilmişse
+    /// (normalleştirilmiş) aynı işlemde atanır; alınmışsa hesap açılmaz, kod harcanmaz.
     pub fn register(
         &self,
         peer_id: &str,
         identity: &[u8],
         invite: Option<&str>,
+        nickname: Option<&str>,
         now: i64,
     ) -> Result<Result<(), RegisterError>, DbError> {
         let mut conn = self.conn();
@@ -216,6 +261,48 @@ impl Db {
                 return Ok(Err(RegisterError::InvalidInvite));
             }
         }
+        if let Some(nick) = nickname {
+            if !assign_nickname(&tx, peer_id, nick, now)? {
+                return Ok(Err(RegisterError::NicknameTaken));
+            }
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+
+    /// Nickname atar ya da değiştirir (`nickname` normalleştirilmiş olmalı). Eski nickname
+    /// [`NICKNAME_HOLD_SECS`] boyunca başkasına verilmez.
+    pub fn set_nickname(
+        &self,
+        peer_id: &str,
+        nickname: &str,
+        now: i64,
+    ) -> Result<Result<(), SetNicknameError>, DbError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current: Option<Option<String>> = tx
+            .query_row(
+                "SELECT nickname FROM accounts WHERE peer_id = ?1",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(Err(SetNicknameError::NotRegistered));
+        };
+        if current.as_deref() == Some(nickname) {
+            return Ok(Ok(()));
+        }
+        if !assign_nickname(&tx, peer_id, nickname, now)? {
+            return Ok(Err(SetNicknameError::NicknameTaken));
+        }
+        if let Some(old) = current {
+            tx.execute(
+                "INSERT OR REPLACE INTO nickname_holds (nickname, peer_id, released_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![old, peer_id, now],
+            )?;
+        }
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -227,6 +314,48 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// `peer_id`'ye `nickname`'i atar; başkasında ya da başkası adına bekletiliyorsa `false`.
+fn assign_nickname(
+    tx: &rusqlite::Transaction<'_>,
+    peer_id: &str,
+    nickname: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    tx.execute(
+        "DELETE FROM nickname_holds WHERE released_at <= ?1",
+        params![now - NICKNAME_HOLD_SECS],
+    )?;
+    let held_by_other = tx
+        .query_row(
+            "SELECT 1 FROM nickname_holds WHERE nickname = ?1 AND peer_id != ?2",
+            params![nickname, peer_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if held_by_other {
+        return Ok(false);
+    }
+    match tx.execute(
+        "UPDATE accounts SET nickname = ?2 WHERE peer_id = ?1",
+        params![peer_id, nickname],
+    ) {
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    // Kendi bekletilen adını geri aldıysa bekletme kalkar.
+    tx.execute(
+        "DELETE FROM nickname_holds WHERE nickname = ?1",
+        params![nickname],
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -243,14 +372,14 @@ mod tests {
 
         // Gösterim biçimi ve küçük harf de kabul edilir.
         assert_eq!(
-            db.register("A", b"id-a", Some(&pretty.to_lowercase()), 1_100)
+            db.register("A", b"id-a", Some(&pretty.to_lowercase()), None, 1_100)
                 .unwrap(),
             Ok(())
         );
         assert_eq!(db.account("A").unwrap().unwrap().identity, b"id-a");
         // Aynı kod ikinci kez kullanılamaz; başarısız kayıt hesap bırakmaz.
         assert_eq!(
-            db.register("B", b"id-b", Some(&code), 1_200).unwrap(),
+            db.register("B", b"id-b", Some(&code), None, 1_200).unwrap(),
             Err(RegisterError::InvalidInvite)
         );
         assert!(db.account("B").unwrap().is_none());
@@ -262,11 +391,11 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let code = db.create_invite(1_000, 60).unwrap();
         assert_eq!(
-            db.register("A", b"x", Some(&code), 1_060).unwrap(),
+            db.register("A", b"x", Some(&code), None, 1_060).unwrap(),
             Err(RegisterError::InvalidInvite)
         );
         assert_eq!(
-            db.register("A", b"x", Some("YOKBOYLEBIRKOD00"), 1_000)
+            db.register("A", b"x", Some("YOKBOYLEBIRKOD00"), None, 1_000)
                 .unwrap(),
             Err(RegisterError::InvalidInvite)
         );
@@ -276,11 +405,88 @@ mod tests {
     #[test]
     fn open_registration_and_duplicates() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.register("A", b"x", None, 1).unwrap(), Ok(()));
+        assert_eq!(db.register("A", b"x", None, None, 1).unwrap(), Ok(()));
         assert_eq!(
-            db.register("A", b"x", None, 2).unwrap(),
+            db.register("A", b"x", None, None, 2).unwrap(),
             Err(RegisterError::AlreadyRegistered)
         );
+    }
+
+    #[test]
+    fn nicknames_unique_changeable_and_held() {
+        let db = Db::open_in_memory().unwrap();
+        db.register("A", b"a", None, Some("ali"), 1)
+            .unwrap()
+            .unwrap();
+        db.register("B", b"b", None, None, 1).unwrap().unwrap();
+        assert_eq!(db.find_by_nickname("ali").unwrap().unwrap().peer_id, "A");
+        assert!(db.find_by_nickname("veli").unwrap().is_none());
+
+        // Alınmış nickname: ne kayıtta ne sonradan.
+        assert_eq!(
+            db.register("C", b"c", None, Some("ali"), 2).unwrap(),
+            Err(RegisterError::NicknameTaken)
+        );
+        assert!(
+            db.account("C").unwrap().is_none(),
+            "başarısız kayıt hesap bırakmaz"
+        );
+        assert_eq!(
+            db.set_nickname("B", "ali", 2).unwrap(),
+            Err(SetNicknameError::NicknameTaken)
+        );
+        assert_eq!(
+            db.set_nickname("X", "xyz", 2).unwrap(),
+            Err(SetNicknameError::NotRegistered)
+        );
+        // Aynı ada tekrar atama sorun değil.
+        assert_eq!(db.set_nickname("A", "ali", 3).unwrap(), Ok(()));
+
+        // A "veli"ye geçer: "ali" 30 gün B'ye verilmez, A geri alabilir.
+        let t = 100;
+        db.set_nickname("A", "veli", t).unwrap().unwrap();
+        assert!(db.find_by_nickname("ali").unwrap().is_none());
+        assert_eq!(
+            db.set_nickname("B", "ali", t + NICKNAME_HOLD_SECS - 1)
+                .unwrap(),
+            Err(SetNicknameError::NicknameTaken)
+        );
+        assert_eq!(db.set_nickname("A", "ali", t + 10).unwrap(), Ok(()));
+        // Şimdi "veli" bekletiliyor; süre dolunca B alabilir.
+        assert_eq!(
+            db.set_nickname("B", "veli", t + 10 + NICKNAME_HOLD_SECS - 1)
+                .unwrap(),
+            Err(SetNicknameError::NicknameTaken)
+        );
+        assert_eq!(
+            db.set_nickname("B", "veli", t + 10 + NICKNAME_HOLD_SECS)
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(db.find_by_nickname("veli").unwrap().unwrap().peer_id, "B");
+        assert_eq!(
+            db.account("A").unwrap().unwrap().nickname.as_deref(),
+            Some("ali")
+        );
+    }
+
+    #[test]
+    fn migrates_v1_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 1;"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (peer_id, identity, nickname, created_at) VALUES ('A', x'00', 'ali', 1)",
+            [],
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        db.set_nickname("A", "veli", 5).unwrap().unwrap();
+        let v: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
     }
 
     #[test]
@@ -291,7 +497,7 @@ mod tests {
         let path = dir.join("hop.db");
         {
             let db = Db::open(&path).unwrap();
-            db.register("A", b"x", None, 1).unwrap().unwrap();
+            db.register("A", b"x", None, None, 1).unwrap().unwrap();
         }
         let db = Db::open(&path).unwrap();
         assert!(db.account("A").unwrap().is_some());

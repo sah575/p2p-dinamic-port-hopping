@@ -58,7 +58,7 @@ LAN modu (`hop listen` / `hop connect <ad> <ip>` / `hop pair`) sunucusuz çalı�
 ## 3. Kimlik ve hesap
 
 - **Hesap = cihazın Ed25519 kimlik anahtarı.** Şifre yok. Sunucuya bağlanırken cihaz bir meydan okumayı (challenge) imzalar (§6.1). Bu kod zaten var (`Identity::sign`).
-- **Nickname:** `[a-z0-9_]{3,20}`, küçük harf, benzersiz. Kayıtta sunucuya bildirilir; değiştirilebilir (eski nickname 30 gün başkasına verilmez).
+- **Nickname:** `[a-z0-9_]{3,20}`, küçük harf, benzersiz. Büyük harf küçültülür; başka karakter (Unicode benzer harfler dahil) kabul edilmez, böylece `а`(Kiril)/`a` taklidi olmaz. `admin`, `root`, `hop`, `support` gibi adlar ayrılmıştır. Kayıtta verilebilir ya da sonradan `set_nickname` ile atanır; değiştirilebilir (eski nickname 30 gün başkasına verilmez, eski sahibi geri alabilir). Kural kodu: `hop_proto::nickname`.
 - **E-posta / telefon:** Faz 2'de yok. İleride doğrulama koduyla eklenebilir (e-posta kolay, SMS ücretli). Veritabanı şeması buna hazır tutulur.
 - **Çoklu cihaz:** Faz 2'de bir hesap = bir cihaz. Çoklu cihaz (telefon + bilgisayar aynı hesap) ileride ayrı iş.
 
@@ -105,6 +105,11 @@ friendships(
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (peer_a, peer_b)
 )
+nickname_holds(                          -- şema v2: bırakılan nickname 30 gün bekletilir
+  nickname    TEXT PRIMARY KEY,
+  peer_id     TEXT NOT NULL REFERENCES accounts(peer_id),   -- eski sahibi geri alabilir
+  released_at INTEGER NOT NULL
+)
 push_tokens(                             -- Faz 5 (#38), şema şimdiden
   peer_id     TEXT PRIMARY KEY REFERENCES accounts(peer_id),
   platform    TEXT NOT NULL,             -- 'fcm'
@@ -126,9 +131,9 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 | S→C | `challenge {nonce}` | 32 bayt |
 | C→S | `auth {sig}` | `Ed25519("hop/v2 rendezvous" ‖ SHA-256(sunucu sertifikası) ‖ nonce)` — imza o sunucuya bağlı, başka sunucuya aktarılamaz |
 | S→C | `welcome {peer_id, registered, nickname}` | Hesap yoksa `registered=false` |
-| C→S | `register {invite}` | Davet koduyla hesap açma → `registered {peer_id}` (nickname 2.3'te `set_nickname` ile) |
-| C→S | `set_nickname {nickname}` | |
-| C→S | `lookup {nickname}` | → `{peer_id, identity}` ya da bulunamadı |
+| C→S | `register {invite, nickname?}` | Davet koduyla hesap açma → `registered {peer_id, nickname}`. Nickname alınmışsa hesap açılmaz, davet kodu harcanmaz |
+| C→S | `set_nickname {nickname}` | → `nickname_set {nickname}` (normalleştirilmiş) |
+| C→S | `lookup {nickname}` | → `found {nickname, peer_id, identity}` ya da `not_found`. İstemci kimliği doğrular ve `peer_id`'nin ondan türediğini kontrol eder. Hesap gerektirir |
 | C→S | `friend_request {to}` | `to` = peer_id. Karşı çevrimiçiyse `friend_request_in` bildirimi |
 | C→S | `requests` | Gelen/giden bekleyen istekler |
 | C→S | `respond {from, accept}` | Kabulde iki tarafa `friend_added {peer_id, identity, nickname}` |
@@ -142,9 +147,9 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 
 WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. `hello`+`auth` 10 sn içinde bitmeli; kimlik doğrulanmadan gelen başka bir mesaj bağlantıyı kapatır. Kimliği doğrulanmış bağlantı 90 sn sessiz kalırsa kapatılır.
 
-**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `rate_limited`, `internal`.
+**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `invalid_nickname`, `nickname_taken`, `not_found`, `rate_limited`, `internal`.
 
-**Oran sınırları:** Bağlantı başına saniyede 20 mesaj (token kovası, 40'lık patlama payı; 2.2'de uygulandı), `lookup` dakikada 30, `friend_request` saatte 20; aşılırsa bağlantı kapatılır.
+**Oran sınırları:** Bağlantı başına saniyede 20 mesaj (token kovası, 40'lık patlama payı; 2.2'de uygulandı), `lookup` dakikada 30 (2.3'te uygulandı), `friend_request` saatte 20; aşılırsa bağlantı kapatılır.
 
 ## 7. Akışlar
 
@@ -237,7 +242,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 |---|---|---|---|
 | 2.1 ✅ | VDS güvenliği (SSH, güvenlik duvarı, güncellemeler) | — | 0,5 gün |
 | 2.2 ✅ | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
-| 2.3 | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
+| 2.3 ✅ | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
 | 2.4 | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
 | 2.5 | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
 | 2.6 | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |

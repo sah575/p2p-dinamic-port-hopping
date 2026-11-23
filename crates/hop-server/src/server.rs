@@ -22,7 +22,9 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::db::{Db, RegisterError};
+use hop_proto::nickname;
+
+use crate::db::{Db, RegisterError, SetNicknameError};
 
 /// Sunucu ayarları.
 #[derive(Debug, Clone)]
@@ -36,6 +38,8 @@ pub struct Options {
     pub rate_burst: f64,
     /// Bu kadar süre mesaj gelmezse bağlantı kapatılır (istemci 25 sn'de bir ping atar).
     pub idle_timeout: Duration,
+    /// Bağlantı başına dakikada `lookup` (nickname taramasını yavaşlatır).
+    pub lookups_per_min: f64,
 }
 
 impl Default for Options {
@@ -46,6 +50,7 @@ impl Default for Options {
             rate_per_sec: 20.0,
             rate_burst: 40.0,
             idle_timeout: Duration::from_secs(90),
+            lookups_per_min: 30.0,
         }
     }
 }
@@ -153,6 +158,7 @@ enum State {
     Authenticated {
         peer_id: String,
         identity: PublicIdentity,
+        registered: bool,
     },
 }
 
@@ -161,6 +167,7 @@ struct Conn {
     server: Arc<Server>,
     state: State,
     limiter: RateLimiter,
+    lookup_limiter: RateLimiter,
 }
 
 /// Bir mesajı işledikten sonra ne yapılacağı.
@@ -172,10 +179,13 @@ enum Next {
 impl Conn {
     fn new(server: Arc<Server>) -> Self {
         let limiter = RateLimiter::new(server.opts.rate_per_sec, server.opts.rate_burst);
+        let per_min = server.opts.lookups_per_min;
+        let lookup_limiter = RateLimiter::new(per_min / 60.0, per_min);
         Self {
             server,
             state: State::AwaitHello,
             limiter,
+            lookup_limiter,
         }
     }
 
@@ -284,6 +294,7 @@ impl Conn {
                 self.state = State::Authenticated {
                     peer_id: peer_id.clone(),
                     identity,
+                    registered: account.is_some(),
                 };
                 (
                     vec![ServerMsg::Welcome {
@@ -294,56 +305,105 @@ impl Conn {
                     Next::Continue,
                 )
             }
-            (State::Authenticated { peer_id, identity }, ClientMsg::Register { invite }) => {
+            (
+                State::Authenticated {
+                    peer_id, identity, ..
+                },
+                ClientMsg::Register { invite, nickname },
+            ) => {
                 let invite = match (self.server.opts.open_registration, invite) {
                     (true, i) => i,
                     (false, Some(i)) => Some(i),
                     (false, None) => {
-                        return (
-                            vec![error(
-                                ErrorCode::InvalidInvite,
-                                "bu sunucuda kayıt için davet kodu gerekli",
-                            )],
-                            Next::Continue,
-                        )
+                        return reply(error(
+                            ErrorCode::InvalidInvite,
+                            "bu sunucuda kayıt için davet kodu gerekli",
+                        ))
                     }
                 };
-                // Açık kayıtta da verilmiş bir kod doğrulanır; yanlış kod reddedilir.
-                match self
-                    .server
-                    .db
-                    .register(peer_id, &identity.encode(), invite.as_deref(), now())
-                {
-                    Ok(Ok(())) => {
-                        tracing::info!(%peer_id, "hesap açıldı");
-                        (
-                            vec![ServerMsg::Registered {
-                                peer_id: peer_id.clone(),
-                            }],
-                            Next::Continue,
-                        )
+                let nickname = match nickname.as_deref().map(nickname::normalize) {
+                    None => None,
+                    Some(Ok(n)) => Some(n),
+                    Some(Err(e)) => {
+                        return reply(error(ErrorCode::InvalidNickname, &e.to_string()))
                     }
-                    Ok(Err(RegisterError::AlreadyRegistered)) => (
-                        vec![error(ErrorCode::AlreadyRegistered, "hesap zaten var")],
-                        Next::Continue,
-                    ),
-                    Ok(Err(RegisterError::InvalidInvite)) => (
-                        vec![error(
-                            ErrorCode::InvalidInvite,
-                            "davet kodu geçersiz, kullanılmış ya da süresi dolmuş",
-                        )],
-                        Next::Continue,
-                    ),
+                };
+                let peer_id = peer_id.clone();
+                // Açık kayıtta da verilmiş bir kod doğrulanır; yanlış kod reddedilir.
+                match self.server.db.register(
+                    &peer_id,
+                    &identity.encode(),
+                    invite.as_deref(),
+                    nickname.as_deref(),
+                    now(),
+                ) {
+                    Ok(Ok(())) => {
+                        tracing::info!(%peer_id, ?nickname, "hesap açıldı");
+                        if let State::Authenticated { registered, .. } = &mut self.state {
+                            *registered = true;
+                        }
+                        reply(ServerMsg::Registered { peer_id, nickname })
+                    }
+                    Ok(Err(RegisterError::AlreadyRegistered)) => {
+                        reply(error(ErrorCode::AlreadyRegistered, "hesap zaten var"))
+                    }
+                    Ok(Err(RegisterError::InvalidInvite)) => reply(error(
+                        ErrorCode::InvalidInvite,
+                        "davet kodu geçersiz, kullanılmış ya da süresi dolmuş",
+                    )),
+                    Ok(Err(RegisterError::NicknameTaken)) => {
+                        reply(error(ErrorCode::NicknameTaken, "bu nickname alınmış"))
+                    }
                     Err(e) => internal(e),
                 }
             }
-            (State::Authenticated { .. }, ClientMsg::Ping) => {
-                (vec![ServerMsg::Pong], Next::Continue)
+            (State::Authenticated { .. }, ClientMsg::Ping) => reply(ServerMsg::Pong),
+            (
+                State::Authenticated {
+                    registered: false, ..
+                },
+                ClientMsg::SetNickname { .. } | ClientMsg::Lookup { .. },
+            ) => reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı")),
+            (State::Authenticated { peer_id, .. }, ClientMsg::SetNickname { nickname }) => {
+                let nickname = match nickname::normalize(&nickname) {
+                    Ok(n) => n,
+                    Err(e) => return reply(error(ErrorCode::InvalidNickname, &e.to_string())),
+                };
+                match self.server.db.set_nickname(peer_id, &nickname, now()) {
+                    Ok(Ok(())) => {
+                        tracing::info!(%peer_id, %nickname, "nickname atandı");
+                        reply(ServerMsg::NicknameSet { nickname })
+                    }
+                    Ok(Err(SetNicknameError::NicknameTaken)) => {
+                        reply(error(ErrorCode::NicknameTaken, "bu nickname alınmış"))
+                    }
+                    Ok(Err(SetNicknameError::NotRegistered)) => {
+                        reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı"))
+                    }
+                    Err(e) => internal(e),
+                }
             }
-            (State::Authenticated { .. }, _) => (
-                vec![error(ErrorCode::BadRequest, "bu durumda geçersiz mesaj")],
-                Next::Continue,
-            ),
+            (State::Authenticated { .. }, ClientMsg::Lookup { nickname }) => {
+                if !self.lookup_limiter.allow() {
+                    return close(ErrorCode::RateLimited, "çok fazla arama");
+                }
+                let nickname = match nickname::normalize(&nickname) {
+                    Ok(n) => n,
+                    Err(e) => return reply(error(ErrorCode::InvalidNickname, &e.to_string())),
+                };
+                match self.server.db.find_by_nickname(&nickname) {
+                    Ok(Some(a)) => reply(ServerMsg::Found {
+                        nickname,
+                        peer_id: a.peer_id,
+                        identity: B64(a.identity),
+                    }),
+                    Ok(None) => reply(error(ErrorCode::NotFound, "bu nickname ile kimse yok")),
+                    Err(e) => internal(e),
+                }
+            }
+            (State::Authenticated { .. }, _) => {
+                reply(error(ErrorCode::BadRequest, "bu durumda geçersiz mesaj"))
+            }
             // Kimlik doğrulanmadan başka mesaj: bağlantı kapatılır.
             _ => close(ErrorCode::Unauthorized, "önce kimlik doğrulaması gerekli"),
         }
@@ -355,6 +415,10 @@ fn error(code: ErrorCode, msg: &str) -> ServerMsg {
         code,
         msg: msg.into(),
     }
+}
+
+fn reply(msg: ServerMsg) -> (Vec<ServerMsg>, Next) {
+    (vec![msg], Next::Continue)
 }
 
 fn close(code: ErrorCode, msg: &str) -> (Vec<ServerMsg>, Next) {

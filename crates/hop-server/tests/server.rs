@@ -115,13 +115,22 @@ async fn auth_register_with_invite_and_reconnect() {
     assert_eq!(nickname, None);
 
     // Kapalı sunucu: davetsiz kayıt yok, yanlış kod yok.
-    send(&mut ws, 3, ClientMsg::Register { invite: None }).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::Register {
+            invite: None,
+            nickname: None,
+        },
+    )
+    .await;
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::InvalidInvite);
     send(
         &mut ws,
         4,
         ClientMsg::Register {
             invite: Some("AAAA-BBBB-CCCC-DDDD".into()),
+            nickname: None,
         },
     )
     .await;
@@ -133,11 +142,12 @@ async fn auth_register_with_invite_and_reconnect() {
         5,
         ClientMsg::Register {
             invite: Some(format_invite(&code)),
+            nickname: None,
         },
     )
     .await;
     assert!(
-        matches!(recv(&mut ws).await, Some(ServerMsg::Registered { peer_id: p }) if p == peer_id)
+        matches!(recv(&mut ws).await, Some(ServerMsg::Registered { peer_id: p, .. }) if p == peer_id)
     );
     send(&mut ws, 6, ClientMsg::Ping).await;
     assert!(matches!(recv(&mut ws).await, Some(ServerMsg::Pong)));
@@ -146,6 +156,7 @@ async fn auth_register_with_invite_and_reconnect() {
         7,
         ClientMsg::Register {
             invite: Some(code.clone()),
+            nickname: None,
         },
     )
     .await;
@@ -168,7 +179,15 @@ async fn auth_register_with_invite_and_reconnect() {
     // Kullanılmış kod başka kimlik için geçersiz.
     let bob = Identity::generate(1);
     let (mut ws, _) = login(&ts, &bob).await;
-    send(&mut ws, 3, ClientMsg::Register { invite: Some(code) }).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::Register {
+            invite: Some(code),
+            nickname: None,
+        },
+    )
+    .await;
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::InvalidInvite);
 }
 
@@ -180,7 +199,15 @@ async fn open_registration_needs_no_invite() {
     })
     .await;
     let (mut ws, _) = login(&ts, &Identity::generate(1)).await;
-    send(&mut ws, 3, ClientMsg::Register { invite: None }).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::Register {
+            invite: None,
+            nickname: None,
+        },
+    )
+    .await;
     assert!(matches!(
         recv(&mut ws).await,
         Some(ServerMsg::Registered { .. })
@@ -259,7 +286,15 @@ async fn garbage_identity_and_unauthenticated_commands() {
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::Unauthorized);
 
     let mut ws = connect(&ts.addr, ts.pin).await.unwrap();
-    send(&mut ws, 1, ClientMsg::Register { invite: None }).await;
+    send(
+        &mut ws,
+        1,
+        ClientMsg::Register {
+            invite: None,
+            nickname: None,
+        },
+    )
+    .await;
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::Unauthorized);
     assert!(recv(&mut ws).await.is_none());
 
@@ -320,4 +355,251 @@ fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
+}
+
+/// Açık kayıt + kayıtlı bağlantı.
+async fn registered(ts: &TestServer, id: &Identity, nickname: Option<&str>) -> ClientStream {
+    let (mut ws, _) = login(ts, id).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::Register {
+            invite: None,
+            nickname: nickname.map(Into::into),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut ws).await,
+        Some(ServerMsg::Registered { .. })
+    ));
+    ws
+}
+
+fn open() -> Options {
+    Options {
+        open_registration: true,
+        ..Options::default()
+    }
+}
+
+#[tokio::test]
+async fn nickname_register_and_lookup() {
+    let ts = start(open()).await;
+    let alice = Identity::generate(1);
+    let (mut ws, _) = login(&ts, &alice).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::Register {
+            invite: None,
+            nickname: Some("Ali_42".into()),
+        },
+    )
+    .await;
+    match recv(&mut ws).await {
+        Some(ServerMsg::Registered { nickname, .. }) => {
+            assert_eq!(nickname.as_deref(), Some("ali_42"))
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let bob = Identity::generate(1);
+    let mut ws = registered(&ts, &bob, None).await;
+    send(
+        &mut ws,
+        4,
+        ClientMsg::Lookup {
+            nickname: "ALI_42".into(),
+        },
+    )
+    .await;
+    let Some(ServerMsg::Found {
+        nickname,
+        peer_id,
+        identity,
+    }) = recv(&mut ws).await
+    else {
+        panic!("found bekleniyordu");
+    };
+    assert_eq!(nickname, "ali_42");
+    assert_eq!(peer_id, alice.peer_id().to_string());
+    // İstemci tarafı kontrolü: kimlik geçerli ve peer_id ondan türüyor.
+    let pi = hop_core::identity::PublicIdentity::decode(&identity.0).unwrap();
+    pi.verify().unwrap();
+    assert_eq!(pi.peer_id().to_string(), peer_id);
+
+    send(
+        &mut ws,
+        5,
+        ClientMsg::Lookup {
+            nickname: "kimse_yok".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::NotFound);
+    send(
+        &mut ws,
+        6,
+        ClientMsg::Lookup {
+            nickname: "ali veli".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::InvalidNickname);
+}
+
+#[tokio::test]
+async fn taken_nickname_does_not_burn_invite() {
+    let ts = start(Options::default()).await;
+    let code = ts.server.db.create_invite(now(), 3600).unwrap();
+    ts.server
+        .db
+        .register("X", b"x", None, Some("ali"), now())
+        .unwrap()
+        .unwrap();
+
+    let (mut ws, _) = login(&ts, &Identity::generate(1)).await;
+    for (id, nick, want) in [
+        (3, "ali", ErrorCode::NicknameTaken),
+        (4, "admin", ErrorCode::InvalidNickname),
+        (5, "a", ErrorCode::InvalidNickname),
+    ] {
+        send(
+            &mut ws,
+            id,
+            ClientMsg::Register {
+                invite: Some(code.clone()),
+                nickname: Some(nick.into()),
+            },
+        )
+        .await;
+        assert_eq!(error_code(recv(&mut ws).await), want, "{nick}");
+    }
+    // Kod hâlâ geçerli.
+    send(
+        &mut ws,
+        6,
+        ClientMsg::Register {
+            invite: Some(code),
+            nickname: Some("veli".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut ws).await,
+        Some(ServerMsg::Registered { .. })
+    ));
+}
+
+#[tokio::test]
+async fn directory_needs_account() {
+    let ts = start(open()).await;
+    let (mut ws, _) = login(&ts, &Identity::generate(1)).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::SetNickname {
+            nickname: "ali".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::NotRegistered);
+    send(
+        &mut ws,
+        4,
+        ClientMsg::Lookup {
+            nickname: "ali".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::NotRegistered);
+}
+
+#[tokio::test]
+async fn nickname_change_holds_old_name() {
+    let ts = start(open()).await;
+    let alice = Identity::generate(1);
+    let mut a = registered(&ts, &alice, Some("ali")).await;
+    let mut b = registered(&ts, &Identity::generate(1), None).await;
+
+    send(
+        &mut a,
+        4,
+        ClientMsg::SetNickname {
+            nickname: "Veli".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::NicknameSet { nickname }) if nickname == "veli"
+    ));
+
+    send(
+        &mut b,
+        4,
+        ClientMsg::Lookup {
+            nickname: "ali".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut b).await), ErrorCode::NotFound);
+    // Eski ad 30 gün bekletilir.
+    send(
+        &mut b,
+        5,
+        ClientMsg::SetNickname {
+            nickname: "ali".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut b).await), ErrorCode::NicknameTaken);
+    send(
+        &mut b,
+        6,
+        ClientMsg::SetNickname {
+            nickname: "veli".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut b).await), ErrorCode::NicknameTaken);
+
+    drop(a);
+    let (_a, welcome) = login(&ts, &alice).await;
+    assert!(matches!(
+        welcome,
+        ServerMsg::Welcome { nickname: Some(n), .. } if n == "veli"
+    ));
+}
+
+#[tokio::test]
+async fn lookup_rate_limit() {
+    let ts = start(Options {
+        lookups_per_min: 3.0,
+        ..open()
+    })
+    .await;
+    let mut ws = registered(&ts, &Identity::generate(1), None).await;
+    for i in 0..3 {
+        send(
+            &mut ws,
+            10 + i,
+            ClientMsg::Lookup {
+                nickname: "kimse".into(),
+            },
+        )
+        .await;
+        assert_eq!(error_code(recv(&mut ws).await), ErrorCode::NotFound);
+    }
+    send(
+        &mut ws,
+        20,
+        ClientMsg::Lookup {
+            nickname: "kimse".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::RateLimited);
+    assert!(recv(&mut ws).await.is_none());
 }

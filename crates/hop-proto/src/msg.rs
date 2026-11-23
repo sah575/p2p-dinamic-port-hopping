@@ -58,9 +58,20 @@ pub enum ClientMsg {
     Auth {
         sig: B64,
     },
-    /// Hesap aç. Kapalı sunucuda davet kodu zorunlu.
+    /// Hesap aç. Kapalı sunucuda davet kodu zorunlu. `nickname` isteğe bağlı; alınmışsa
+    /// hesap açılmaz ve davet kodu harcanmaz.
     Register {
         invite: Option<String>,
+        #[serde(default)]
+        nickname: Option<String>,
+    },
+    /// Nickname ata ya da değiştir (eskisi 30 gün başkasına verilmez).
+    SetNickname {
+        nickname: String,
+    },
+    /// Nickname ile kişi ara → `found` ya da `not_found` hatası.
+    Lookup {
+        nickname: String,
     },
     Ping,
 }
@@ -79,6 +90,18 @@ pub enum ServerMsg {
     },
     Registered {
         peer_id: String,
+        nickname: Option<String>,
+    },
+    /// Normalleştirilmiş (küçük harf) nickname.
+    NicknameSet {
+        nickname: String,
+    },
+    /// `lookup` sonucu. `identity`: `PublicIdentity` (136 bayt); istemci doğrular ve
+    /// `peer_id`'nin ondan türediğini kontrol eder.
+    Found {
+        nickname: String,
+        peer_id: String,
+        identity: B64,
     },
     Pong,
     Error {
@@ -99,6 +122,11 @@ pub enum ErrorCode {
     AlreadyRegistered,
     /// Davet kodu geçersiz, kullanılmış ya da süresi dolmuş.
     InvalidInvite,
+    /// Nickname kurallara uymuyor (`[a-z0-9_]{3,20}`, ayrılmış değil).
+    InvalidNickname,
+    /// Nickname başkasında ya da 30 günlük bekletmede.
+    NicknameTaken,
+    NotFound,
     RateLimited,
     Internal,
 }
@@ -134,6 +162,32 @@ mod tests {
             serde_json::to_string(&e).unwrap(),
             r#"{"t":"error","code":"invalid_invite","msg":"x"}"#
         );
+    }
+
+    #[test]
+    fn register_nickname_is_optional() {
+        let r: Envelope<ClientMsg> =
+            serde_json::from_str(r#"{"t":"register","invite":"AAAA"}"#).unwrap();
+        assert_eq!(
+            r.body,
+            ClientMsg::Register {
+                invite: Some("AAAA".into()),
+                nickname: None
+            }
+        );
+        let l: Envelope<ClientMsg> =
+            serde_json::from_str(r#"{"id":3,"t":"lookup","nickname":"ali"}"#).unwrap();
+        assert_eq!(
+            l.body,
+            ClientMsg::Lookup {
+                nickname: "ali".into()
+            }
+        );
+        let s = serde_json::to_string(&ClientMsg::SetNickname {
+            nickname: "ali".into(),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"t":"set_nickname","nickname":"ali"}"#);
     }
 
     #[test]
