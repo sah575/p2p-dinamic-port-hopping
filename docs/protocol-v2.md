@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.2 — §4 ve §6 uygulandı (`hop-core`) |
+| **Durum** | Taslak 0.3 — §4, §6 ve §8 uygulandı (`hop-core`) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -225,12 +225,12 @@ Her taraf kendi tercihini hello'da gönderir. Sonuç iki tercihin **simetrik** b
 +----------------+----------------------------+----------------------+---------+
 flags bitleri: [7:6] sürüm (01 = v2) · [5:1] ayrılmış (0) · [0] K = anahtar fazı (adım no'nun en düşük biti)
 ```
-- Toplam başlık 9 bayt, en küçük paket 25 bayt.
+- Toplam başlık 9 bayt. En küçük paket 26 bayt (en az 1 baytlık frame), en büyüğü 1200 bayt; ayrılmış bitler 0 değilse veya sürüm farklıysa paket atılır.
 - **AEAD:** ChaCha20-Poly1305, anahtar `k_AB[n]` veya `k_BA[n]` (yöne göre). Nonce = `0x00000000 ‖ packet_number (BE)`. AAD = 9 baytlık başlık.
 - `packet_number` her adımda 0'dan başlar. Her adımın anahtarı farklı olduğu için nonce tekrarı olmaz; sayaç adımlar arasında devam etmediği için de hop'ları birbirine bağlamak zorlaşır.
 - `K` biti, geçiş anında (§10) aynı soketten iki adımın paketi gelirse hangi anahtarın deneneceğini söyler.
 - UDP yükü ≤ **1200 bayt** (IPv6 asgari MTU'su 1280; parçalanma önlenir).
-- TCP modunda aynı paket `uint16 uzunluk ‖ paket` olarak çerçevelenir.
+- TCP modunda aynı paket `uint16 uzunluk ‖ paket` olarak çerçevelenir. Uzunluk 26–1200 dışındaysa akış senkronunu kaybetmiş sayılır ve bağlantı kapatılır.
 - *İleride (v2.1):* QUIC tarzı başlık koruması ile `packet_number` da gizlenebilir.
 
 ### 8.2 Frame'ler (şifreli içerik)
@@ -238,11 +238,11 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 
 | Tip | Ad | Alanlar | Güvenilir mi? |
 |---|---|---|---|
-| 0x00 | PADDING | paketin kalanı sıfır | — |
+| 0x00 | PADDING | paketin kalanı sıfır (tip baytı dahil); her zaman son frame | — |
 | 0x01 | PING | `id u32`, `t_send u64` | hayır |
 | 0x02 | PONG | `id u32`, `t_echo u64`, `t_recv u64`, `t_send u64` | hayır |
 | 0x03 | MSG | `channel u8`, `seq u64`, `frag_idx u16`, `frag_cnt u16`, `len u16`, `data` | **evet** (ARQ) |
-| 0x04 | ACK | `largest u64`, `delay_ms u16`, `bitmap u64` (önceki 64 seq) | hayır |
+| 0x04 | ACK | `largest u64`, `delay_ms u16`, `bitmap u64` (bit i ⇒ `largest − 1 − i` alındı) | hayır |
 | 0x05 | DATAGRAM | `len u16`, `data` | hayır |
 | 0x06 | PROBE | `challenge [8]` | hayır |
 | 0x07 | PROBE_ACK | `challenge [8]` | hayır |
@@ -252,9 +252,12 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 - `0` = **kontrol**: `HOP_ANNOUNCE`, `PATH_STATS`, `CONFIG_PROPOSE`, `CONFIG_ACCEPT`, `EMERGENCY`. İçerik `postcard` (serde) ile serileştirilir.
 - `1` = **sohbet**: UTF-8 metin. Büyük mesajlar parçalanır (`frag_*`).
 
+**Kodlama kuralları:** Bir pakette en az bir frame bulunur. `MSG` için `frag_cnt ≥ 1` ve `frag_idx < frag_cnt` olmalıdır. Bilinmeyen frame tipi, kesik alan veya sıfır olmayan padding paketin tamamını geçersiz kılar. Boyut gizleme için (§14) paket, toplam uzunluğu 256'nın katı olacak şekilde padding'le büyütülebilir; 1200 bayt sınırı aşılmaz.
+
 ### 8.3 Alma kuralları
 1. Başlık geçersiz, sürüm bilinmiyor veya AEAD doğrulaması başarısızsa paket **sessizce atılır**: hiçbir cevap, ICMP hatası ya da log spam'i olmaz. Dışarıdan port "filtreli" görünür.
-2. **Replay penceresi:** her (yön, adım) için 128 bitlik kayan pencere. Daha önce görülen veya pencerenin gerisinde kalan `packet_number` atılır.
+2. **Replay penceresi:** her (yön, adım) için 128 bitlik kayan pencere. Daha önce görülen veya pencerenin gerisinde kalan `packet_number` atılır. Pencere **yalnızca AEAD doğrulaması başarılı olduktan sonra** güncellenir; sahte paketler pencereyi kaydıramaz.
+   Sıra: uzunluk/başlık → anahtar fazı → replay ön kontrolü → AEAD → pencereyi güncelle → frame'leri çöz.
 3. `PROBE_ACK` sadece **doğrulanmış** `PROBE`'a, aynı boyutta gönderilir; bu yüzden amplifikasyon olmaz.
 
 ## 9. Güvenilir mesaj kanalı
