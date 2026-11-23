@@ -1,0 +1,251 @@
+# Faz 2 Planı — Sunucu: hesap, arkadaşlık, sinyal, STUN/TURN
+
+| | |
+|---|---|
+| **Durum** | Plan — 2026-11-23 |
+| **Önceki** | Faz 1 tamamlandı (LAN'da tüm protokol) |
+| **Sonraki** | Faz 3 — WAN (hole punching, NAT tespiti, relay) |
+| **İlgili** | [protocol-v2.md](protocol-v2.md) §5, §6.1 · [ROADMAP.md](ROADMAP.md) · #36 (ertelenen kararlar) |
+
+## 1. Amaç
+
+Kullanıcılar birbirini **nickname** ile bulsun, **arkadaşlık isteği** göndersin, kabul edince **sunucu aracılığıyla tanışıp** doğrudan (P2P) şifreli bağlantı kursun.
+
+Sunucunun görevi:
+1. **Dizin:** nickname → açık anahtar (kimlik)
+2. **Arkadaşlık:** istek, kabul, ret
+3. **Varlık:** arkadaşın çevrimiçi mi?
+4. **Sinyal:** çevrimiçi iki arkadaş arasında şifreli el sıkışma ve adres bilgisini taşımak
+5. **STUN/TURN** (coturn): dış adres öğrenme ve son çare relay
+
+**Mesaj içeriği sunucudan geçmez.** Relay'e düşülen durumda bile uçtan uca şifrelidir; sunucu okuyamaz.
+
+### Kapsam
+
+| Faz 2'de | Faz 3'e kalan |
+|---|---|
+| Sunucu (hesap, dizin, arkadaşlık, varlık, sinyal) | STUN ile dış adres, NAT tipi tespiti |
+| coturn kurulumu ve doğrulaması | Hole punching (IPv4), port tahmini |
+| Sunucu üzerinden oturum kurma: **yerel (LAN) ve global IPv6 adaylarıyla** | TURN relay ve relay modunda hopping |
+| Anahtar güveni (sabitleme, değişim uyarısı, güvenlik numarası) | Acil durumun sinyal kanalından koordinasyonu |
+| Çevrimdışı mesaj kuyruğu (#37) | NAT simülasyon matrisi, gerçek WAN testleri |
+| VDS güvenliği ve dağıtım | |
+
+Faz 2 sonunda iki cihaz **aynı ağdayken** ya da **ikisinde de global IPv6 varken** sunucu üzerinden bulunup bağlanabilir. IPv4 NAT arkasından bağlantı Faz 3'te gelir.
+
+LAN modu (`hop listen` / `hop connect <ad> <ip>` / `hop pair`) sunucusuz çalışmaya devam eder.
+
+## 2. Mimari
+
+```
+ Peer A (hop)                     VDS                          Peer B (hop)
+ ┌──────────┐   WSS (TLS 1.3)   ┌───────────────────────┐   WSS   ┌──────────┐
+ │ hop-core │◄─────────────────►│ hop-server (Rust)     │◄───────►│ hop-core │
+ │ hop-net  │  kimlik doğrulama │  axum + WebSocket     │         │ hop-net  │
+ │ hop-cli  │  dizin, arkadaşlık│  SQLite (hesap, istek,│         │ hop-cli  │
+ └────┬─────┘  varlık, sinyal   │   arkadaşlık, push)   │         └────┬─────┘
+      │                         ├───────────────────────┤              │
+      │──── STUN / TURN ───────►│ coturn (3478, 3479)   │◄─────────────│
+      │                         └───────────────────────┘              │
+      └══════════ doğrudan UDP/TCP, şifreli, port hopping ═════════════┘
+                 (aday sırası: LAN → IPv6 → IPv4 hole punching → relay)
+```
+
+- **hop-server:** Rust, axum, tokio-tungstenite (WebSocket), rusqlite (SQLite, WAL modu). Mevcut `crates/hop-server`'da.
+- **coturn:** Hazır, olgun TURN/STUN sunucusu; kendimiz yazmıyoruz.
+- **Dağıtım:** Docker Compose (hop-server + coturn), kalıcı veritabanı volume'u, otomatik yeniden başlatma.
+
+## 3. Kimlik ve hesap
+
+- **Hesap = cihazın Ed25519 kimlik anahtarı.** Şifre yok. Sunucuya bağlanırken cihaz bir meydan okumayı (challenge) imzalar (§6.1). Bu kod zaten var (`Identity::sign`).
+- **Nickname:** `[a-z0-9_]{3,20}`, küçük harf, benzersiz. Kayıtta sunucuya bildirilir; değiştirilebilir (eski nickname 30 gün başkasına verilmez).
+- **E-posta / telefon:** Faz 2'de yok. İleride doğrulama koduyla eklenebilir (e-posta kolay, SMS ücretli). Veritabanı şeması buna hazır tutulur.
+- **Çoklu cihaz:** Faz 2'de bir hesap = bir cihaz. Çoklu cihaz (telefon + bilgisayar aynı hesap) ileride ayrı iş.
+
+### Kapalı sunucu (#36 / K4, geçici karar)
+
+- Sunucuya yeni hesap ancak **davet koduyla** açılabilir. Kod sunucuda `hop-server invite create` ile üretilir: tek kullanımlık, süreli.
+- **Neden:** VDS'nin bant genişliği (TURN) ve veritabanı yabancılar tarafından kullanılamaz. Ayarla "açık kayıt"a çevrilebilir.
+- Sinyal ve TURN kimlik bilgisi **yalnızca arkadaş olan** iki hesap arasında verilir. Böylece spam ve kötüye kullanım engellenir.
+
+## 4. Anahtar güveni (önemli)
+
+Kişinin anahtarı sunucudan alındığı için **ele geçirilmiş ya da kötü niyetli bir sunucu kendi anahtarını verip araya girebilir** (MITM). Önlemler (Signal / WhatsApp yaklaşımı):
+
+1. **İlk kullanımda sabitleme (TOFU):** Arkadaşın anahtarı kabul anında kişi listesine yazılır. Sonraki bağlantılarda sunucu farklı bir anahtar gösterirse **bağlantı kurulmaz** ve kullanıcı uyarılır: "X'in güvenlik anahtarı değişti".
+2. **Güvenlik numarası:** İki kimlik anahtarından türetilen, iki tarafta aynı görünen sabit bir sayı. `SHA-256(sıralı sign_pub_A ‖ sign_pub_B)`'den 12 haneli, ya da QR olarak gösterilir. Telefonda/yüz yüze karşılaştırılıp **"doğrulandı"** işaretlenir. Arayüzde doğrulanmış ve doğrulanmamış kişiler ayrı görünür.
+3. **`hop pair` (LAN, SAS):** Yüz yüze eşleştirme doğrudan "doğrulandı" sayılır.
+4. **Sunucunun kendisi:** İstemci, sunucunun TLS sertifikasını sabitler (§9). Böylece başka bir sunucu kendini bizim sunucu gibi gösteremez.
+
+## 5. Veritabanı (SQLite)
+
+```sql
+accounts(
+  peer_id     TEXT PRIMARY KEY,          -- base32, 26 karakter
+  identity    BLOB NOT NULL,             -- PublicIdentity (sign_pub + DeviceCert, 136 bayt)
+  nickname    TEXT UNIQUE,               -- NULL: henüz seçmedi
+  created_at  INTEGER NOT NULL,
+  last_seen   INTEGER
+)
+invites(
+  code        TEXT PRIMARY KEY,          -- rastgele, tek kullanımlık
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  used_by     TEXT REFERENCES accounts(peer_id)
+)
+friend_requests(
+  from_peer   TEXT NOT NULL REFERENCES accounts(peer_id),
+  to_peer     TEXT NOT NULL REFERENCES accounts(peer_id),
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (from_peer, to_peer)
+)
+friendships(
+  peer_a      TEXT NOT NULL,             -- peer_a < peer_b
+  peer_b      TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (peer_a, peer_b)
+)
+push_tokens(                             -- Faz 5 (#38), şema şimdiden
+  peer_id     TEXT PRIMARY KEY REFERENCES accounts(peer_id),
+  platform    TEXT NOT NULL,             -- 'fcm'
+  token       TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL
+)
+```
+
+- **Mesaj, ve hatta mesaj meta verisi tutulmaz.** Varlık bilgisi (kim çevrimiçi) sadece bellekte durur.
+- Yedek: Günlük `sqlite3 .backup`, 7 gün saklama.
+
+## 6. Sunucu protokolü (WebSocket, JSON)
+
+Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'si vardır. Hatalar `{"t":"error","id":…,"code":…,"msg":…}` biçimindedir.
+
+| Yön | Mesaj | Açıklama |
+|---|---|---|
+| C→S | `hello {identity}` | Kimlik (sertifika doğrulanır) |
+| S→C | `challenge {nonce}` | 32 bayt |
+| C→S | `auth {sig}` | `Ed25519("hop/v2 rendezvous" ‖ sunucu_adı ‖ nonce)` |
+| S→C | `welcome {registered, nickname}` | Hesap yoksa `registered=false` |
+| C→S | `register {invite, nickname}` | Davet koduyla hesap açma |
+| C→S | `set_nickname {nickname}` | |
+| C→S | `lookup {nickname}` | → `{peer_id, identity}` ya da bulunamadı |
+| C→S | `friend_request {to}` | `to` = peer_id. Karşı çevrimiçiyse `friend_request_in` bildirimi |
+| C→S | `requests` | Gelen/giden bekleyen istekler |
+| C→S | `respond {from, accept}` | Kabulde iki tarafa `friend_added {peer_id, identity, nickname}` |
+| C→S | `friends` | Arkadaş listesi + çevrimiçi durumu |
+| S→C | `presence {peer_id, online}` | **Sadece arkadaşlara** bildirilir |
+| C→S | `signal {to, blob}` | Sadece arkadaş + çevrimiçi; `blob` Noise mesajı (sunucu okuyamaz), ≤ 4 KiB |
+| S→C | `signal_in {from, blob}` | |
+| C→S | `turn_credentials` | coturn REST: `username = bitiş:peer_id`, `password = HMAC-SHA1(sır, username)`, 10 dk |
+| C→S | `push_register {platform, token}` | Faz 5 |
+| C↔S | `ping` / `pong` | 25 sn'de bir (NAT ve vekil sunucu zaman aşımlarına karşı) |
+
+**Oran sınırları:** Bağlantı başına saniyede 20 mesaj, `lookup` dakikada 30, `friend_request` saatte 20; aşılırsa bağlantı kapatılır.
+
+## 7. Akışlar
+
+**Kayıt:**
+1. `hop server set wss://188.132.198.43 --pin sha256:…`
+2. `hop register <davet> <nickname>`
+
+**Arkadaş ekleme:**
+1. A: `hop find bob` → peer_id ve güvenlik numarası gösterilir.
+2. A: `hop request bob` → B'ye istek gider.
+3. B: `hop requests` → `hop accept alice` (B o an çevrimdışıysa istek bekler).
+4. Kabulde iki taraf da birbirinin kimliğini kişi listesine yazar (TOFU sabitleme). İstenirse sonra `hop verify bob` ile güvenlik numarası karşılaştırılır.
+
+**Bağlantı:**
+1. B'nin istemcisi çevrimiçi olmalı (`hop online`: sunucuya bağlı bekler, gelen bağlantıları otomatik kabul eder).
+2. A: `hop connect bob`.
+3. Sunucu üzerinden Noise IK (`signal`): mesaj 0 → mesaj 1 → START.
+4. Ardından adım 0 `HOP_ANNOUNCE`: adaylar (LAN IPv4, global IPv6) yine şifreli `signal` ile gider.
+5. İki taraf adaylara PROBE atar; ilk doğrulanan yol kullanılır.
+6. Port hopping başlar. Sunucu artık sadece yedek kontrol kanalıdır.
+
+**Çevrimdışı (#37):** B çevrimdışıysa mesaj A'da ⏳ olarak bekler. B çevrimiçi olunca (`presence`) A otomatik bağlanıp teslim eder (✓✓).
+
+## 8. İstemci değişiklikleri (`hop`)
+
+| Komut | İş |
+|---|---|
+| `hop server set <url> --pin <sha256>` | Sunucu adresi + TLS sertifikası sabitleme (`~/.hop/server`) |
+| `hop register <davet> <nickname>` | Hesap aç |
+| `hop find <nickname>` | Ara |
+| `hop request <nickname>` / `hop requests` / `hop accept` / `hop reject` | Arkadaşlık |
+| `hop friends` | Arkadaşlar + çevrimiçi durumu |
+| `hop verify <ad>` | Güvenlik numarasını göster, doğrulandı işaretle |
+| `hop online` | Sunucuya bağlı bekle; gelen bağlantıları kabul et, kuyruktakileri teslim et |
+| `hop connect <nickname>` | Sunucu üzerinden bağlan |
+
+- **Kişi listesi biçimi** genişler: `ad`, kimlik, `nickname`, `verified`, `source` (pair / sunucu / elle).
+- **hop-net'e eklenecekler:** `signaling.rs` (WSS istemcisi, sertifika sabitleme, yeniden bağlanma) ve aday toplama (yerel arayüzlerin IPv4/IPv6 adresleri).
+
+## 9. Sunucu (VDS) kurulumu
+
+1. **Güvenlik (ilk iş):**
+   - SSH sadece anahtarla, root şifresi değiştirilir, şifreli giriş kapatılır.
+   - Otomatik güvenlik güncellemeleri.
+   - Güvenlik duvarı: `22/tcp`, `443/tcp`, `3478/tcp+udp`, `3479/udp`, relay için `49160–49200/udp`. Relay aralığı küçük tutulur; ihtiyaca göre büyütülür.
+2. **TLS (#36 / K5, geçici karar):**
+   - Alan adı yoksa **kendinden imzalı sertifika + istemcide sabitleme** (SHA-256 parmak izi). Alan adına gerek yok ve bir CA'ya güvenmekten daha güçlü.
+   - Alan adı alınırsa Let's Encrypt eklenir.
+3. **coturn ayarları:**
+   - `use-auth-secret` + `static-auth-secret`
+   - `listening-port=3478`, `alt-listening-port=3479`
+   - `min-port/max-port` = relay aralığı
+   - `denied-peer-ip` = özel ağ aralıkları (sunucunun iç ağına relay yoluyla erişimi engeller)
+   - `no-multicast-peers`, kullanıcı başı bant genişliği kotası, `fingerprint`
+4. **Docker Compose:** `hop-server` + `coturn`, `restart: unless-stopped`, veritabanı volume'u, loglarda mesaj içeriği zaten yok.
+5. **Doğrulama:**
+   - `turnutils_uclient` ile TURN testi, STUN ile dış adres testi.
+   - `hop`'tan uçtan uca: kayıt → arkadaşlık → bağlantı.
+
+## 10. Sunucu neyi görür, neyi görmez
+
+| Görür | Görmez |
+|---|---|
+| Nickname, açık anahtarlar, arkadaşlık grafiği | Mesaj içeriği (uçtan uca şifreli) |
+| Kim ne zaman çevrimiçi, IP adresleri | Oturum anahtarları, port hopping çizelgesi (sinyal içeriği şifreli) |
+| Sinyal mesajlarının boyutu ve zamanı | Relay'deki paketlerin içeriği |
+| Relay kullanılırsa trafik hacmi | |
+
+## 11. Testler
+
+- **Birim:** Nickname kuralları, davet kodu, arkadaşlık durumları, yetki kuralları (arkadaş olmayana sinyal yok, çevrimdışına sinyal yok), oran sınırları, TURN kimlik bilgisi formülü (coturn ile uyumlu test vektörü).
+- **Entegrasyon (süreç içi):** Sunucu + iki istemci localhost'ta: kayıt → arama → istek → kabul → sunucu üzerinden IK el sıkışması → oturum → mesaj; anahtar değişimi uyarısı; çevrimdışı kuyruk teslimi.
+- **Gerçek:**
+  - VDS'ye dağıtım; Mac + Linux aynı LAN'dan sunucu üzerinden.
+  - Linux ↔ Mac **IPv6** ile (bu ağda global IPv6 var).
+  - coturn'ün dışarıdan STUN/TURN testi.
+- **Fuzz:** Sunucu mesaj ayrıştırıcısı için yeni hedef.
+
+## 12. İş listesi (panoya işlenecek)
+
+| # | İş | Bağımlılık | Kaba süre |
+|---|---|---|---|
+| 2.1 | VDS güvenliği (SSH, güvenlik duvarı, güncellemeler) | — | 0,5 gün |
+| 2.2 | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
+| 2.3 | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
+| 2.4 | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
+| 2.5 | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
+| 2.6 | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
+| 2.7 | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
+| 2.8 | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
+| 2.9 | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
+| 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
+| 2.11 | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
+| 2.12 | Docker Compose dağıtımı, yedekleme, gerçek uçtan uca test | hepsi | 1 gün |
+| — | QR ile eşleştirme (#26) | Arayüze (Faz 4) taşınır | — |
+
+Mevcut #24 (rendezvous) bu planda 2.2–2.5'e, #25 (coturn) 2.11'e bölünür.
+
+**Kaba toplam:** ~15 iş günü. Bunlar takvim değil, sıralama ve büyüklük için tahmin.
+
+## 13. Geçici kararlar (#36 — sonra sorulacak)
+
+| Karar | Geçici seçim |
+|---|---|
+| K4 Sunucu erişimi | Davet koduyla kapalı sunucu; sinyal/TURN sadece arkadaşlar arasında |
+| K5 Alan adı / TLS | Kendinden imzalı sertifika + istemcide sabitleme (alan adı gerekmez) |
+| Nickname | `[a-z0-9_]{3,20}`, e-posta/telefon sonra |
+| Çoklu cihaz | Faz 2'de yok |

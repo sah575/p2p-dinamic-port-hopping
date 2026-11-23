@@ -4,7 +4,7 @@
 dışarıdan tahmin edilemeyecek şekilde sürekli değişir (Moving Target Defense).
 LAN'da ve WAN'da (NAT arkası, mobil veri) çalışması hedeflenir.
 
-Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [docs/ROADMAP.md](docs/ROADMAP.md) · Ölçümler (v1 ↔ v2): [docs/BENCHMARK.md](docs/BENCHMARK.md) · Fuzzing: [docs/FUZZING.md](docs/FUZZING.md)
+Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [docs/ROADMAP.md](docs/ROADMAP.md) · Faz 2 planı: [docs/FAZ2-PLAN.md](docs/FAZ2-PLAN.md) · Ölçümler (v1 ↔ v2): [docs/BENCHMARK.md](docs/BENCHMARK.md) · Fuzzing: [docs/FUZZING.md](docs/FUZZING.md)
 
 ## Yapı
 

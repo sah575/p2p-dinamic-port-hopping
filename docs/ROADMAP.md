@@ -52,7 +52,7 @@ _(şu an yok)_
 
 ## 🟢 Sıradaki
 
-Faz 1 tamamlandı. Sıradaki faz: **Faz 2 — Sunucu** (aşağıda).
+Faz 1 tamamlandı. Sıradaki faz: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLAN.md](FAZ2-PLAN.md).
 
 
 ## ⚪ Planlanan
