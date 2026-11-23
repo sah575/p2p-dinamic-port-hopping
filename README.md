@@ -58,6 +58,17 @@ Bir taraf dinler, diğeri bağlanır:
 ./target/release/hop connect ali 192.168.1.22
 ```
 
+### Ağ / güvenlik duvarı notları
+
+- Gereken portlar: **55000/tcp** (sadece dinleyen tarafta, el sıkışma için) ve **20000–32767/udp** (her iki tarafta, hop portları).
+- Linux (ufw varsa): `sudo ufw allow 55000/tcp && sudo ufw allow 20000:32767/udp`
+- macOS güvenlik duvarı açıksa ilk `hop listen`'da çıkan "gelen bağlantılara izin ver" sorusuna izin verin.
+- Misafir ağları ve "istemci izolasyonu" açık router'lar cihazların birbirini görmesini engeller.
+- **Linux Wi-Fi güç tasarrufu** gecikmeyi artırır ve bağlantıyı aralıklı koparır. Kapatmak için:
+  `sudo iw dev wlan0 set power_save off`. Kalıcı olarak (NetworkManager): `/etc/NetworkManager/conf.d/wifi-powersave-off.conf` içine `[connection]` ve `wifi.powersave = 2` yazıp NetworkManager'ı yeniden başlatın.
+
+Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
+
 Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
 
 ## Durum

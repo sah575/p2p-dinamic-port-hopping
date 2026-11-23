@@ -10,7 +10,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 
 | Faz | Kapsam | Durum |
 |---|---|---|
-| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟡 Çekirdek bitti, LAN v0 çalışıyor; TCP/AUTO, acil durum, config kaldı |
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟡 Çekirdek bitti, LAN v0 iki gerçek makinede doğrulandı; TCP/AUTO, acil durum, config kaldı |
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
@@ -33,12 +33,11 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 9 | Güvenilir mesaj kanalı (ARQ, RTO, parçalama, sıralı teslim) | §9 | `hop-core/src/arq.rs`, kayıplı ağ testleri |
 | 10 | Oturum durum makinesi, make-before-break hopping (UDP) | §10 (LAN) | `hop-core/src/session.rs` |
 | 11 | LAN el sıkışması + tokio sürücüsü + `hop` CLI | §6.4 | `hop-net`, `hop-cli`, localhost uçtan uca test |
+| 12 | Mac ↔ Linux gerçek LAN testi | §18 | İki rolde 4 ve 7 hop, tüm mesajlar sıralı; sonuçlar #12'de |
 
 ## 🔵 Devam ediyor
 
-| # | Görev | Spec | Bitti sayılması için |
-|---|---|---|---|
-| 12 | Mac ↔ Linux gerçek LAN testi | §18 | İki makine en az 5 hop boyunca iki yönlü mesajlaşır; firewall notları README'ye eklenir |
+_(şu an yok)_
 
 ## 🟢 Sıradaki (Faz 1'in kalanı)
 
