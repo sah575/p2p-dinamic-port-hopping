@@ -304,6 +304,9 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                                     s.last_recv_ago_ms,
                                     if s.unacked { " · onay bekleyen var" } else { "" },
                                 );
+                                if s.emergency_level > 0 {
+                                    println!("  ⚠ bu adımda acil yol kullanılıyor (seviye {})", s.emergency_level);
+                                }
                                 println!(
                                     "  ağ durumu: {}",
                                     match s.net_state {
@@ -337,6 +340,10 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                     local_port.map_or("—".into(), |p| p.to_string())
                 ),
                 Some(Event::PeerSilent(true)) => tracing::warn!("{peer} bir süredir sessiz..."),
+                Some(Event::Emergency { step, level, initiated_by_us }) => tracing::warn!(
+                    "⚠ acil durum: adım {step} · seviye {level} · {}",
+                    if initiated_by_us { "sessizlik algılandı, acil porta geçildi" } else { "karşı taraf acil porta geçti, uyuldu" }
+                ),
                 Some(Event::PeerSilent(false)) => tracing::info!("{peer} tekrar ulaşılabilir"),
                 Some(Event::Closed(reason)) => {
                     let why = match reason {

@@ -69,6 +69,8 @@ Bir taraf dinler, diğeri bağlanır:
 
 Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
 
+**Acil durum denemesi:** Bir port engellendiğinde iki taraf koordineli olarak yedek (acil) porta geçer. Root gerektirmeden denemek için bir tarafta `HOP_DEBUG_BLOCK_STEPS=3,4 ./target/release/hop listen` çalıştırın: 3. ve 4. adımların ana yoluna gelen paketler düşürülür, logda `⚠ acil durum` satırları görünür ve mesajlar kaybolmaz.
+
 Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
 
 ## Durum
@@ -81,7 +83,8 @@ Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--in
 - [x] LAN modunda uçtan uca çalışan CLI (UDP, make-before-break hopping)
 - [x] TCP taşıma (§11.1)
 - [x] AUTO taşıma kararı (§11)
-- [ ] Acil durum, çalışırken config değişikliği (§12–§13)
+- [x] Koordineli acil durum geçişi — LAN (§12)
+- [ ] Çalışırken config değişikliği (§13)
 - [ ] Rendezvous sunucusu + coturn
 - [ ] WAN: STUN, hole punching, relay
 - [ ] Masaüstü uygulaması (Tauri), Android, iOS

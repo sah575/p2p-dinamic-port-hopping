@@ -1,25 +1,29 @@
-//! Oturum durum makinesi — `docs/protocol-v2.md` §7, §10 (LAN alt kümesi).
+//! Oturum durum makinesi — `docs/protocol-v2.md` §7, §10, §11, §12 (LAN alt kümesi).
 //!
 //! I/O yapmaz (quinn-proto tarzı "sans-io"). Ağ katmanı:
 //! 1. Soket olaylarını `handle_packet`, zamanı `handle_timeout` ile verir,
-//! 2. `poll_output` ile çıkan işleri (soket aç/kapat, paket gönder, mesaj teslim) uygular,
+//! 2. `poll_output` ile çıkan işleri (yol aç/kapat, paket gönder, mesaj teslim) uygular,
 //! 3. Bir sonraki uyanma anını `poll_timeout` ile öğrenir.
 //!
-//! Her adımın kendi UDP soketi vardır. Adım `n+1`'in soketi `start(n+1) − L` anında açılır
-//! (make-before-break), gönderim `start(n+1)`'de yeni sokete geçer, eski soket `G` süre
-//! daha dinlenip kapatılır.
+//! **Yollar.** Her adımın bir ana yolu (`Slot::Main`) ve acil durum yolları
+//! (`Slot::Emergency(seviye)`) vardır; ağ katmanı her yolu [`PathId`] ile tanır.
+//! Adım `n+1`'in ana yolu `start(n+1) − L` anında açılır (make-before-break), gönderim
+//! `start(n+1)`'de yeni yola geçer, eski yol `G` süre daha dinlenip kapatılır. Yeni yol
+//! sınırda hazır değilse gönderim önceki yoldan sürer (geç hop).
 //!
-//! Taşıma adım başına seçilir (§11): UDP'de adım soketi bir UDP soketidir; TCP'de adımın
-//! lideri (`leader(n)`) hesaplanan portunda dinler, diğer taraf kendi hesaplanan portundan
-//! ona bağlanır. TCP yalnızca doğrudan yolda (LAN) kullanılır.
+//! **Taşıma** adım başına seçilir (§11): UDP'de ana yol bir UDP soketidir; TCP'de adımın
+//! lideri (`leader(n)`) hesaplanan portunda dinler, diğer taraf ona bağlanır. AUTO'da
+//! lider `start(n+1) − L` anında ölçümlere göre seçer ve `HOP_ANNOUNCE` ile duyurur;
+//! takipçi uygular ve yansıtır; süre aşımında iki taraf da UDP'ye düşer.
 //!
-//! AUTO modunda (§11) adım `n+1`'in taşımasını adımın lideri `start(n+1) − L` anında
-//! ölçümlere göre seçer ve `HOP_ANNOUNCE` ile duyurur; takipçi kararı uygular ve geri
-//! yansıtır. Lider UDP seçtiyse hemen, TCP seçtiyse yansıtmayı görünce bağlar. Süre
-//! aşımında (takipçi `start − L/2`, lider `start − L/4`) iki taraf da UDP'ye düşer.
-//! Adım 0 ve atlanan adımlar (zaman kalmadığında) AUTO'da UDP'dir.
+//! **Acil durum** (§12, LAN): Her adım için seviye 1 acil portu (`emerg(n, i, 1)`) pasif
+//! olarak açık tutulur (doğrulanmamış paketler sessizce atılır). `3 × heartbeat` boyunca
+//! hiç doğrulanmış paket gelmezse taraf seviye 1'e geçer: tüm trafiği kendi acil
+//! soketinden karşının acil portuna gönderir ve PROBE yollar. Karşı taraf acil soketine
+//! doğrulanmış bir paket aldığı an aynı seviyeye geçer (koordinasyon: v1'deki tek taraflı
+//! geçiş sorunu yok). Sessizlik sürerse seviye 2 denenir. Acil yollar her zaman UDP'dir;
+//! sonraki adım normal ana yolla başlar.
 //!
-//! Bu sürümün kapsamı (LAN): NAT yok, STUN/aday toplama/acil durum yok.
 //! Karşı tarafın o adımdaki gerçek adresi doğrulanmış paketlerin kaynağından öğrenilir
 //! (peer-reflexive, §10.2); bu sayede bind yedeği (`attempt` 1..3) de çalışır.
 
@@ -34,19 +38,24 @@ use crate::control::{ControlError, ControlMsg, PathStats, Transport};
 use crate::frame::{Frame, ACK_LEN};
 use crate::keys::{KeyChain, SessionSecret, StepKeys};
 use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
-use crate::schedule::{leader, port, proto_roll, PeerIndex};
+use crate::schedule::{emergency_port, leader, port, proto_roll, PeerIndex};
 
 /// Sohbet mesajları için kanal (§8.2).
 pub const CHANNEL_CHAT: u8 = 1;
 /// Kontrol mesajları için kanal.
 pub const CHANNEL_CONTROL: u8 = 0;
 
-/// Bu kadar heartbeat süresi boyunca paket gelmezse karşı taraf "sessiz" sayılır.
+/// Bu kadar heartbeat süresi boyunca paket gelmezse karşı taraf "sessiz" sayılır ve
+/// acil durum başlar (§12: `D = 3 × heartbeat`).
 const SILENT_AFTER_HEARTBEATS: u64 = 3;
 /// Gönderilmeyi bekleyen PING/PONG/PROBE_ACK sınırı.
 const MAX_PENDING_CONTROL: usize = 32;
 /// Bu süre boyunca paket gelmezse oturum kapanır.
 const MIN_IDLE_TIMEOUT_MS: u64 = 30_000;
+/// LAN'da kullanılan en yüksek acil durum seviyesi (3 = relay, WAN).
+pub const MAX_LAN_EMERGENCY_LEVEL: u8 = 2;
+/// Acil durumda PROBE gönderme aralığı.
+const PROBE_INTERVAL_MS: u64 = 200;
 
 /// Oturumun kapanma sebebi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,21 +74,53 @@ pub enum CloseReason {
     Expired,
 }
 
+/// Bir adımın içindeki yol yuvası.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    /// Adımın normal yolu.
+    Main,
+    /// Acil durum yolu (seviye 1..=2; her zaman UDP).
+    Emergency(u8),
+}
+
+/// Ağ katmanındaki bir yolun kimliği.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PathId {
+    pub step: u64,
+    pub slot: Slot,
+}
+
+impl PathId {
+    pub fn main(step: u64) -> Self {
+        Self {
+            step,
+            slot: Slot::Main,
+        }
+    }
+
+    pub fn emergency(step: u64, level: u8) -> Self {
+        Self {
+            step,
+            slot: Slot::Emergency(level),
+        }
+    }
+}
+
 /// Ağ katmanının yapması gereken işler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// `step` için bir yol aç: yerel adayları sırayla dene. Yol gönderime hazır olunca
+    /// Bir yol aç: yerel adayları sırayla dene. Yol gönderime hazır olunca
     /// (UDP: bind, TCP: bağlantı kuruldu) `on_bound` ile bildir.
     Bind {
-        step: u64,
+        path: PathId,
         candidates: [u16; 4],
-        path: PathKind,
+        kind: PathKind,
     },
-    /// `step`'in soketini kapat.
+    /// `step`'in tüm yollarını (ana + acil) kapat.
     CloseSocket { step: u64 },
-    /// Paketi `step`'in yolundan gönder (`to` sadece UDP'de anlamlıdır).
+    /// Paketi `path` yolundan gönder (`to` sadece UDP'de anlamlıdır).
     Transmit {
-        step: u64,
+        path: PathId,
         to: SocketAddr,
         packet: Vec<u8>,
     },
@@ -94,14 +135,20 @@ pub enum Output {
     },
     /// Karşı taraftan bir süredir paket gelmiyor (`true`) ya da tekrar geliyor (`false`).
     PeerSilent(bool),
+    /// Bu adımda acil durum seviyesine geçildi (kendimiz başlattık ya da karşıdan
+    /// benimsedik).
+    Emergency {
+        step: u64,
+        level: u8,
+        initiated_by_us: bool,
+    },
     /// Oturum bitti; başka çıktı gelmeyecek.
     Closed(CloseReason),
     /// Oturumun kendisinin işlemediği bir kontrol mesajı (§8.2 kanal 0).
-    /// Şimdilik sadece gözlem için; ilgili özellikler (#14–#17) bunları işleyecek.
     Control(ControlMsg),
 }
 
-/// Bir adımın yolunun türü.
+/// Bir yolun türü.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
     /// UDP soketi; karşıya `Transmit::to` adresine gönderilir.
@@ -137,6 +184,15 @@ pub struct Status {
     pub peer_stats: Option<PathStats>,
     /// İki tarafın ölçümlerine göre ağ durumu (AUTO kararının girdisi).
     pub net_state: NetState,
+    /// Mevcut adımın acil durum seviyesi (0 = normal).
+    pub emergency_level: u8,
+}
+
+/// Bir acil durum yolu.
+struct EmergencyPath {
+    level: u8,
+    local_port: Option<u16>,
+    peer_addr: SocketAddr,
 }
 
 struct StepState {
@@ -146,6 +202,17 @@ struct StepState {
     opener: Opener,
     local_port: Option<u16>,
     peer_addr: SocketAddr,
+    /// Yerel ve karşı acil portları (seviye 1, 2).
+    emerg_local: [u16; 2],
+    emerg_peer: [u16; 2],
+    /// İstenmiş acil yollar.
+    emergency: Vec<EmergencyPath>,
+    /// Etkin acil seviyesi (0 = yok).
+    active_level: u8,
+    emergency_since: u64,
+    /// Acil durumu biz başlattık ve karşıdan henüz acil yoldan paket gelmedi.
+    probing: bool,
+    next_probe_ms: u64,
 }
 
 impl StepState {
@@ -156,7 +223,9 @@ impl StepState {
         peer_ip: IpAddr,
         transport: Transport,
     ) -> Self {
-        let peer_port = port(keys.ports(), params.port_range, local.other(), 0);
+        let range = params.port_range;
+        let peer_port = port(keys.ports(), range, local.other(), 0);
+        let em = |who: PeerIndex| [1u8, 2].map(|lvl| emergency_port(keys.ports(), range, who, lvl));
         Self {
             step: keys.step(),
             transport,
@@ -164,7 +233,39 @@ impl StepState {
             opener: Opener::new(keys, local),
             local_port: None,
             peer_addr: SocketAddr::new(peer_ip, peer_port),
+            emerg_local: em(local),
+            emerg_peer: em(local.other()),
+            emergency: Vec::new(),
+            active_level: 0,
+            emergency_since: 0,
+            probing: false,
+            next_probe_ms: 0,
         }
+    }
+
+    fn emergency_path(&self, level: u8) -> Option<&EmergencyPath> {
+        self.emergency.iter().find(|e| e.level == level)
+    }
+
+    fn emergency_path_mut(&mut self, level: u8) -> Option<&mut EmergencyPath> {
+        self.emergency.iter_mut().find(|e| e.level == level)
+    }
+
+    /// Etkin acil yol hazırsa onu, değilse hazırsa ana yolu döndürür.
+    fn send_target(&self) -> Option<(PathId, SocketAddr)> {
+        if self.active_level > 0 {
+            if let Some(e) = self.emergency_path(self.active_level) {
+                if e.local_port.is_some() {
+                    return Some((PathId::emergency(self.step, e.level), e.peer_addr));
+                }
+            }
+        }
+        self.local_port
+            .map(|_| (PathId::main(self.step), self.peer_addr))
+    }
+
+    fn can_send(&self) -> bool {
+        self.send_target().is_some()
     }
 }
 
@@ -200,6 +301,7 @@ pub struct Session {
     arq_rx: ArqReceiver,
     pending_control: Vec<Frame>,
     next_ping_id: u32,
+    next_probe_id: u64,
     clock_offset_ms: Option<i64>,
     peer_stats: Option<PathStats>,
     monitor: LinkMonitor,
@@ -215,7 +317,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// El sıkışmadan sonra oturumu kurar. Adım 0'ın soketi hemen istenir.
+    /// El sıkışmadan sonra oturumu kurar. Adım 0'ın yolları hemen istenir.
     pub fn new(
         secret: &SessionSecret,
         local: PeerIndex,
@@ -248,6 +350,7 @@ impl Session {
             arq_rx: ArqReceiver::new(),
             pending_control: Vec::new(),
             next_ping_id: 0,
+            next_probe_id: 0,
             clock_offset_ms: None,
             peer_stats: None,
             monitor: LinkMonitor::default(),
@@ -260,7 +363,8 @@ impl Session {
             outputs: VecDeque::new(),
         };
         let t0 = s.current.transport;
-        s.request_bind(0, t0);
+        s.request_main(0, t0);
+        s.request_emergency(0, 1);
         s
     }
 
@@ -283,15 +387,19 @@ impl Session {
         (u64::from(self.params.heartbeat_ms) * 10).max(MIN_IDLE_TIMEOUT_MS)
     }
 
+    fn silence_ms(&self) -> u64 {
+        SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms)
+    }
+
     fn candidates(&self, keys: &StepKeys) -> [u16; 4] {
         [0u8, 1, 2, 3].map(|j| port(keys.ports(), self.params.port_range, self.local, j))
     }
 
-    fn request_bind(&mut self, step: u64, transport: Transport) {
+    fn request_main(&mut self, step: u64, transport: Transport) {
         debug_assert_eq!(self.chain.step(), step);
         let keys = self.chain.keys();
         let candidates = self.candidates(&keys);
-        let path = match transport {
+        let kind = match transport {
             Transport::Udp => PathKind::Udp,
             Transport::Tcp if leader(keys.ports()) == self.local => PathKind::TcpListen,
             Transport::Tcp => PathKind::TcpConnect {
@@ -304,9 +412,33 @@ impl Session {
             },
         };
         self.outputs.push_back(Output::Bind {
-            step,
+            path: PathId::main(step),
             candidates,
-            path,
+            kind,
+        });
+    }
+
+    /// `step` adımı için `level` seviyesindeki acil yolu ister (zaten istendiyse bir şey
+    /// yapmaz).
+    fn request_emergency(&mut self, step: u64, level: u8) {
+        let peer_ip = self.peer_ip;
+        let Some(st) = self.state_mut(step) else {
+            return;
+        };
+        if st.emergency_path(level).is_some() {
+            return;
+        }
+        let idx = usize::from(level - 1);
+        let local_port = st.emerg_local[idx];
+        st.emergency.push(EmergencyPath {
+            level,
+            local_port: None,
+            peer_addr: SocketAddr::new(peer_ip, st.emerg_peer[idx]),
+        });
+        self.outputs.push_back(Output::Bind {
+            path: PathId::emergency(step, level),
+            candidates: [local_port; 4],
+            kind: PathKind::Udp,
         });
     }
 
@@ -325,19 +457,45 @@ impl Session {
 
     // ---------- Girdiler ----------
 
-    /// Ağ katmanı `step` için `port`'a bağlandı.
-    pub fn on_bound(&mut self, step: u64, port: u16) {
-        if let Some(s) = self.state_mut(step) {
-            s.local_port = Some(port);
+    /// Ağ katmanı `path` yolunu `port`'ta hazır etti.
+    pub fn on_bound(&mut self, path: PathId, port: u16) {
+        let Some(s) = self.state_mut(path.step) else {
+            return;
+        };
+        match path.slot {
+            Slot::Main => s.local_port = Some(port),
+            Slot::Emergency(level) => {
+                if let Some(e) = s.emergency_path_mut(level) {
+                    e.local_port = Some(port);
+                }
+            }
         }
     }
 
-    /// Ağ katmanı `step` için hiçbir adaya bağlanamadı.
-    pub fn on_bind_failed(&mut self, _step: u64) {
-        self.close_with(CloseReason::BindFailed);
+    /// Ağ katmanı `path` için hiçbir adaya bağlanamadı. Ana yol için ölümcüldür; acil
+    /// yol için sadece o seviye kullanılamaz.
+    pub fn on_bind_failed(&mut self, path: PathId) {
+        if path.slot == Slot::Main {
+            self.close_with(CloseReason::BindFailed);
+        }
     }
 
-    /// Uygulamadan gelen mesajı güvenilir kanala koyar ve gönderir.
+    /// Ağ katmanı `path` yolunun koptuğunu bildirdi (ör. TCP bağlantısı kapandı).
+    /// O yol artık gönderim için kullanılmaz; varsa diğer hazır yola geçilir.
+    pub fn on_path_lost(&mut self, path: PathId) {
+        let Some(s) = self.state_mut(path.step) else {
+            return;
+        };
+        match path.slot {
+            Slot::Main => s.local_port = None,
+            Slot::Emergency(level) => {
+                if let Some(e) = s.emergency_path_mut(level) {
+                    e.local_port = None;
+                }
+            }
+        }
+    }
+
     /// Kontrol kanalına (0) bir mesaj koyar ve gönderir.
     pub fn send_control(&mut self, msg: &ControlMsg, now_ms: u64) -> Result<(), SendControlError> {
         let bytes = msg.encode()?;
@@ -346,6 +504,7 @@ impl Session {
         Ok(())
     }
 
+    /// Uygulamadan gelen mesajı güvenilir kanala koyar ve gönderir.
     pub fn send_message(&mut self, channel: u8, data: &[u8], now_ms: u64) -> Result<(), ArqError> {
         self.arq_tx.send_message(channel, data)?;
         self.flush(now_ms);
@@ -353,11 +512,10 @@ impl Session {
     }
 
     /// Oturumu kapatır ve karşı tarafa CLOSE gönderir.
-    /// Oturumu kapatır ve karşı tarafa CLOSE gönderir.
     ///
     /// CLOSE güvenilir kanalda değildir (tek paket); kapanmakta olan bir yola denk gelip
-    /// kaybolmasın diye hazır olan **her** yoldan (mevcut, önceki, sonraki) ayrı ayrı
-    /// gönderilir. Hiçbiri ulaşmazsa karşı taraf boşta kalma süresiyle kapanır.
+    /// kaybolmasın diye hazır olan **her** yoldan (her adımın ana ve acil yolları) ayrı
+    /// ayrı gönderilir. Hiçbiri ulaşmazsa karşı taraf boşta kalma süresiyle kapanır.
     pub fn close(&mut self, now_ms: u64) {
         if self.closed {
             return;
@@ -367,43 +525,75 @@ impl Session {
         states.extend(self.next.as_mut());
         states.extend(self.previous.as_mut().map(|(p, _)| p));
         for st in states {
-            if st.local_port.is_none() {
-                continue;
+            let mut targets = Vec::new();
+            if st.local_port.is_some() {
+                targets.push((PathId::main(st.step), st.peer_addr));
             }
-            if let Ok(packet) = st.sealer.seal(&[Frame::Close { reason: 0 }]) {
-                self.outputs.push_back(Output::Transmit {
-                    step: st.step,
-                    to: st.peer_addr,
-                    packet,
-                });
+            for e in &st.emergency {
+                if e.local_port.is_some() {
+                    targets.push((PathId::emergency(st.step, e.level), e.peer_addr));
+                }
+            }
+            for (path, to) in targets {
+                if let Ok(packet) = st.sealer.seal(&[Frame::Close { reason: 0 }]) {
+                    self.outputs
+                        .push_back(Output::Transmit { path, to, packet });
+                }
             }
         }
         self.close_with(CloseReason::Local);
     }
 
-    /// Ağ katmanı `step`'in yolunun koptuğunu bildirdi (ör. TCP bağlantısı kapandı).
-    /// O yol artık gönderim için kullanılmaz; varsa diğer hazır yola geçilir.
-    pub fn on_path_lost(&mut self, step: u64) {
-        if let Some(s) = self.state_mut(step) {
-            s.local_port = None;
-        }
-    }
-
-    /// `step`'in soketine `from`'dan gelen paket.
-    pub fn handle_packet(&mut self, step: u64, from: SocketAddr, packet: &[u8], now_ms: u64) {
+    /// `path` yoluna `from`'dan gelen paket.
+    pub fn handle_packet(&mut self, path: PathId, from: SocketAddr, packet: &[u8], now_ms: u64) {
         if self.closed {
             return;
         }
-        let Some(state) = self.state_mut(step) else {
+        let is_current = self.current.step == path.step;
+        let Some(state) = self.state_mut(path.step) else {
             return;
         };
         let Ok(opened) = state.opener.open(packet) else {
             // §8.3: sessizce at.
             return;
         };
-        // Peer-reflexive: karşı tarafın bu adımdaki gerçek adresi.
-        if state.peer_addr != from {
-            state.peer_addr = from;
+        // CLOSE her yoldan gönderildiği için (acil yollar dahil) bir acil geçiş sinyali
+        // sayılmamalı.
+        let has_close = opened
+            .frames
+            .iter()
+            .any(|f| matches!(f, Frame::Close { .. }));
+        // Peer-reflexive: karşı tarafın bu yoldaki gerçek adresi.
+        let mut adopted = None;
+        match path.slot {
+            Slot::Main => state.peer_addr = from,
+            Slot::Emergency(level) => {
+                if let Some(e) = state.emergency_path_mut(level) {
+                    e.peer_addr = from;
+                }
+                if level == state.active_level {
+                    // Karşı taraf acil yoldan cevap verdi: geçiş doğrulandı.
+                    state.probing = false;
+                } else if level > state.active_level && is_current && !has_close {
+                    // Karşı taraf mevcut adımda acil duruma geçmiş: biz de aynı seviyeye
+                    // geçiyoruz. (Önceki/sonraki adımın acil yolundan gelen paket yine
+                    // işlenir ama geçiş sayılmaz.)
+                    state.active_level = level;
+                    state.emergency_since = now_ms;
+                    state.probing = false;
+                    adopted = Some(level);
+                }
+            }
+        }
+        if let Some(level) = adopted {
+            self.outputs.push_back(Output::Emergency {
+                step: path.step,
+                level,
+                initiated_by_us: false,
+            });
+            if is_current {
+                self.arq_tx.on_path_change();
+            }
         }
         self.last_recv_ms = now_ms;
         if self.silent {
@@ -437,7 +627,8 @@ impl Session {
                 } => self
                     .arq_tx
                     .on_ack(cumulative, largest, delay_ms, bitmap, now_ms),
-                Frame::Ping { .. } if self.pending_control.len() >= MAX_PENDING_CONTROL => {}
+                Frame::Ping { .. } | Frame::Probe(_)
+                    if self.pending_control.len() >= MAX_PENDING_CONTROL => {}
                 Frame::Ping { id, t_send } => self.pending_control.push(Frame::Pong {
                     id,
                     t_echo: t_send,
@@ -531,9 +722,19 @@ impl Session {
             self.close_with(CloseReason::IdleTimeout);
             return;
         }
-        if !self.silent && quiet >= SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms) {
-            self.silent = true;
-            self.outputs.push_back(Output::PeerSilent(true));
+        if quiet >= self.silence_ms() {
+            if !self.silent {
+                self.silent = true;
+                self.outputs.push_back(Output::PeerSilent(true));
+            }
+            self.escalate_emergency(now_ms);
+        }
+        // Acil durumda düzenli PROBE.
+        if self.current.probing && now_ms >= self.current.next_probe_ms {
+            self.current.next_probe_ms = now_ms + PROBE_INTERVAL_MS;
+            let id = self.next_probe_id;
+            self.next_probe_id = self.next_probe_id.wrapping_add(1);
+            self.pending_control.push(Frame::Probe(id.to_be_bytes()));
         }
         // Heartbeat sadece yol hazırken ve kuyrukta bekleyen bir PING yokken.
         if self.can_send()
@@ -553,8 +754,35 @@ impl Session {
         self.flush(now_ms);
     }
 
-    /// Bir sonraki adımı hazırlar: anahtarlar, taşıma kararı (AUTO'da müzakere) ve
-    /// karar verilince yol isteği. Başarısızsa oturum kapanır.
+    /// Sessizlik sürüyor: acil duruma geç ya da bir üst seviyeye çık (§12).
+    fn escalate_emergency(&mut self, now_ms: u64) {
+        let cur = &self.current;
+        let level = if cur.active_level == 0 {
+            1
+        } else if cur.active_level < MAX_LAN_EMERGENCY_LEVEL
+            && now_ms.saturating_sub(cur.emergency_since) >= self.silence_ms()
+        {
+            cur.active_level + 1
+        } else {
+            return;
+        };
+        let step = cur.step;
+        self.request_emergency(step, level);
+        let cur = &mut self.current;
+        cur.active_level = level;
+        cur.emergency_since = now_ms;
+        cur.probing = true;
+        cur.next_probe_ms = now_ms;
+        self.arq_tx.on_path_change();
+        self.outputs.push_back(Output::Emergency {
+            step,
+            level,
+            initiated_by_us: true,
+        });
+    }
+
+    /// Bir sonraki adımı hazırlar: anahtarlar, taşıma kararı (AUTO'da müzakere), pasif
+    /// acil yol ve karar verilince ana yol isteği. Başarısızsa oturum kapanır.
     fn prepare(&mut self, step: u64, now_ms: u64) -> bool {
         if let Some(n) = self.next.take() {
             // Atlanan bir adım için hazırlanmıştı (yol henüz istenmediyse kapatma zararsız).
@@ -573,6 +801,7 @@ impl Session {
             self.peer_ip,
             Transport::Udp,
         ));
+        self.request_emergency(step, 1);
         match self.params.mode {
             Mode::Udp => self.decide_next(Transport::Udp),
             Mode::Tcp => self.decide_next(Transport::Tcp),
@@ -607,7 +836,7 @@ impl Session {
         true
     }
 
-    /// `next` adımının taşımasını kesinleştirir ve yolunu ister.
+    /// `next` adımının taşımasını kesinleştirir ve ana yolunu ister.
     fn decide_next(&mut self, transport: Transport) {
         self.negotiation = None;
         let Some(next) = self.next.as_mut() else {
@@ -615,7 +844,7 @@ impl Session {
         };
         next.transport = transport;
         let step = next.step;
-        self.request_bind(step, transport);
+        self.request_main(step, transport);
     }
 
     fn send_announce(&mut self, step: u64, proto: Transport) {
@@ -703,27 +932,23 @@ impl Session {
         self.outputs.push_back(Output::Closed(reason));
     }
 
-    /// Bekleyen ACK/kontrol/veri frame'lerini paketleyip mevcut adımın soketinden gönderir.
-    /// Gönderim için kullanılacak yol: mevcut adımınki hazırsa o; değilse ("geç hop",
+    /// Gönderim için kullanılacak adım: mevcut adımınki hazırsa o; değilse ("geç hop",
     /// §10.2) tolerans süresi içindeki önceki adımınki. `None`: hiçbir yol hazır değil.
     fn send_state(&mut self) -> Option<&mut StepState> {
-        if self.current.local_port.is_some() {
+        if self.current.can_send() {
             return Some(&mut self.current);
         }
         self.previous
             .as_mut()
             .map(|(p, _)| p)
-            .filter(|p| p.local_port.is_some())
+            .filter(|p| p.can_send())
     }
 
     fn can_send(&self) -> bool {
-        self.current.local_port.is_some()
-            || self
-                .previous
-                .as_ref()
-                .is_some_and(|(p, _)| p.local_port.is_some())
+        self.current.can_send() || self.previous.as_ref().is_some_and(|(p, _)| p.can_send())
     }
 
+    /// Bekleyen ACK/kontrol/veri frame'lerini paketleyip uygun yoldan gönderir.
     fn flush(&mut self, now_ms: u64) {
         if !self.can_send() {
             // Hiçbir yol hazır değil; hazır olunca sürücü handle_timeout çağırır.
@@ -765,14 +990,16 @@ impl Session {
             if frames.is_empty() {
                 break;
             }
-            let Some(path) = self.send_state() else {
+            let Some(state) = self.send_state() else {
                 return;
             };
-            let (step, to) = (path.step, path.peer_addr);
-            match path.sealer.seal(&frames) {
+            let Some((path, to)) = state.send_target() else {
+                return;
+            };
+            match state.sealer.seal(&frames) {
                 Ok(packet) => {
                     self.outputs
-                        .push_back(Output::Transmit { step, to, packet });
+                        .push_back(Output::Transmit { path, to, packet });
                     self.last_sent_ms = now_ms;
                 }
                 Err(_) => {
@@ -813,11 +1040,18 @@ impl Session {
         if ready {
             t.push(self.last_sent_ms + u64::from(self.params.heartbeat_ms));
             t.extend(self.arq_tx.next_timeout());
+            if self.current.probing {
+                t.push(self.current.next_probe_ms);
+            }
         }
+        let silence = self.silence_ms();
         if !self.silent {
-            t.push(
-                self.last_recv_ms + SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms),
-            );
+            t.push(self.last_recv_ms + silence);
+        } else if self.current.active_level == 0 {
+            // Yeni adım: sessizlik sürüyorsa hemen acil duruma geç.
+            t.push(self.last_recv_ms + silence);
+        } else if self.current.active_level < MAX_LAN_EMERGENCY_LEVEL {
+            t.push(self.current.emergency_since + silence);
         }
         t.extend(self.previous.as_ref().map(|(_, at)| *at));
         t.extend(self.negotiation.map(|n| n.deadline()));
@@ -843,6 +1077,7 @@ impl Session {
             unacked: !self.arq_tx.is_idle(),
             peer_stats: self.peer_stats,
             net_state: self.monitor.state(self.arq_tx.rtt().srtt_ms()),
+            emergency_level: self.current.active_level,
         }
     }
 }
@@ -873,9 +1108,13 @@ mod tests {
         now: u64,
         /// (varış anı, alıcı A mı, adım, kaynak, paket)
         wire: Vec<(u64, bool, u64, SocketAddr, Vec<u8>)>,
-        /// Her tarafın açık soketleri: (adım, port)
-        a_socks: Vec<(u64, u16)>,
-        b_socks: Vec<(u64, u16)>,
+        /// Her tarafın açık yolları: (yol, port)
+        a_socks: Vec<(PathId, u16)>,
+        b_socks: Vec<(PathId, u16)>,
+        /// Bu hedef portlara giden paketler düşer (güvenlik duvarı benzetimi).
+        blocked: Vec<u16>,
+        /// (A mı, adım, seviye, biz mi başlattık)
+        emergencies: Vec<(bool, u64, u8, bool)>,
         a_msgs: Vec<Vec<u8>>,
         b_msgs: Vec<Vec<u8>>,
         a_steps: Vec<u64>,
@@ -914,6 +1153,8 @@ mod tests {
                 drop_all: false,
                 delay,
                 transports: Vec::new(),
+                blocked: Vec::new(),
+                emergencies: Vec::new(),
             };
             n.pump();
             n
@@ -931,17 +1172,17 @@ mod tests {
                     };
                     match out {
                         Output::Bind {
-                            step, candidates, ..
+                            path, candidates, ..
                         } => {
-                            socks.push((step, candidates[0]));
+                            socks.push((path, candidates[0]));
                             let s = if is_a { &mut self.a } else { &mut self.b };
-                            s.on_bound(step, candidates[0]);
+                            s.on_bound(path, candidates[0]);
                         }
-                        Output::CloseSocket { step } => socks.retain(|(st, _)| *st != step),
-                        Output::Transmit { step, to, packet } => {
+                        Output::CloseSocket { step } => socks.retain(|(p, _)| p.step != step),
+                        Output::Transmit { path, to, packet } => {
                             let from_ip = if is_a { A_IP } else { B_IP };
-                            let from_port = socks.iter().find(|(s, _)| *s == step).unwrap().1;
-                            if !self.drop_all {
+                            let from_port = socks.iter().find(|(p, _)| *p == path).unwrap().1;
+                            if !self.drop_all && !self.blocked.contains(&to.port()) {
                                 // Alıcı, hedef portu dinleyen soketin adımına teslim eder.
                                 self.wire.push((
                                     self.now + self.delay,
@@ -968,11 +1209,26 @@ mod tests {
                             }
                         }
                         Output::PeerSilent(_) => {}
+                        Output::Emergency {
+                            step,
+                            level,
+                            initiated_by_us,
+                        } => self.emergencies.push((is_a, step, level, initiated_by_us)),
                         Output::Closed(r) => self.closed.push((is_a, r)),
                         Output::Control(m) => self.controls.push((is_a, m)),
                     }
                 }
             }
+        }
+
+        /// Bir adımın belirli yuvasındaki iki tarafın portları.
+        fn ports(&self, step: u64, slot: Slot) -> Vec<u16> {
+            self.a_socks
+                .iter()
+                .chain(self.b_socks.iter())
+                .filter(|(p, _)| p.step == step && p.slot == slot)
+                .map(|(_, port)| *port)
+                .collect()
         }
 
         fn run_until(&mut self, end: u64) {
@@ -985,9 +1241,9 @@ mod tests {
                 for (_, to_a, port, from, packet) in due {
                     let socks = if to_a { &self.a_socks } else { &self.b_socks };
                     // Port'u dinleyen soket yoksa paket kaybolur.
-                    if let Some((step, _)) = socks.iter().find(|(_, p)| u64::from(*p) == port) {
+                    if let Some((path, _)) = socks.iter().find(|(_, p)| u64::from(*p) == port) {
                         let s = if to_a { &mut self.a } else { &mut self.b };
-                        s.handle_packet(*step, from, &packet, now);
+                        s.handle_packet(*path, from, &packet, now);
                     }
                 }
                 for s in [&mut self.a, &mut self.b] {
@@ -1017,8 +1273,12 @@ mod tests {
         n.run_until(7_500);
         assert_eq!(n.a_msgs, vec![b"selam".to_vec()]);
         assert!(n.closed.is_empty());
+        // Sağlıklı oturumda acil durum yok.
+        assert!(n.emergencies.is_empty(), "{:?}", n.emergencies);
         // Aynı anda en fazla üç soket açık: önceki (G süresince), mevcut, sonraki (L önceden).
-        assert!(n.a_socks.len() <= 3, "{:?}", n.a_socks);
+        let mut steps: Vec<u64> = n.a_socks.iter().map(|(p, _)| p.step).collect();
+        steps.dedup();
+        assert!(steps.len() <= 3, "{:?}", n.a_socks);
     }
 
     #[test]
@@ -1138,13 +1398,15 @@ mod tests {
                 s.handle_timeout(now);
                 while let Some(o) = s.poll_output() {
                     if let Output::Bind {
-                        step,
-                        candidates,
                         path,
+                        candidates,
+                        kind,
                     } = o
                     {
-                        s.on_bound(step, candidates[0]);
-                        binds.push((is_a, step, candidates, path));
+                        s.on_bound(path, candidates[0]);
+                        if path.slot == Slot::Main {
+                            binds.push((is_a, path.step, candidates, kind));
+                        }
                     }
                 }
             }
@@ -1185,10 +1447,14 @@ mod tests {
         let mut step0 = None;
         while let Some(o) = a.poll_output() {
             if let Output::Bind {
-                step, candidates, ..
+                path: step,
+                candidates,
+                ..
             } = o
             {
-                step0 = Some((step, candidates[0]));
+                if step.slot == Slot::Main {
+                    step0 = Some((step, candidates[0]));
+                }
             }
         }
         a.send_message(CHANNEL_CHAT, b"bekleyen", 0).unwrap();
@@ -1227,12 +1493,16 @@ mod tests {
             while let Some(o) = a.poll_output() {
                 match o {
                     Output::Bind {
-                        step, candidates, ..
+                        path: step,
+                        candidates,
+                        ..
                     } if bind => {
                         a.on_bound(step, candidates[0]);
-                        bound_steps.push(step);
+                        if step.slot == Slot::Main {
+                            bound_steps.push(step.step);
+                        }
                     }
-                    Output::Transmit { step, .. } => tx_steps.push(step),
+                    Output::Transmit { path, .. } => tx_steps.push(path.step),
                     _ => {}
                 }
             }
@@ -1264,7 +1534,9 @@ mod tests {
             a.handle_timeout(now);
             while let Some(o) = a.poll_output() {
                 if let Output::Bind {
-                    step, candidates, ..
+                    path: step,
+                    candidates,
+                    ..
                 } = o
                 {
                     a.on_bound(step, candidates[0]);
@@ -1274,8 +1546,8 @@ mod tests {
         // Adım 1 başladı; adım 0 (önceki) ve adım 2 (sonraki) de hazır.
         a.close(2_700);
         while let Some(o) = a.poll_output() {
-            if let Output::Transmit { step, .. } = o {
-                tx.push(step);
+            if let Output::Transmit { path, .. } = o {
+                tx.push(path.step);
             }
         }
         tx.sort_unstable();
@@ -1286,12 +1558,19 @@ mod tests {
     #[test]
     fn lost_path_falls_back_to_previous() {
         let secret = SessionSecret::from_bytes([42; 32]);
-        let mut a = Session::new(&secret, PeerIndex::A, params(), B_IP, 500, 0);
+        // Uzun heartbeat: tek taraflı testte sessizlik (acil durum) devreye girmesin.
+        let quiet = SessionParams {
+            heartbeat_ms: 5_000,
+            ..params()
+        };
+        let mut a = Session::new(&secret, PeerIndex::A, quiet, B_IP, 500, 0);
         for now in [0, 1_000, 2_600] {
             a.handle_timeout(now);
             while let Some(o) = a.poll_output() {
                 if let Output::Bind {
-                    step, candidates, ..
+                    path: step,
+                    candidates,
+                    ..
                 } = o
                 {
                     a.on_bound(step, candidates[0]);
@@ -1299,11 +1578,11 @@ mod tests {
             }
         }
         assert_eq!(a.status(2_600).step, 1);
-        a.on_path_lost(1);
+        a.on_path_lost(PathId::main(1));
         a.send_message(CHANNEL_CHAT, b"yedek yol", 2_610).unwrap();
         let steps: Vec<u64> = std::iter::from_fn(|| a.poll_output())
             .filter_map(|o| match o {
-                Output::Transmit { step, .. } => Some(step),
+                Output::Transmit { path, .. } => Some(path.step),
                 _ => None,
             })
             .collect();
@@ -1385,13 +1664,113 @@ mod tests {
         assert_eq!(side(&n, true), side(&n, false));
     }
 
+    /// Adım 2'nin ana portları iki yönde engellenir: iki taraf acil yola geçer, mesaj
+    /// aynı adım içinde ulaşır, sonraki adım normal başlar.
+    #[test]
+    fn emergency_recovers_two_way_block() {
+        let mut n = Net::new();
+        // Adım 2: 4500–6500 ms; yolları 2500'de hazırlanır.
+        n.run_until(3_000);
+        let blocked = n.ports(2, Slot::Main);
+        assert_eq!(blocked.len(), 2);
+        n.blocked = blocked;
+        n.run_until(4_600);
+        n.a.send_message(CHANNEL_CHAT, b"engele ragmen", n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(6_400);
+        assert_eq!(n.b_msgs, vec![b"engele ragmen".to_vec()]);
+        assert_eq!(n.a.status(n.now).emergency_level, 1);
+        assert_eq!(n.b.status(n.now).emergency_level, 1);
+        assert!(n.emergencies.iter().any(|e| e.0 && e.1 == 2 && e.2 == 1));
+        assert!(n.emergencies.iter().any(|e| !e.0 && e.1 == 2 && e.2 == 1));
+        // Adım 3 normal yolla başlar.
+        n.run_until(7_000);
+        assert_eq!(n.a.status(n.now).step, 3);
+        assert_eq!(n.a.status(n.now).emergency_level, 0);
+        n.b.send_message(CHANNEL_CHAT, b"normal", n.now).unwrap();
+        n.pump();
+        n.run_until(7_300);
+        assert_eq!(n.a_msgs, vec![b"normal".to_vec()]);
+        assert!(n.closed.is_empty());
+        // Kapanış (CLOSE önceki adımın acil yolundan da gider) yeni bir acil geçiş
+        // olarak yorumlanmamalı.
+        let before = n.emergencies.len();
+        n.a.close(n.now);
+        n.pump();
+        n.run_until(7_500);
+        assert!(n.closed.contains(&(false, CloseReason::Remote)));
+        assert_eq!(n.emergencies.len(), before, "{:?}", n.emergencies);
+    }
+
+    /// Sadece A → B yönü engelli: B sessizliği fark edip acil duruma geçer, A bunu
+    /// acil yoldan gelen paketle **benimser** (v1'deki tek taraflı geçiş sorunu yok).
+    #[test]
+    fn emergency_one_way_block_is_adopted_by_peer() {
+        let mut n = Net::new();
+        n.run_until(3_000);
+        let b_main = n
+            .b_socks
+            .iter()
+            .find(|(p, _)| p.step == 2 && p.slot == Slot::Main)
+            .unwrap()
+            .1;
+        n.blocked = vec![b_main];
+        n.run_until(4_600);
+        n.a.send_message(CHANNEL_CHAT, b"tek yon", n.now).unwrap();
+        n.pump();
+        n.run_until(6_400);
+        assert_eq!(n.b_msgs, vec![b"tek yon".to_vec()]);
+        // B başlattı, A benimsedi.
+        assert!(
+            n.emergencies.contains(&(false, 2, 1, true)),
+            "{:?}",
+            n.emergencies
+        );
+        assert!(
+            n.emergencies.contains(&(true, 2, 1, false)),
+            "{:?}",
+            n.emergencies
+        );
+    }
+
+    /// Ana yol ve seviye 1 acil portları da engelli: sessizlik sürünce seviye 2.
+    #[test]
+    fn emergency_escalates_to_level_two() {
+        let p = SessionParams {
+            interval_ms: 8_000,
+            ..params()
+        };
+        let mut n = Net::with(p, false, 5);
+        // Adım 1: 8500–16500 ms; yolları 6500'de hazırlanır.
+        n.run_until(7_000);
+        let mut blocked = n.ports(1, Slot::Main);
+        blocked.extend(n.ports(1, Slot::Emergency(1)));
+        assert_eq!(blocked.len(), 4);
+        n.blocked = blocked;
+        n.run_until(8_600);
+        n.a.send_message(CHANNEL_CHAT, b"seviye iki", n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(14_000);
+        assert_eq!(n.b_msgs, vec![b"seviye iki".to_vec()]);
+        assert_eq!(n.a.status(n.now).emergency_level, 2);
+        assert_eq!(n.b.status(n.now).emergency_level, 2);
+        assert!(n.closed.is_empty());
+    }
+
     #[test]
     fn forged_packet_ignored() {
         let mut n = Net::new();
         n.run_until(1_000);
         let before = n.b.status(n.now);
         let step = before.step;
-        n.b.handle_packet(step, "10.9.9.9:1234".parse().unwrap(), &[0x40; 64], n.now);
+        n.b.handle_packet(
+            PathId::main(step),
+            "10.9.9.9:1234".parse().unwrap(),
+            &[0x40; 64],
+            n.now,
+        );
         // Sahte paket karşı adresi değiştirmedi, oturum açık.
         assert_eq!(n.b.status(n.now).peer_addr, before.peer_addr);
         assert!(!n.b.is_closed());

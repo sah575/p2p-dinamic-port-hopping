@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use hop_core::control::Transport;
 use hop_core::packet::{tcp_frame, TcpDeframer};
-use hop_core::session::{CloseReason, Output, PathKind, Session, Status, CHANNEL_CHAT};
+use hop_core::session::{
+    CloseReason, Output, PathId, PathKind, Session, Slot, Status, CHANNEL_CHAT,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -47,7 +49,22 @@ pub enum Event {
         peer_port: u16,
     },
     PeerSilent(bool),
+    /// Bu adımda acil durum seviyesine geçildi.
+    Emergency {
+        step: u64,
+        level: u8,
+        initiated_by_us: bool,
+    },
     Closed(CloseReason),
+}
+
+/// Hata ayıklama: `HOP_DEBUG_BLOCK_STEPS=3,4` → bu adımların **ana** yoluna gelen
+/// paketler düşürülür (güvenlik duvarı engeli benzetimi; acil durum testi için).
+fn debug_blocked_steps() -> Vec<u64> {
+    std::env::var("HOP_DEBUG_BLOCK_STEPS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default()
 }
 
 /// Çalışan bir oturumun tutamağı.
@@ -110,12 +127,12 @@ enum PathEvent {
     Lost,
 }
 
-type Incoming = (u64, SocketAddr, Vec<u8>);
+type Incoming = (PathId, SocketAddr, Vec<u8>);
 
 #[derive(Clone)]
 struct Channels {
     packets: mpsc::Sender<Incoming>,
-    path_events: mpsc::Sender<(u64, PathEvent)>,
+    path_events: mpsc::Sender<(PathId, PathEvent)>,
 }
 
 async fn run(
@@ -130,13 +147,20 @@ async fn run(
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Incoming>(1024);
-    let (pev_tx, mut pev_rx) = mpsc::channel::<(u64, PathEvent)>(64);
+    let (pev_tx, mut pev_rx) = mpsc::channel::<(PathId, PathEvent)>(64);
     let chans = Channels {
         packets: pkt_tx,
         path_events: pev_tx,
     };
-    let mut paths: HashMap<u64, Path> = HashMap::new();
+    let mut paths: HashMap<PathId, Path> = HashMap::new();
     let mut commands_open = true;
+    let blocked_steps = debug_blocked_steps();
+    if !blocked_steps.is_empty() {
+        tracing::warn!(
+            ?blocked_steps,
+            "HATA AYIKLAMA: bu adımların ana yolu engelleniyor"
+        );
+    }
 
     loop {
         // Oturumun ürettiği işleri uygula.
@@ -144,57 +168,69 @@ async fn run(
         while let Some(out) = session.poll_output() {
             match out {
                 Output::Bind {
-                    step,
-                    candidates,
                     path,
-                } => match path {
+                    candidates,
+                    kind,
+                } => match kind {
                     PathKind::Udp => match bind_udp(unspecified, &candidates).await {
                         Some(sock) => {
                             let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
                             let sock = Arc::new(sock);
                             let task =
-                                tokio::spawn(udp_read_loop(step, sock.clone(), chans.clone()));
-                            paths.insert(step, Path::Udp { sock, task });
-                            session.on_bound(step, port);
-                            tracing::debug!(step, port, "UDP soketi açıldı");
+                                tokio::spawn(udp_read_loop(path, sock.clone(), chans.clone()));
+                            paths.insert(path, Path::Udp { sock, task });
+                            session.on_bound(path, port);
+                            tracing::debug!(?path, port, "UDP soketi açıldı");
                         }
                         None => {
-                            tracing::warn!(step, ?candidates, "hiçbir aday porta bağlanılamadı");
-                            session.on_bind_failed(step);
+                            if path.slot == Slot::Main {
+                                tracing::warn!(
+                                    ?path,
+                                    ?candidates,
+                                    "hiçbir aday porta bağlanılamadı"
+                                );
+                            } else {
+                                tracing::debug!(?path, ?candidates, "acil port açılamadı");
+                            }
+                            session.on_bind_failed(path);
                         }
                     },
                     PathKind::TcpListen | PathKind::TcpConnect { .. } => {
                         let (out_tx, out_rx) = mpsc::channel(256);
                         let task = tokio::spawn(tcp_path(
-                            step,
+                            path,
                             unspecified,
                             candidates,
-                            path,
+                            kind,
                             peer_ip,
                             chans.clone(),
                             out_rx,
                         ));
-                        paths.insert(step, Path::Tcp { out: out_tx, task });
+                        paths.insert(path, Path::Tcp { out: out_tx, task });
                     }
                 },
                 Output::CloseSocket { step } => {
-                    if let Some(p) = paths.remove(&step) {
-                        p.close();
-                        tracing::debug!(step, "yol kapatıldı");
+                    let ids: Vec<PathId> =
+                        paths.keys().filter(|p| p.step == step).copied().collect();
+                    for id in ids {
+                        if let Some(p) = paths.remove(&id) {
+                            p.close();
+                            tracing::debug!(path = ?id, "yol kapatıldı");
+                        }
                     }
                 }
-                Output::Transmit { step, to, packet } => match paths.get(&step) {
+                Output::Transmit { path, to, packet } => match paths.get(&path) {
                     Some(Path::Udp { sock, .. }) => {
                         if let Err(e) = sock.send_to(&packet, to).await {
-                            tracing::debug!(step, %to, "gönderim hatası: {e}");
+                            tracing::debug!(?path, %to, "gönderim hatası: {e}");
                         }
                     }
                     Some(Path::Tcp { out, .. }) => {
                         // Kuyruk doluysa paket düşer; ARQ yeniden gönderir.
                         let r = out.try_send(packet);
-                        tracing::trace!(step, ok = r.is_ok(), "TCP gönder");
+                        tracing::trace!(?path, ok = r.is_ok(), "TCP gönder");
                     }
-                    None => tracing::trace!(step, "gönderim: yol yok"),
+                    None => tracing::trace!(?path, "gönderim: yol yok"),
                 },
                 Output::Message { channel, data } => {
                     if channel == CHANNEL_CHAT {
@@ -219,6 +255,19 @@ async fn run(
                 Output::PeerSilent(s) => {
                     let _ = events.send(Event::PeerSilent(s)).await;
                 }
+                Output::Emergency {
+                    step,
+                    level,
+                    initiated_by_us,
+                } => {
+                    let _ = events
+                        .send(Event::Emergency {
+                            step,
+                            level,
+                            initiated_by_us,
+                        })
+                        .await;
+                }
                 Output::Control(msg) => {
                     tracing::debug!(?msg, "kontrol mesajı (henüz işlenmiyor)");
                 }
@@ -238,23 +287,27 @@ async fn run(
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
 
         tokio::select! {
-            Some((step, from, packet)) = pkt_rx.recv() => {
-                session.handle_packet(step, from, &packet, clock.now_ms());
+            Some((path, from, packet)) = pkt_rx.recv() => {
+                if path.slot == Slot::Main && blocked_steps.contains(&path.step) {
+                    tracing::trace!(?path, "HATA AYIKLAMA: engellenen paket düşürüldü");
+                } else {
+                    session.handle_packet(path, from, &packet, clock.now_ms());
+                }
             }
-            Some((step, ev)) = pev_rx.recv() => match ev {
+            Some((path, ev)) = pev_rx.recv() => match ev {
                 PathEvent::Ready(port) => {
-                    tracing::debug!(step, port, "TCP yolu hazır");
-                    session.on_bound(step, port);
+                    tracing::debug!(?path, port, "TCP yolu hazır");
+                    session.on_bound(path, port);
                     // Bekleyen veriyi hemen gönder.
                     session.handle_timeout(clock.now_ms());
                 }
                 PathEvent::BindFailed => {
-                    tracing::warn!(step, "TCP için hiçbir aday porta bağlanılamadı");
-                    session.on_bind_failed(step);
+                    tracing::warn!(?path, "TCP için hiçbir aday porta bağlanılamadı");
+                    session.on_bind_failed(path);
                 }
                 PathEvent::Lost => {
-                    tracing::debug!(step, "TCP yolu koptu");
-                    session.on_path_lost(step);
+                    tracing::debug!(?path, "TCP yolu koptu");
+                    session.on_path_lost(path);
                     session.handle_timeout(clock.now_ms());
                 }
             },
@@ -296,7 +349,7 @@ async fn bind_udp(ip: IpAddr, candidates: &[u16]) -> Option<UdpSocket> {
     None
 }
 
-async fn udp_read_loop(step: u64, sock: Arc<UdpSocket>, chans: Channels) {
+async fn udp_read_loop(step: PathId, sock: Arc<UdpSocket>, chans: Channels) {
     let mut buf = vec![0u8; 2048];
     loop {
         match sock.recv_from(&mut buf).await {
@@ -312,7 +365,7 @@ async fn udp_read_loop(step: u64, sock: Arc<UdpSocket>, chans: Channels) {
             }
             Err(e) => {
                 // Örn. ICMP port unreachable (karşı soket henüz açılmadı); devam et.
-                tracing::trace!(step, "alma hatası: {e}");
+                tracing::trace!(?step, "alma hatası: {e}");
             }
         }
     }
@@ -333,7 +386,7 @@ fn tcp_socket(addr: SocketAddr) -> std::io::Result<TcpSocket> {
 
 /// Bir adımın TCP yolunu kurar ve kapatılana kadar işletir.
 async fn tcp_path(
-    step: u64,
+    step: PathId,
     ip: IpAddr,
     candidates: [u16; 4],
     kind: PathKind,
@@ -365,7 +418,7 @@ async fn tcp_path(
 }
 
 async fn tcp_listen(
-    step: u64,
+    step: PathId,
     ip: IpAddr,
     candidates: &[u16],
     peer_ip: IpAddr,
@@ -385,20 +438,20 @@ async fn tcp_listen(
         let _ = chans.path_events.send((step, PathEvent::BindFailed)).await;
         return None;
     };
-    tracing::debug!(step, port, "TCP dinleniyor");
+    tracing::debug!(?step, port, "TCP dinleniyor");
     loop {
         match listener.accept().await {
             // Sadece karşı tarafın IP'sinden gelen bağlantı; diğerleri hemen kapatılır.
             // (Gelen paketler ayrıca AEAD ile doğrulanır.)
             Ok((stream, from)) if from.ip() == peer_ip => return Some((stream, port)),
-            Ok((_, from)) => tracing::debug!(step, %from, "yabancı TCP bağlantısı reddedildi"),
-            Err(e) => tracing::debug!(step, "accept hatası: {e}"),
+            Ok((_, from)) => tracing::debug!(?step, %from, "yabancı TCP bağlantısı reddedildi"),
+            Err(e) => tracing::debug!(?step, "accept hatası: {e}"),
         }
     }
 }
 
 async fn tcp_connect(
-    step: u64,
+    step: PathId,
     ip: IpAddr,
     candidates: &[u16],
     peers: &[SocketAddr],
@@ -420,11 +473,11 @@ async fn tcp_connect(
             any_bound = true;
             match tokio::time::timeout(TCP_CONNECT_TIMEOUT, socket.connect(peer)).await {
                 Ok(Ok(stream)) => {
-                    tracing::debug!(step, port, %peer, "TCP bağlandı");
+                    tracing::debug!(?step, port, %peer, "TCP bağlandı");
                     return Some((stream, port));
                 }
-                Ok(Err(e)) => tracing::trace!(step, %peer, "bağlanamadı: {e}"),
-                Err(_) => tracing::trace!(step, %peer, "bağlanma zaman aşımı"),
+                Ok(Err(e)) => tracing::trace!(?step, %peer, "bağlanamadı: {e}"),
+                Err(_) => tracing::trace!(?step, %peer, "bağlanma zaman aşımı"),
             }
             break;
         }
@@ -438,7 +491,7 @@ async fn tcp_connect(
 
 /// Akışı işletir. Dönüş: yolu biz mi kapattık (`true`) yoksa bağlantı mı koptu (`false`).
 async fn tcp_stream_loop(
-    step: u64,
+    step: PathId,
     stream: TcpStream,
     chans: Channels,
     mut out: mpsc::Receiver<Vec<u8>>,
@@ -456,7 +509,7 @@ async fn tcp_stream_loop(
         tokio::select! {
             r = rd.read(&mut buf) => match r {
                 Ok(0) | Err(_) => {
-                    tracing::debug!(step, "TCP bağlantısı kapandı");
+                    tracing::debug!(?step, "TCP bağlantısı kapandı");
                     return writing_done;
                 }
                 Ok(n) => {
@@ -470,7 +523,7 @@ async fn tcp_stream_loop(
                             }
                             Ok(None) => break,
                             Err(e) => {
-                                tracing::warn!(step, "TCP akışı bozuk, kapatılıyor: {e}");
+                                tracing::warn!(?step, "TCP akışı bozuk, kapatılıyor: {e}");
                                 return writing_done;
                             }
                         }
@@ -480,7 +533,7 @@ async fn tcp_stream_loop(
             p = out.recv(), if !writing_done => match p {
                 Some(packet) => {
                     if let Err(e) = wr.write_all(&tcp_frame(&packet)).await {
-                        tracing::debug!(step, "TCP yazma hatası: {e}");
+                        tracing::debug!(?step, "TCP yazma hatası: {e}");
                         return false;
                     }
                 }

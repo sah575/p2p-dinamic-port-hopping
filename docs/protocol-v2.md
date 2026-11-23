@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.8 — §4, §6, §8, §9, §11, kontrol mesajları, LAN modu (UDP + TCP + AUTO) uygulandı |
+| **Durum** | Taslak 0.9 — §4, §6, §8, §9, §11, §12 (LAN), kontrol mesajları, LAN modu (UDP + TCP + AUTO) uygulandı |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -418,7 +418,7 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 
 ## 12. Acil durum (koordineli)
 
-**Tetikleyici:** Aktif yoldan `D = 3 × heartbeat` süre boyunca hiç doğrulanmış paket gelmemesi (hop penceresi dışında).
+**Tetikleyici:** `D = 3 × heartbeat` süre boyunca karşıdan hiç doğrulanmış paket gelmemesi. Geç hop (§10.2) eski yoldan trafiği sürdürdüğü için normal bir hop sessizlik yaratmaz.
 
 **Seviyeler:**
 
@@ -430,8 +430,16 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 
 **Koordinasyon** (v1'deki "tek taraflı geçiş" sorununun çözümü):
 1. **WAN:** Sessizliği fark eden taraf `EMERGENCY { step, level, adaylar }` mesajını sinyal kanalından (Noise transport, sunucu içeriği okuyamaz) gönderir. Karşı taraf kendi sayacını beklemeden aynı seviyeye geçer.
-2. **LAN / sunucu yok:** Her peer, aktif adımın `emerg(n, i, 1)` portunu **pasif** olarak açık tutar: doğrulanmamış paketleri atar, hiç cevap vermez. Sessizliği fark eden taraf oraya `PROBE` atar; karşı taraf doğrulanmış bir `PROBE` aldığında bunu acil durum sinyali sayar.
-3. Bir sonraki normal hop başarılı olunca normal akışa dönülür.
+2. **LAN / sunucu yok** (uygulandı):
+   - Her adımın seviye 1 acil portu (`emerg(n, i, 1)`) adım hazırlanırken ana yolla birlikte açılır ve **pasif** tutulur: doğrulanmamış paketler atılır, hiç cevap verilmez.
+   - Sessizliği fark eden taraf seviye 1'e geçer: tüm trafiği (onaylanmamış ARQ verisi dahil, hemen) kendi acil soketinden karşının acil portuna gönderir ve 200 ms arayla `PROBE` yollar.
+   - Karşı taraf, **mevcut adımın** acil soketine doğrulanmış bir paket aldığı an aynı seviyeye geçer ve cevabı oradan verir. Tek yönlü engelde bile (sadece bir taraf sessizlik görür) geçiş böylece koordineli olur.
+     - Sadece CLOSE taşıyan paketler (CLOSE her yoldan gider, §8.2) ile önceki/sonraki adımın acil yolundan gelen paketler geçiş sayılmaz.
+   - Seviye 1'de de `D` süre sessizlik sürerse seviye 2'ye çıkılır: `emerg(n, i, 2)` açılır ve oraya gönderilir. Seviye 2 portu pasif açık tutulmadığı için bu adım iki tarafın da sessizlik görmesine dayanır (iki yönlü engel). Tek yönlü engelde seviye 1 zaten yeterlidir.
+   - **Acil yollar her zaman UDP'dir** (adımın ana yolu TCP olsa bile). Seviye 3 (relay) WAN'a aittir.
+3. Acil durum yalnızca o adım için geçerlidir. Bir sonraki adım normal ana yolla başlar; o da engelliyse süreç tekrar eder.
+
+**Test benzetimi:** `HOP_DEBUG_BLOCK_STEPS=3,4` ortam değişkeni, sürücünün bu adımların **ana** yoluna gelen paketleri düşürmesini sağlar (güvenlik duvarı engeli benzetimi, root gerektirmez). Bir tarafta verilirse tek yönlü, iki tarafta verilirse iki yönlü engel olur.
 
 ## 13. Çalışırken konfigürasyon değişikliği
 - Sadece `mode` ve `port_min/max` değiştirilebilir. `interval` değişikliği yeni oturum gerektirir (v2.0).
