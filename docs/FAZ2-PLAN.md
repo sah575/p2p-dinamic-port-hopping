@@ -190,6 +190,14 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
    - SSH sadece anahtarla, root şifresi değiştirilir, şifreli giriş kapatılır.
    - Otomatik güvenlik güncellemeleri.
    - Güvenlik duvarı: `22/tcp`, `443/tcp`, `3478/tcp+udp`, `3479/udp`, relay için `49160–49200/udp`. Relay aralığı küçük tutulur; ihtiyaca göre büyütülür.
+
+   **Yapıldı (2.1, #39 — 2026-11-23):** Ubuntu 24.04.5, çekirdek 7.0.0-43.
+   - `/etc/ssh/sshd_config.d/10-hop-hardening.conf`: `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin prohibit-password`, `MaxAuthTries 3`. Öncesinde 24 saatte ~17.000 başarısız şifre denemesi vardı.
+   - fail2ban: `/etc/fail2ban/jail.d/hop-sshd.local` (5 deneme / 10 dk → 1 saat ban).
+   - Bekleyen güncellemeler kuruldu, yeniden başlatıldı; `unattended-upgrades` zaten açıktı.
+   - UFW zaten açıktı (gelen: varsayılan red). Şimdilik sadece `22/tcp` ve sunucuda önceden çalışan başka bir servisin `7778/udp` portu açık; `443`, `3478` ve relay aralığı kurulumda (2.11 / 2.12) açılacak.
+   - Sunucuda genel IPv6 adresi yok (sadece link-local). İstemciler arası IPv6 için gerekmez; sunucuya IPv6 erişimi istenirse sağlayıcıdan blok istenir.
+   - Kalan: root şifresi değiştirilecek (kullanıcı), ayrı `hop` servis kullanıcısı (2.12).
 2. **TLS (#36 / K5, geçici karar):**
    - Alan adı yoksa **kendinden imzalı sertifika + istemcide sabitleme** (SHA-256 parmak izi). Alan adına gerek yok ve bir CA'ya güvenmekten daha güçlü.
    - Alan adı alınırsa Let's Encrypt eklenir.
@@ -227,7 +235,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 
 | # | İş | Bağımlılık | Kaba süre |
 |---|---|---|---|
-| 2.1 | VDS güvenliği (SSH, güvenlik duvarı, güncellemeler) | — | 0,5 gün |
+| 2.1 ✅ | VDS güvenliği (SSH, güvenlik duvarı, güncellemeler) | — | 0,5 gün |
 | 2.2 ✅ | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
 | 2.3 | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
 | 2.4 | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
