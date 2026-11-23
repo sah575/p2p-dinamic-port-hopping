@@ -371,6 +371,7 @@ mod tests {
                 data: "merhaba dünya".as_bytes().to_vec(),
             },
             Frame::Ack {
+                cumulative: 2,
                 largest: 3,
                 delay_ms: 1,
                 bitmap: 0,
@@ -379,7 +380,7 @@ mod tests {
         let p = s.seal(&frames).unwrap();
         assert_eq!(
             p.len(),
-            HEADER_LEN + 1 + 1 + 8 + 2 + 2 + 2 + 14 + 19 + TAG_LEN
+            HEADER_LEN + 1 + 1 + 8 + 2 + 2 + 2 + 14 + 27 + TAG_LEN
         );
         let opened = o.open(&p).unwrap();
         assert_eq!(opened.packet_number, 0);

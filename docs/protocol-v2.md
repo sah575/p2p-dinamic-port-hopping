@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.3 — §4, §6 ve §8 uygulandı (`hop-core`) |
+| **Durum** | Taslak 0.4 — §4, §6, §8 ve §9 uygulandı (`hop-core`) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -242,7 +242,7 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 | 0x01 | PING | `id u32`, `t_send u64` | hayır |
 | 0x02 | PONG | `id u32`, `t_echo u64`, `t_recv u64`, `t_send u64` | hayır |
 | 0x03 | MSG | `channel u8`, `seq u64`, `frag_idx u16`, `frag_cnt u16`, `len u16`, `data` | **evet** (ARQ) |
-| 0x04 | ACK | `largest u64`, `delay_ms u16`, `bitmap u64` (bit i ⇒ `largest − 1 − i` alındı) | hayır |
+| 0x04 | ACK | `cumulative u64` (bundan küçük tüm seq'ler alındı), `largest u64` (alınan en büyük seq), `delay_ms u16`, `bitmap u64` (bit i ⇒ `largest − 1 − i` alındı); `cumulative ≤ largest + 1` | hayır |
 | 0x05 | DATAGRAM | `len u16`, `data` | hayır |
 | 0x06 | PROBE | `challenge [8]` | hayır |
 | 0x07 | PROBE_ACK | `challenge [8]` | hayır |
@@ -261,11 +261,23 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 3. `PROBE_ACK` sadece **doğrulanmış** `PROBE`'a, aynı boyutta gönderilir; bu yüzden amplifikasyon olmaz.
 
 ## 9. Güvenilir mesaj kanalı
-- `MSG.seq` **oturum boyunca** artar ve adım değişiminde sıfırlanmaz. Gönderilmiş ama ACK'lanmamış mesajlar yeni yola taşınır ve oradan yeniden gönderilir. Böylece v1'deki "geçiş anında mesaj kaybı" ortadan kalkar.
-- ACK: en büyük seq + önceki 64 seq için bitmap (SACK benzeri).
-- Yeniden gönderme zamanı (RTO), RTT EWMA'sına göre hesaplanır (RFC 6298); alt sınır 200 ms, üst sınır 5 sn.
-- Alıcı tarafta seq ile tekrarlar elenir ve uygulamaya sıralı teslim edilir.
-- TCP modunda da aynı katman kullanılır. Böylece TCP ↔ UDP geçişinde teslim garantisi kesintisiz devam eder.
+- **Sıra numarası:** Her parça (MSG frame'i) bir `seq` alır. `seq` tüm kanallar için tek bir sayaçtır, **oturum boyunca** artar ve adım değişiminde sıfırlanmaz.
+- **Yol değişimi:** Gönderilmiş ama ACK'lanmamış parçalar yeni yoldan hemen yeniden gönderilir. Bu kayıp sayılmaz ve geri çekilmeyi artırmaz. Böylece v1'deki "geçiş anında mesaj kaybı" ortadan kalkar.
+- **Parçalama:** Mesaj en fazla 256 KiB olabilir. `FRAGMENT_SIZE = 1132` baytlık parçalara bölünür (bir parça + bir ACK tek pakete sığar), parçalar ardışık `seq`'ler alır. Boş mesaj tek bir boş parçadır.
+- **ACK:** Alıcı MSG içeren her pakete (tekrar olsa bile) ACK ile cevap verir. ACK iki onay taşır:
+  - `cumulative`: bundan küçük tüm seq'ler alındı. Bitmap'in kapsamadığı eski kayıplar da bununla kapanır.
+  - `largest` + 64 bitlik `bitmap`: sıra dışı gelenler için seçici onay.
+  - Henüz hiçbir seq alınmadıysa ACK gönderilmez; `largest` her zaman gerçekten alınmış bir seq'i gösterir.
+- **RTO** (RFC 6298): `SRTT`, `RTTVAR` EWMA; `RTO = SRTT + max(1 ms, 4·RTTVAR)`, alt sınır 200 ms, üst sınır 5 sn, ilk değer 1 sn.
+  - Her zaman aşımında o parçanın beklemesi iki katına çıkar (en fazla 5 sn). Yeni bir onay gelince sıfırlanır.
+  - Karn kuralı: birden fazla gönderilmiş bir parçanın ACK'inden RTT örneği alınmaz. Örnekten alıcının bildirdiği `delay_ms` düşülür.
+- **Akış kontrolü:**
+  - Gönderici en fazla 256 onaylanmamış parçayı yolda tutar; kuyruk 4 MiB ile sınırlıdır (aşılırsa mesaj reddedilir).
+  - Alıcı `cumulative`'den en fazla 1024 seq ileriyi tamponlar; daha ilerisi atılır, gönderen tekrar gönderir.
+- **Teslim:** Alıcı seq ile tekrarları eler, parçaları birleştirir ve mesajları **sıralı** teslim eder.
+  - Tutarsız parça (ortadan başlayan mesaj, kanal veya `frag_cnt` değişimi) protokol hatasıdır.
+- **Ölçüm:** Gönderici adım başına `gönderilen / yeniden gönderilen / onaylanan` sayaçlarını tutar; AUTO kararı (§11.2) bunları kullanır.
+- **TCP modu:** Aynı katman kullanılır. Böylece TCP ↔ UDP geçişinde teslim garantisi kesintisiz devam eder.
 
 ## 10. Port hopping — make-before-break
 

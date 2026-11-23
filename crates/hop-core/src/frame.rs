@@ -20,6 +20,8 @@ pub mod kind {
 
 /// `MSG` frame'inin sabit başlık boyutu (tip dahil).
 pub const MSG_OVERHEAD: usize = 1 + 1 + 8 + 2 + 2 + 2;
+/// `ACK` frame'inin boyutu (tip dahil).
+pub const ACK_LEN: usize = 1 + 8 + 8 + 2 + 8;
 /// `DATAGRAM` frame'inin sabit başlık boyutu (tip dahil).
 pub const DATAGRAM_OVERHEAD: usize = 1 + 2;
 
@@ -45,8 +47,11 @@ pub enum Frame {
         frag_cnt: u16,
         data: Vec<u8>,
     },
-    /// `largest` ve önceki 64 seq için bitmap (bit i ⇒ `largest − 1 − i` alındı).
+    /// Kümülatif onay + seçici onay.
+    /// - `cumulative`: bundan küçük tüm seq'ler alındı.
+    /// - `largest`: alınan en büyük seq; `bitmap` bit i ⇒ `largest − 1 − i` alındı.
     Ack {
+        cumulative: u64,
         largest: u64,
         delay_ms: u16,
         bitmap: u64,
@@ -67,7 +72,7 @@ impl Frame {
             Frame::Ping { .. } => 1 + 4 + 8,
             Frame::Pong { .. } => 1 + 4 + 8 + 8 + 8,
             Frame::Msg { data, .. } => MSG_OVERHEAD + data.len(),
-            Frame::Ack { .. } => 1 + 8 + 2 + 8,
+            Frame::Ack { .. } => ACK_LEN,
             Frame::Datagram(data) => DATAGRAM_OVERHEAD + data.len(),
             Frame::Probe(_) | Frame::ProbeAck(_) => 1 + 8,
             Frame::Close { .. } => 1 + 1,
@@ -121,11 +126,19 @@ impl Frame {
                     .bytes(data);
             }
             Frame::Ack {
+                cumulative,
                 largest,
                 delay_ms,
                 bitmap,
             } => {
-                w.u8(kind::ACK).u64(*largest).u16(*delay_ms).u64(*bitmap);
+                if *cumulative > largest.saturating_add(1) {
+                    return Err(EncodeError::BadAck);
+                }
+                w.u8(kind::ACK)
+                    .u64(*cumulative)
+                    .u64(*largest)
+                    .u16(*delay_ms)
+                    .u64(*bitmap);
             }
             Frame::Datagram(data) => {
                 w.u8(kind::DATAGRAM).u16(len_u16(data)?).bytes(data);
@@ -152,6 +165,8 @@ pub enum EncodeError {
     EmptyPadding,
     #[error("padding son frame olmalı")]
     PaddingNotLast,
+    #[error("ACK'te cumulative > largest + 1")]
+    BadAck,
     #[error("geçersiz parça numarası")]
     BadFragment,
     #[error("veri çok büyük")]
@@ -222,11 +237,19 @@ pub fn decode_frames(plaintext: &[u8]) -> Result<Vec<Frame>, DecodeError> {
                     data: r.bytes(len)?.to_vec(),
                 }
             }
-            kind::ACK => Frame::Ack {
-                largest: r.u64()?,
-                delay_ms: r.u16()?,
-                bitmap: r.u64()?,
-            },
+            kind::ACK => {
+                let cumulative = r.u64()?;
+                let largest = r.u64()?;
+                if cumulative > largest.saturating_add(1) {
+                    return Err(DecodeError::InvalidValue("ack"));
+                }
+                Frame::Ack {
+                    cumulative,
+                    largest,
+                    delay_ms: r.u16()?,
+                    bitmap: r.u64()?,
+                }
+            }
             kind::DATAGRAM => {
                 let len = usize::from(r.u16()?);
                 Frame::Datagram(r.bytes(len)?.to_vec())
@@ -265,6 +288,7 @@ mod tests {
                 data: b"merhaba".to_vec(),
             },
             Frame::Ack {
+                cumulative: 90,
                 largest: 99,
                 delay_ms: 5,
                 bitmap: 0b1011,

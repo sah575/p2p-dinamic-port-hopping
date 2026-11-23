@@ -38,7 +38,7 @@ cargo fmt --all
 - [x] Workspace iskeleti, port/rol/protokol çizelgesi (§10.1) + test vektörleri
 - [x] Kimlik, anahtar çizelgesi ve Noise IK/XX el sıkışması (§4, §6)
 - [x] Paket formatı, ChaCha20-Poly1305 şifreleme, replay penceresi, TCP çerçeveleme (§8)
-- [ ] Güvenilir mesaj kanalı (§9)
+- [x] Güvenilir mesaj kanalı: ARQ, RTO, parçalama, sıralı teslim (§9)
 - [ ] LAN modunda uçtan uca çalışan CLI
 - [ ] Rendezvous sunucusu + coturn
 - [ ] WAN: STUN, hole punching, relay
