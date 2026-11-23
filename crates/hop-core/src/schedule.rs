@@ -35,6 +35,12 @@ impl PortKey {
     }
 }
 
+impl Drop for PortKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl fmt::Debug for PortKey {
     // Anahtar materyali asla loglanmaz.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

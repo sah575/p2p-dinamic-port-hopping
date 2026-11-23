@@ -36,7 +36,7 @@ cargo fmt --all
 
 - [x] Protokol v2 taslağı
 - [x] Workspace iskeleti, port/rol/protokol çizelgesi (§10.1) + test vektörleri
-- [ ] Anahtar çizelgesi ve Noise el sıkışması (§6)
+- [x] Kimlik, anahtar çizelgesi ve Noise IK/XX el sıkışması (§4, §6)
 - [ ] Paket formatı ve şifreleme (§8)
 - [ ] Güvenilir mesaj kanalı (§9)
 - [ ] LAN modunda uçtan uca çalışan CLI

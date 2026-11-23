@@ -7,10 +7,15 @@
 pub mod arq;
 pub mod clock;
 pub mod config;
+pub mod handshake;
+pub mod identity;
 pub mod keys;
 pub mod packet;
 pub mod schedule;
 pub mod session;
+mod wire;
+
+pub use wire::DecodeError;
 
 /// Kablo üzerindeki protokol sürümü (§8.1).
 pub const PROTOCOL_VERSION: u8 = 2;

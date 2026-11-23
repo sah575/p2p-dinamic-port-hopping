@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.1 — tartışmaya açık |
+| **Durum** | Taslak 0.2 — §4 ve §6 uygulandı (`hop-core`) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -69,14 +69,14 @@ Her cihaz ilk açılışta iki anahtar üretir:
 
 - **Cihaz sertifikası:** `DeviceCert = { noise_static_pub, created_at, sig = Ed25519(id_sign, "hop/v2 device-cert" ‖ noise_static_pub ‖ created_at) }`. İki anahtarın aynı cihaza ait olduğunu bağlar; `noise_static` gerekirse kimlik değişmeden yenilenebilir.
 - **PeerId:** `base32(SHA-256(id_sign_pub))[0..26]`. Kullanıcıya gruplanmış biçimde gösterilir: `K7QF-M2XA-…`.
-- **Peer indeksi:** İki peer'dan PeerId'si sözlük sırasında küçük olan **indeks 0 (A)**, diğeri **indeks 1 (B)**. v1'deki elle girilen `--peer-id` kalkar.
+- **Peer indeksi:** İki peer'dan PeerId **metni** (base32 karakter dizisi, ASCII sırası) küçük olan **indeks 0 (A)**, diğeri **indeks 1 (B)**. v1'deki elle girilen `--peer-id` kalkar.
 - Private key'ler platformun güvenli deposunda tutulur (§16).
 
 ### 4.2 Eşleştirme (bir kez yapılır)
 Amaç: v1'deki "public key ağdan geliyor, kime ait olduğu bilinmiyor" sorununu kapatmak.
 
 1. **QR ile (tercih edilen):** A ekranında QR gösterir: `hop2://pair?id=<PeerId>&k=<id_sign_pub>&r=<rendezvous-host>&t=<tek kullanımlık token>`. B okutur. Ardından B, A'ya bağlanır (Noise XX) ve el sıkışmada A'nın gösterdiği anahtar doğrulanır. Token, A'nın bilinmeyen eşleştirme isteklerini reddetmesini sağlar.
-2. **SAS ile (uzaktan):** QR mümkün değilse Noise XX el sıkışması yapılır; iki ekranda `SAS = 6 haneli (HKDF(h, "hop/v2 sas"))` gösterilir, kullanıcılar telefonda/sesli karşılaştırır ve onaylar.
+2. **SAS ile (uzaktan):** QR mümkün değilse Noise XX el sıkışması yapılır; iki ekranda `SAS = u32_be(HKDF-Expand(HKDF-Extract(salt = yok, h), "hop/v2 sas", 4)) mod 10^6` (6 hane) gösterilir, kullanıcılar telefonda/sesli karşılaştırır ve onaylar.
 3. Onaylanan karşı taraf **kişi listesine** `{PeerId, id_sign_pub, DeviceCert, doğrulandı: evet/hayır}` olarak kaydedilir. Doğrulanmamış kişi arayüzde açıkça uyarıyla gösterilir.
 
 ## 5. Mimari
@@ -125,27 +125,43 @@ S → C  {"t":"turn_cred", "username", "password", "ttl", "uris":[…]}
 ### 6.2 Peer el sıkışması (Noise)
 - Kayıtlı kişiler: **`Noise_IK_25519_ChaChaPoly_BLAKE2s`** (başlatan, karşı tarafın statik anahtarını bilir → 1 RTT).
 - İlk eşleştirme: **`Noise_XX_25519_ChaChaPoly_BLAKE2s`**.
-- **Prologue:** `"hop/v2" ‖ PeerId_A ‖ PeerId_B` (A < B). Taraflar farklı prologue kullanırsa el sıkışma başarısız olur.
-- Mesajlar sinyal kanalı üzerinden taşınır (WAN) ya da doğrudan bootstrap soketi üzerinden (LAN, §6.4).
+- **Prologue:** sabit `"hop/v2"`. PeerId'ler prologue'a konamaz, çünkü IK'de karşı taraf, başlatanın kim olduğunu ilk mesajı çözene kadar bilmez. Kimlik bağlama zaten Noise'un kendisiyle sağlanır: her iki statik anahtar `h`'ye karışır ve hello'daki sertifika bu statik anahtarla eşleşmek zorundadır.
+- Mesajlar sinyal kanalı üzerinden taşınır (WAN) ya da doğrudan bootstrap soketi üzerinden (LAN, §6.4). Hangi desenin (IK/XX) kullanıldığı taşıma katmanında belirtilir.
 
-El sıkışma payload'ları (Noise tarafından şifrelenir):
+**Hello payload'ı** (her taraf bir kez gönderir, her zaman şifreli bir Noise mesajında):
 
-| Mesaj | İçerik |
-|---|---|
-| HS1 (başlatan → karşı) | `DeviceCert`, yetenekler (sürüm, IPv6, TCP mümkün mü), önerilen oturum parametreleri (§6.5), `t1` (başlatanın saati), 32 bayt rastgele `r_i` |
-| HS2 (karşı → başlatan) | `DeviceCert`, kabul edilen parametreler, `t2` (HS1'in alındığı an), `t3` (HS2'nin gönderildiği an), 32 bayt rastgele `r_r` |
+| Alan | Boyut | Not |
+|---|---|---|
+| sürüm | 1 | `1` |
+| `sign_pub` + `DeviceCert` | 136 | §4.1 |
+| oturum parametreleri | 17 | §6.5; `interval_ms u32, port_min u16, port_max u16, mode u8, heartbeat_ms u32, start_delay_ms u32` |
+| yetenekler | 1 | bit0 IPv6, bit1 doğrudan TCP; bilinmeyen bitler yok sayılır |
+| `random` | 32 | başlatanınki `r_i`, karşı tarafınki `r_r` |
+| `t_send` | 8 | göndericinin yerel saati (ms) |
+| `t_prev_recv` | 1 + 8 | göndericinin bizim önceki mesajımızı aldığı an (yoksa bayrak 0) |
 
-`DeviceCert` imzası kişi listesindeki `id_sign_pub` ile doğrulanır; uymazsa oturum reddedilir.
+Toplam 204 bayt; fazla veya eksik bayt hata sayılır.
+
+| Desen | Mesaj 0 (başlatan →) | Mesaj 1 (← karşı) | Mesaj 2 (başlatan →) |
+|---|---|---|---|
+| IK | başlatanın hello'su | karşının hello'su | — |
+| XX | **boş** (henüz şifreleme anahtarı yok) | karşının hello'su | başlatanın hello'su |
+
+**Hello alındığında yapılan kontroller** (herhangi biri başarısızsa el sıkışma iptal):
+1. `DeviceCert` imzası `sign_pub` ile doğrulanır.
+2. Noise'un gördüğü karşı statik anahtar = `DeviceCert.noise_static_pub`.
+3. `sign_pub` kendi anahtarımız değil (kendine bağlanma).
+4. Beklenen bir kişi varsa (IK'de hedef, XX'te QR'dan gelen anahtar) `sign_pub` onunla aynı. IK'de karşı taraf için başlatan ilk mesajla belli olur; uygulama sonucu kişi listesiyle karşılaştırır.
 
 ```mermaid
 sequenceDiagram
     participant A as Peer A (başlatan)
     participant S as Rendezvous
     participant B as Peer B
-    A->>S: send(B, HS1)  [Noise IK msg1]
-    S->>B: recv(A, HS1)
-    B->>S: send(A, HS2)  [Noise IK msg2]
-    S->>A: recv(B, HS2)
+    A->>S: send(B, mesaj 0)  [Noise IK, A'nın hello'su]
+    S->>B: recv(A, mesaj 0)
+    B->>S: send(A, mesaj 1)  [Noise IK, B'nin hello'su]
+    S->>A: recv(B, mesaj 1)
     Note over A,B: Oturum anahtarı S türetildi, saat farkı tahmin edildi
     A->>A: adım 0 portunu aç, STUN ile dış adresi öğren
     B->>B: adım 0 portunu aç, STUN ile dış adresi öğren
@@ -157,7 +173,7 @@ sequenceDiagram
 ```
 
 ### 6.3 Anahtar çizelgesi
-Tüm türetmeler HKDF-SHA256 ile yapılır. `h` = Noise handshake hash, `(k1, k2)` = Noise `Split()` çıktısı (snow'da `dangerously_get_raw_split()`).
+Tüm türetmeler HKDF-SHA256 ile yapılır. `h` = Noise handshake hash, `(k1, k2)` = Noise `Split()` çıktısı (snow'da `risky-raw-split` özelliğiyle `dangerously_get_raw_split()`). `r_i`/`r_r`: başlatanın ve karşı tarafın hello'sundaki rastgele değerler. `k1`/`k2` aynı zamanda sinyal kanalının anahtarlarıdır; HKDF'e etiketlenmiş girdi olarak verildikleri için türetilen anahtarlar onlardan bağımsızdır.
 
 ```
 S              = HKDF-Extract(salt = h, IKM = k1 ‖ k2 ‖ r_i ‖ r_r)
@@ -177,7 +193,11 @@ Adım n için (chain_n'den):
 Rendezvous yoksa (`--lan`), v1'e benzer şekilde: A sabit bir keşif portunda (varsayılan 55000) dinler, B bağlanır; ancak bu soket üzerinden **sadece Noise el sıkışma mesajları** taşınır (düz metin public key takası yok, çünkü anahtarlar eşleştirmeden bilinir). Adım 0 için `HOP_ANNOUNCE`'lar da bu soket üzerinden, Noise transport ile şifreli gönderilir; ardından keşif soketi kapanır. Adım 0'da henüz ölçüm olmadığı için ağ durumu STABLE kabul edilir.
 
 ### 6.5 Oturum parametreleri
-Başlatan HS1'de önerir, karşı taraf HS2'de kabul eder veya kendi sınırlarına göre daraltır (örn. mobil cihaz daha uzun aralık ister → ikisinin **büyüğü** seçilir).
+Her taraf kendi tercihini hello'da gönderir. Sonuç iki tercihin **simetrik** bir fonksiyonudur; bu yüzden iki taraf mesaj sırasından bağımsız olarak aynı sonuca ulaşır:
+- **Süreler** (`interval`, `heartbeat`, `start_delay`): büyük olan seçilir (kısıtlı cihaz belirler).
+- **Port aralığı:** iki aralığın kesişimi; kesişim boşsa el sıkışma iki tarafta da başarısız olur.
+- **Mod:** aynıysa o; biri AUTO ise diğerinin sabit modu; iki farklı sabit mod (TCP/UDP) hata.
+- **Sınırlar:** `interval` 2 sn–1 sa, `heartbeat` 200 ms–60 sn, `start_delay` 0.5–60 sn, `port_min ≥ 1024`.
 
 | Parametre | Varsayılan | Not |
 |---|---|---|
@@ -187,12 +207,12 @@ Başlatan HS1'de önerir, karşı taraf HS2'de kabul eder veya kendi sınırlar�
 | `lead` (L) | max(2 sn, 0.3·T) | Bir sonraki adımı hazırlama süresi |
 | `grace` (G) | 2 sn | Eski adımın açık tutulma süresi |
 | `heartbeat` | 1 sn (masaüstü), 5 sn (mobil) | |
-| `start_at` | el sıkışma + 3 sn | Adım 0'ın başlangıcı |
+| `start_delay` | 3 sn | El sıkışma bittikten adım 0'a kadar bekleme |
 
 ## 7. Zaman ve adımlar
 
 - Adımlar **oturum epoch'una** göre sayılır: `step = floor((t_session − T0) / T)`. Duvar saati (NTP) şartı yok; v1 gibi monotonik saat kullanılır.
-- **Saat farkı tahmini:** HS1/HS2'deki `t1..t4` ile NTP yöntemi: `offset = ((t2 − t1) + (t3 − t4)) / 2`. Sinyal kanalı sunucudan geçtiği için ilk tahmin kaba olabilir (onlarca ms).
+- **Saat farkı tahmini:** Hello'daki `t_send`/`t_prev_recv` alanları NTP'nin dört zaman damgasını verir: `offset = ((t2 − t1) + (t3 − t4)) / 2`, `rtt = (t4 − t1) − (t3 − t2)`. IK'de ölçümü yalnız başlatan elde eder, XX'te iki taraf da. Ölçümü olmayan taraf ilk `PING/PONG` ile tamamlar. Sinyal kanalı sunucudan geçtiği için ilk tahmin kaba olabilir (onlarca ms).
 - **Sürekli düzeltme:** Her `PING/PONG` 4 zaman damgası taşır; tahmin EWMA ile güncellenir ve tek seferde en fazla 50 ms kaydırılır (zıplama yerine yumuşak düzeltme).
 - **Tolerans şartı:** saat hatası < `G/2`. Aşılırsa uyarı loglanır ve bir sonraki el sıkışmada parametreler yeniden ayarlanır.
 
