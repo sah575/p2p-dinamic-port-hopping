@@ -165,13 +165,21 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 3. B: `hop requests` → `hop accept alice` (B o an çevrimdışıysa istek bekler).
 4. Kabulde iki taraf da birbirinin kimliğini kişi listesine yazar (TOFU sabitleme). İstenirse sonra `hop verify bob` ile güvenlik numarası karşılaştırılır.
 
-**Bağlantı:**
+**Bağlantı** (2.7'de uygulandı, `hop_net::rendezvous`):
 1. B'nin istemcisi çevrimiçi olmalı (`hop online`: sunucuya bağlı bekler, gelen bağlantıları otomatik kabul eder).
 2. A: `hop connect bob`.
 3. Sunucu üzerinden Noise IK (`signal`): mesaj 0 → mesaj 1 → START.
 4. Ardından adım 0 `HOP_ANNOUNCE`: adaylar (LAN IPv4, global IPv6) yine şifreli `signal` ile gider.
 5. İki taraf adaylara PROBE atar; ilk doğrulanan yol kullanılır.
 6. Port hopping başlar. Sunucu artık sadece yedek kontrol kanalıdır.
+
+**Uygulama ayrıntıları (2.7):**
+- Sinyal blob'u: `0x48 ‖ sürüm ‖ tür ‖ oturum_kimliği[8] ‖ gövde`; türler `HS0`, `HS1`, `CANDS`, `SELECT`, `ABORT`. `HS0`/`HS1` Noise IK mesajları, `CANDS`/`SELECT` Noise transport ile şifreli (sunucu adayları da göremez).
+- Adaylar (bu sürüm): yönlendirme tablosundan yerel IPv4 ve global IPv6, her biri için ayrı PROBE soketi. STUN/TURN adayları Faz 3.
+- PROBE paketleri veri anahtarlarını kullanmaz: `HKDF-Expand(S, "hop/v2 probe")` ile ayrı anahtar, rastgele nonce, göndereni taşır (yansıtılan kendi paketi reddedilir). İlk 1 sn 50 ms, sonra 200 ms arayla.
+- Yolu başlatan seçer (§10.3 öncelik, ilk doğrulamadan sonra 200 ms daha iyisi beklenir) ve `SELECT` ile adım 0'a kalan süreyi bildirir. Karşı taraf, seçilen adayla aynı ailedeki doğrulanmış PROBE kaynağını kullanır.
+- Kabul eden taraf: sunucunun bildirdiği gönderen el sıkışmadaki kimlikle aynı olmalı ve kimlik yerel kişi listesinde olmalı.
+- Gerçek deneme (Mac ↔ Kali, sunucu Kali'de): oturum 61 ms'de kuruldu, global IPv6 yolu seçildi, port değişimleri boyunca mesaj RTT 7–10 ms.
 
 **Çevrimdışı (#37):** B çevrimdışıysa mesaj A'da ⏳ olarak bekler. B çevrimiçi olunca (`presence`) A otomatik bağlanıp teslim eder (✓✓).
 
@@ -249,7 +257,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.4 ✅ | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
 | 2.5 ✅ | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
 | 2.6 ✅ | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
-| 2.7 | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
+| 2.7 ✅ | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
 | 2.8 | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
 | 2.9 | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
 | 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |

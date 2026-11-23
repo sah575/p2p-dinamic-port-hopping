@@ -4,10 +4,13 @@
 //!
 //! - [`lan`]: sunucusuz LAN modunda Noise el sıkışması (TCP keşif soketi, §6.4)
 //! - [`driver`]: oturumun UDP soketlerini, zamanlayıcısını ve komutlarını yürüten görev
+//! - [`signaling`]: sinyal sunucusu istemcisi (WSS, sabitleme, yeniden bağlanma)
+//! - [`rendezvous`] + [`punch`]: sunucu üzerinden oturum kurma, aday değişimi, PROBE
 
 pub mod driver;
 pub mod lan;
 pub mod punch;
+pub mod rendezvous;
 pub mod signaling;
 pub mod stun;
 

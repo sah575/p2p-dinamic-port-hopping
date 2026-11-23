@@ -81,6 +81,12 @@ impl SessionSecret {
         Self(s)
     }
 
+    /// Oturum sırrından etiketle ayrılmış bir anahtar (ör. `b"hop/v2 probe"`). Etiketler
+    /// zincirinkilerden farklı olmalı.
+    pub(crate) fn expand_label(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        expand(&self.0, label)
+    }
+
     /// Testler ve fuzzing için: sabit bir oturum sırrı.
     #[cfg(any(test, fuzzing))]
     #[doc(hidden)]

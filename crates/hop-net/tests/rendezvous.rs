@@ -1,0 +1,370 @@
+//! Sunucu üzerinden oturum kurma: gerçek hop-server + sinyal istemcileri + PROBE + oturum.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hop_core::config::{Mode, SessionParams};
+use hop_core::handshake::{Capabilities, LocalHello};
+use hop_core::identity::Identity;
+use hop_core::session::Session;
+use hop_net::driver::{self, Command, Event as DriverEvent, SessionHandle};
+use hop_net::lan::Connected;
+use hop_net::rendezvous::{Incoming, Rendezvous, WanError, WanOptions};
+use hop_net::signaling::{Event, SignalClient, SignalConfig};
+use hop_net::MonoClock;
+use hop_proto::tls;
+use hop_server::db::Db;
+use hop_server::server::{serve, Options, Server};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+const T: Duration = Duration::from_secs(10);
+
+async fn start_server() -> (String, [u8; 32]) {
+    let ck = rcgen::generate_simple_self_signed(vec![tls::SERVER_NAME.to_string()]).unwrap();
+    let pin = tls::fingerprint(ck.cert.der());
+    let server = Arc::new(Server::new(
+        Db::open_in_memory().unwrap(),
+        pin,
+        TlsAcceptor::from(
+            tls::server_config(
+                ck.cert.pem().as_bytes(),
+                ck.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap(),
+        ),
+        Options {
+            open_registration: true,
+            ..Options::default()
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(listener, server));
+    (addr, pin)
+}
+
+struct Peer {
+    id: Arc<Identity>,
+    sig: SignalClient,
+    rv: Rendezvous,
+    incoming: UnboundedReceiver<Incoming>,
+}
+
+/// Bağlanır, kaydolur ve sinyal olaylarını rendezvous'a yönlendiren görevi başlatır.
+async fn peer(addr: &str, pin: [u8; 32], ips: Vec<IpAddr>) -> Peer {
+    let id = Arc::new(Identity::generate(1));
+    let (sig, ev) = SignalClient::start(SignalConfig::new(addr, pin), id.clone());
+    sig.wait_connected(T).await.unwrap();
+    sig.register(None, None).await.unwrap();
+    let (rv, incoming) = Rendezvous::new(
+        sig.clone(),
+        id.clone(),
+        WanOptions {
+            candidate_ips: Some(ips),
+            probe_timeout: Duration::from_millis(1500),
+            ..WanOptions::default()
+        },
+    );
+    pump(rv.clone(), ev);
+    Peer {
+        id,
+        sig,
+        rv,
+        incoming,
+    }
+}
+
+fn pump(rv: Rendezvous, mut ev: UnboundedReceiver<Event>) {
+    tokio::spawn(async move {
+        while let Some(e) = ev.recv().await {
+            if let Event::SignalIn { from, blob } = e {
+                rv.handle_signal(&from, &blob);
+            }
+        }
+    });
+}
+
+async fn befriend(a: &Peer, b: &Peer) {
+    a.sig
+        .friend_request(&b.id.peer_id().to_string())
+        .await
+        .unwrap();
+    b.sig
+        .respond(&a.id.peer_id().to_string(), true)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn hello() -> LocalHello {
+    LocalHello {
+        params: SessionParams {
+            interval_ms: 2_000,
+            heartbeat_ms: 500,
+            start_delay_ms: 500,
+            mode: Mode::Udp,
+            ..SessionParams::desktop()
+        },
+        caps: Capabilities {
+            ipv6: true,
+            tcp_direct: true,
+        },
+    }
+}
+
+fn start(c: Connected, clock: MonoClock) -> SessionHandle {
+    let e = c.established;
+    let mut session = Session::new(
+        &e.secret,
+        e.local_index,
+        e.params,
+        c.peer_ip,
+        c.epoch_ms,
+        clock.now_ms(),
+    );
+    session.set_tcp_allowed(e.remote_caps.tcp_direct);
+    driver::spawn(session, c.peer_ip, clock)
+}
+
+async fn next_message(h: &mut SessionHandle) -> Vec<u8> {
+    timeout(T, async {
+        loop {
+            match h.events.recv().await {
+                Some(DriverEvent::Message(m)) => return m,
+                Some(DriverEvent::Closed(r)) => panic!("oturum kapandı: {r:?}"),
+                Some(_) => {}
+                None => panic!("olay kanalı kapandı"),
+            }
+        }
+    })
+    .await
+    .expect("mesaj zamanında gelmedi")
+}
+
+async fn send(h: &SessionHandle, text: &[u8]) {
+    h.commands.send(Command::Send(text.to_vec())).await.unwrap();
+}
+
+/// İki tarafı bağlar: (başlatan sonucu, kabul eden sonucu).
+async fn dial(
+    a: &Peer,
+    b: &mut Peer,
+    contacts_of_b: Vec<hop_core::identity::PublicIdentity>,
+    clock: MonoClock,
+) -> (Result<Connected, WanError>, Result<Connected, WanError>) {
+    let rv_b = b.rv.clone();
+    let inc = &mut b.incoming;
+    let accept = async {
+        let i = timeout(T, inc.recv()).await.unwrap().unwrap();
+        rv_b.accept(i, &contacts_of_b, hello(), &clock).await
+    };
+    let connect = a.rv.connect(b.id.public(), hello(), &clock);
+    tokio::join!(connect, accept)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_through_server_then_port_hopping() {
+    let (addr, pin) = start_server().await;
+    let lo: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+    let a = peer(&addr, pin, lo.clone()).await;
+    let mut b = peer(&addr, pin, lo).await;
+    befriend(&a, &b).await;
+    let clock = MonoClock::new();
+
+    let contacts = vec![a.id.public().clone()];
+    let (ca, cb) = dial(&a, &mut b, contacts, clock).await;
+    let (ca, cb) = (ca.unwrap(), cb.unwrap());
+    assert_eq!(ca.peer_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(cb.peer_ip, ca.peer_ip);
+    assert_eq!(ca.established.remote_peer_id, b.id.peer_id());
+    assert_eq!(cb.established.remote_peer_id, a.id.peer_id());
+    // İki tarafın adım 0 zamanı yakın olmalı (aynı saat, yerel sunucu).
+    assert!(
+        ca.epoch_ms.abs_diff(cb.epoch_ms) < 100,
+        "{} vs {}",
+        ca.epoch_ms,
+        cb.epoch_ms
+    );
+
+    let mut ha = start(ca, clock);
+    let mut hb = start(cb, clock);
+    send(&ha, b"merhaba sunucu ustunden").await;
+    assert_eq!(next_message(&mut hb).await, b"merhaba sunucu ustunden");
+    send(&hb, b"cevap").await;
+    assert_eq!(next_message(&mut ha).await, b"cevap");
+    // Birkaç port değişiminden sonra da çalışır.
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    send(&ha, b"hoplardan sonra").await;
+    assert_eq!(next_message(&mut hb).await, b"hoplardan sonra");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_families_agree() {
+    let (addr, pin) = start_server().await;
+    let ips: Vec<IpAddr> = vec!["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+    let a = peer(&addr, pin, ips.clone()).await;
+    let mut b = peer(&addr, pin, ips).await;
+    befriend(&a, &b).await;
+    let clock = MonoClock::new();
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], clock).await;
+    let (ca, cb) = (ca.unwrap(), cb.unwrap());
+    assert_eq!(
+        ca.peer_ip.is_ipv6(),
+        cb.peer_ip.is_ipv6(),
+        "{} / {}",
+        ca.peer_ip,
+        cb.peer_ip
+    );
+    assert!(ca.peer_ip.is_loopback() && cb.peer_ip.is_loopback());
+
+    let ha = start(ca, clock);
+    let mut hb = start(cb, clock);
+    send(&ha, b"x").await;
+    assert_eq!(next_message(&mut hb).await, b"x");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_contact_is_refused() {
+    let (addr, pin) = start_server().await;
+    let lo: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+    let a = peer(&addr, pin, lo.clone()).await;
+    let mut b = peer(&addr, pin, lo).await;
+    befriend(&a, &b).await;
+    // B'nin kişi listesi boş: arkadaş olsalar bile yerel listede yoksa kabul edilmez.
+    let (ca, cb) = dial(&a, &mut b, vec![], MonoClock::new()).await;
+    assert!(matches!(cb, Err(WanError::UnknownPeer(_))), "{cb:?}");
+    assert!(matches!(ca, Err(WanError::Aborted(_))), "{ca:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_candidates_give_no_path() {
+    let (addr, pin) = start_server().await;
+    // Belgelenmiş, yönlendirilmeyen adres (TEST-NET-1): PROBE'lar karşıya ulaşmaz.
+    let a = peer(&addr, pin, vec!["192.0.2.1".parse().unwrap()]).await;
+    let mut b = peer(&addr, pin, vec!["192.0.2.2".parse().unwrap()]).await;
+    befriend(&a, &b).await;
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], MonoClock::new()).await;
+    assert!(matches!(ca, Err(WanError::NoPath)), "{ca:?}");
+    assert!(matches!(cb, Err(WanError::Aborted(_))), "{cb:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_cannot_even_signal() {
+    let (addr, pin) = start_server().await;
+    let lo: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+    let a = peer(&addr, pin, lo.clone()).await;
+    let b = peer(&addr, pin, lo).await;
+    // Arkadaş değiller: sunucu sinyali iletmez.
+    let r =
+        a.rv.connect(b.id.public(), hello(), &MonoClock::new())
+            .await;
+    match r {
+        Err(WanError::Signal(e)) => {
+            assert_eq!(e.code(), Some(hop_proto::msg::ErrorCode::NotFriends))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// İki makine arasında elle çalıştırılır. Sunucu açık kayıtlı olmalı.
+/// Kimlikler sabit tohumdan üretilir, iki taraf birbirini bilir.
+///
+/// ```text
+/// (Linux)  HOP_SERVER=… HOP_PIN=… HOP_ROLE=accept cargo test -p hop-net --test rendezvous two_machines -- --ignored --nocapture
+/// (Mac)    HOP_SERVER=… HOP_PIN=… HOP_ROLE=dial   cargo test -p hop-net --test rendezvous two_machines -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn two_machines() {
+    let addr = std::env::var("HOP_SERVER").expect("HOP_SERVER");
+    let pin = tls::parse_pin(&std::env::var("HOP_PIN").expect("HOP_PIN")).unwrap();
+    let dial_side = std::env::var("HOP_ROLE").expect("HOP_ROLE") == "dial";
+    let alice = Arc::new(Identity::from_secrets(&[1; 32], &[11; 32], 1));
+    let bob = Arc::new(Identity::from_secrets(&[2; 32], &[22; 32], 1));
+    let (me, other) = if dial_side {
+        (alice, bob)
+    } else {
+        (bob, alice)
+    };
+
+    let (sig, ev) = SignalClient::start(SignalConfig::new(addr, pin), me.clone());
+    sig.wait_connected(T).await.unwrap();
+    let _ = sig.register(None, None).await; // ikinci çalıştırmada zaten kayıtlı
+                                            // Karşı taraf kayıt olana kadar istek tekrarlanır; karşılıklı istek arkadaşlık kurar.
+    timeout(Duration::from_secs(120), async {
+        loop {
+            use hop_net::signaling::RequestResult;
+            match sig.friend_request(&other.peer_id().to_string()).await {
+                Ok(RequestResult::Added(_)) => break,
+                Err(e) if e.code() == Some(hop_proto::msg::ErrorCode::AlreadyFriends) => break,
+                _ => {}
+            }
+            if !sig.friends().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("arkadaşlık kurulamadı");
+    println!("arkadaşlık tamam");
+    let (rv, mut incoming) = Rendezvous::new(sig.clone(), me.clone(), WanOptions::default());
+    pump(rv.clone(), ev);
+    let clock = MonoClock::new();
+    println!(
+        "ben {}, adaylar {:?}",
+        me.peer_id(),
+        hop_net::punch::local_ips()
+    );
+
+    if dial_side {
+        // Karşı taraf çevrimiçi ve arkadaş olana kadar bekle.
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let f = sig.friends().await.unwrap();
+                if f.iter().any(|f| f.online) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .expect("karşı taraf çevrimiçi olmadı");
+        let t = std::time::Instant::now();
+        let c = rv.connect(other.public(), hello(), &clock).await.unwrap();
+        println!("oturum kuruldu {:?}, karşı IP {}", t.elapsed(), c.peer_ip);
+        let mut h = start(c, clock);
+        for (i, wait) in [(1, 0u64), (2, 4_500), (3, 4_500)] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let t = std::time::Instant::now();
+            send(&h, format!("ping {i}").as_bytes()).await;
+            let r = next_message(&mut h).await;
+            println!("{} ({:?})", String::from_utf8_lossy(&r), t.elapsed());
+            assert_eq!(r, format!("pong ping {i}").as_bytes());
+        }
+        println!("3 mesaj, port değişimleri boyunca: tamam");
+    } else {
+        let inc = timeout(Duration::from_secs(120), incoming.recv())
+            .await
+            .expect("bağlantı isteği gelmedi")
+            .unwrap();
+        let c = rv
+            .accept(inc, &[other.public().clone()], hello(), &clock)
+            .await
+            .unwrap();
+        println!("oturum kabul edildi, karşı IP {}", c.peer_ip);
+        let mut h = start(c, clock);
+        for _ in 0..3 {
+            let m = next_message(&mut h).await;
+            let mut reply = b"pong ".to_vec();
+            reply.extend_from_slice(&m);
+            send(&h, &reply).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        println!("3 mesaja cevap verildi");
+    }
+}

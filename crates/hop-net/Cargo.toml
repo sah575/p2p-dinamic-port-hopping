@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 hop-core.workspace = true
 hop-proto.workspace = true
+getrandom = "0.3.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde_json = "1"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }

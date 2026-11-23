@@ -14,6 +14,7 @@ pub mod handshake;
 pub mod identity;
 pub mod keys;
 pub mod packet;
+pub mod probe;
 pub mod schedule;
 pub mod session;
 mod wire;
