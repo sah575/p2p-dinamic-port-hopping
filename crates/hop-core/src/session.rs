@@ -30,6 +30,11 @@
 //! kabulü adım hazırlanmadan önce aldıysa aynı adımda uygular; geç aldıysa bir sonraki
 //! hazırladığı adımda uygular (kısa ayrışma; acil durum ve ARQ toparlar).
 //!
+//! **Saat düzeltmesi** (§7): PING/PONG zaman damgaları oturum saatini (`şimdi − epoch`)
+//! taşır; böylece ölçülen fark doğrudan iki tarafın adım saatleri arasındaki kaymadır
+//! (ideali 0). Fark EWMA ile yumuşatılır. Salınımı önlemek için düzeltmeyi yalnızca B
+//! tarafı yapar: epoch'unu her ölçümde en fazla ±50 ms kaydırarak A'ya yaklaşır.
+//!
 //! Karşı tarafın o adımdaki gerçek adresi doğrulanmış paketlerin kaynağından öğrenilir
 //! (peer-reflexive, §10.2); bu sayede bind yedeği (`attempt` 1..3) de çalışır.
 
@@ -62,6 +67,12 @@ const MIN_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_LAN_EMERGENCY_LEVEL: u8 = 2;
 /// Acil durumda PROBE gönderme aralığı.
 const PROBE_INTERVAL_MS: u64 = 200;
+/// Saat düzeltmesi: tek seferde en fazla kaydırma (§7).
+pub const CLOCK_MAX_SLEW_MS: i64 = 50;
+/// Bu kadar küçük farklar düzeltilmez (ölçüm gürültüsü).
+const CLOCK_DEADBAND_MS: i64 = 2;
+/// Bundan uzun RTT'li ölçümler saat tahmininde kullanılmaz (asimetri hatası büyük).
+const CLOCK_MAX_SAMPLE_RTT_MS: i64 = 1_000;
 
 /// Oturumun kapanma sebebi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +288,12 @@ pub struct Status {
     pub local_port: Option<u16>,
     pub peer_addr: SocketAddr,
     pub srtt_ms: Option<u64>,
+    /// Karşının oturum saati − bizimki (EWMA, ms). İdeali 0.
     pub clock_offset_ms: Option<i64>,
+    /// Bu oturumda epoch'a uygulanan toplam düzeltme (ms; sadece B tarafında ≠ 0).
+    pub clock_adjusted_ms: i64,
+    /// Saat referansı biz miyiz (A tarafı)? Referans düzeltme yapmaz.
+    pub clock_reference: bool,
     pub last_recv_ago_ms: u64,
     pub unacked: bool,
     /// Karşı tarafın son bildirdiği adım ölçümü (PATH_STATS).
@@ -408,6 +424,10 @@ pub struct Session {
     next_ping_id: u32,
     next_probe_id: u64,
     clock_offset_ms: Option<i64>,
+    clock_adjusted_ms: i64,
+    last_ping_ms: u64,
+    /// Saat düzeltmesi açık mı (test ve karşılaştırma için kapatılabilir).
+    clock_sync: bool,
     peer_stats: Option<PathStats>,
     monitor: LinkMonitor,
     /// `next` adımı için devam eden AUTO müzakeresi; `None` ⇒ karar verildi.
@@ -421,7 +441,6 @@ pub struct Session {
     /// Geç gelen kabul: bir sonraki hazırlanan adımda uygulanacak.
     late_config: Option<PendingConfig>,
     config_counter: u32,
-    last_sent_ms: u64,
     last_recv_ms: u64,
     silent: bool,
     closed: bool,
@@ -464,6 +483,9 @@ impl Session {
             next_ping_id: 0,
             next_probe_id: 0,
             clock_offset_ms: None,
+            clock_adjusted_ms: 0,
+            last_ping_ms: now_ms,
+            clock_sync: true,
             peer_stats: None,
             monitor: LinkMonitor::default(),
             negotiation: None,
@@ -472,7 +494,6 @@ impl Session {
             abandoned_config: None,
             late_config: None,
             config_counter: 0,
-            last_sent_ms: now_ms,
             last_recv_ms: now_ms,
             silent: false,
             closed: false,
@@ -488,6 +509,41 @@ impl Session {
     /// `tcp_direct` yetenekleri). Sadece AUTO modunu etkiler.
     pub fn set_tcp_allowed(&mut self, allowed: bool) {
         self.tcp_allowed = allowed;
+    }
+
+    /// Saat düzeltmesini açar/kapatır (varsayılan açık).
+    pub fn set_clock_sync(&mut self, enabled: bool) {
+        self.clock_sync = enabled;
+    }
+
+    /// Oturum saati: epoch'tan bu yana geçen süre (epoch'tan önce negatif).
+    fn session_time(&self, now_ms: u64) -> i64 {
+        now_ms as i64 - self.epoch_ms as i64
+    }
+
+    /// PING/PONG'dan bir saat örneği (oturum saatleri: s1, s4 bizim; s2, s3 karşının).
+    fn on_clock_sample(&mut self, s1: i64, s2: i64, s3: i64, s4: i64) {
+        let rtt = (s4 - s1) - (s3 - s2);
+        if !(0..=CLOCK_MAX_SAMPLE_RTT_MS).contains(&rtt) {
+            return;
+        }
+        let theta = ((s2 - s1) + (s3 - s4)) / 2;
+        let est = match self.clock_offset_ms {
+            None => theta,
+            // EWMA, α = 1/4
+            Some(prev) => prev + (theta - prev) / 4,
+        };
+        self.clock_offset_ms = Some(est);
+        // Sadece B düzeltir; A referanstır.
+        if !self.clock_sync || self.local != PeerIndex::B || est.abs() <= CLOCK_DEADBAND_MS {
+            return;
+        }
+        let step = est.clamp(-CLOCK_MAX_SLEW_MS, CLOCK_MAX_SLEW_MS);
+        // Karşı ileride (est > 0) → bizim oturum saatimiz de ileri gitmeli → epoch geri.
+        self.epoch_ms = (self.epoch_ms as i64 - step).max(0) as u64;
+        self.clock_adjusted_ms += step;
+        // Tahmin artık kaydırılmış saate göre.
+        self.clock_offset_ms = Some(est - step);
     }
 
     fn start_of(&self, step: u64) -> u64 {
@@ -902,12 +958,15 @@ impl Session {
                     .on_ack(cumulative, largest, delay_ms, bitmap, now_ms),
                 Frame::Ping { .. } | Frame::Probe(_)
                     if self.pending_control.len() >= MAX_PENDING_CONTROL => {}
-                Frame::Ping { id, t_send } => self.pending_control.push(Frame::Pong {
-                    id,
-                    t_echo: t_send,
-                    t_recv: now_ms,
-                    t_send: 0, // gönderirken doldurulur
-                }),
+                Frame::Ping { id, t_send } => {
+                    let t_recv = self.session_time(now_ms) as u64;
+                    self.pending_control.push(Frame::Pong {
+                        id,
+                        t_echo: t_send,
+                        t_recv,
+                        t_send: 0, // gönderirken doldurulur
+                    })
+                }
                 Frame::Pong {
                     t_echo,
                     t_recv,
@@ -915,9 +974,9 @@ impl Session {
                     ..
                 } => {
                     self.monitor.on_pong_received();
-                    let a = t_recv as i128 - t_echo as i128;
-                    let b = t_send as i128 - now_ms as i128;
-                    self.clock_offset_ms = Some(((a + b) / 2) as i64);
+                    // Zaman damgaları oturum saatidir (i64, u64 alanda taşınır).
+                    let s4 = self.session_time(now_ms);
+                    self.on_clock_sample(t_echo as i64, t_recv as i64, t_send as i64, s4);
                 }
                 Frame::Probe(c) => self.pending_control.push(Frame::ProbeAck(c)),
                 Frame::Close { .. } => {
@@ -1019,17 +1078,21 @@ impl Session {
             self.next_probe_id = self.next_probe_id.wrapping_add(1);
             self.pending_control.push(Frame::Probe(id.to_be_bytes()));
         }
-        // Heartbeat sadece yol hazırken ve kuyrukta bekleyen bir PING yokken.
+        // Heartbeat PING'i trafikten bağımsız olarak her heartbeat'te bir: hem canlılık
+        // hem de saat/RTT örneği içindir (sadece PONG gönderen taraf da örnek alabilsin).
+        // Yol hazır değilken ya da kuyrukta bekleyen PING varken eklenmez.
         if self.can_send()
             && !self
                 .pending_control
                 .iter()
                 .any(|f| matches!(f, Frame::Ping { .. }))
-            && now_ms.saturating_sub(self.last_sent_ms) >= u64::from(self.params.heartbeat_ms)
+            && now_ms.saturating_sub(self.last_ping_ms) >= u64::from(self.params.heartbeat_ms)
         {
+            self.last_ping_ms = now_ms;
+            let t_send = self.session_time(now_ms) as u64;
             self.pending_control.push(Frame::Ping {
                 id: self.next_ping_id,
-                t_send: now_ms,
+                t_send,
             });
             self.monitor.on_ping_sent();
             self.next_ping_id = self.next_ping_id.wrapping_add(1);
@@ -1262,7 +1325,7 @@ impl Session {
                         id,
                         t_echo,
                         t_recv,
-                        t_send: now_ms,
+                        t_send: self.session_time(now_ms) as u64,
                     },
                     other => other,
                 };
@@ -1285,7 +1348,6 @@ impl Session {
                 Ok(packet) => {
                     self.outputs
                         .push_back(Output::Transmit { path, to, packet });
-                    self.last_sent_ms = now_ms;
                 }
                 Err(_) => {
                     self.close_with(CloseReason::Expired);
@@ -1323,7 +1385,7 @@ impl Session {
         // zaten handle_timeout çağırır).
         let ready = self.can_send();
         if ready {
-            t.push(self.last_sent_ms + u64::from(self.params.heartbeat_ms));
+            t.push(self.last_ping_ms + u64::from(self.params.heartbeat_ms));
             t.extend(self.arq_tx.next_timeout());
             if self.current.probing {
                 t.push(self.current.next_probe_ms);
@@ -1358,6 +1420,8 @@ impl Session {
             peer_addr: self.current.peer_addr,
             srtt_ms: self.arq_tx.rtt().srtt_ms(),
             clock_offset_ms: self.clock_offset_ms,
+            clock_adjusted_ms: self.clock_adjusted_ms,
+            clock_reference: self.local == PeerIndex::A,
             last_recv_ago_ms: now_ms.saturating_sub(self.last_recv_ms),
             unacked: !self.arq_tx.is_idle(),
             peer_stats: self.peer_stats,
@@ -1406,6 +1470,11 @@ mod tests {
         configs: Vec<(bool, ConfigEvent)>,
         /// B'den A'ya giden her şey düşer.
         drop_to_a: bool,
+        /// B'nin saati: gerçek zaman + kayma + ppm hızında sapma.
+        b_offset: i64,
+        b_ppm: i64,
+        /// (A mı, adım, adımın başladığı gerçek an)
+        step_times: Vec<(bool, u64, u64)>,
         a_msgs: Vec<Vec<u8>>,
         b_msgs: Vec<Vec<u8>>,
         a_steps: Vec<u64>,
@@ -1448,6 +1517,9 @@ mod tests {
                 emergencies: Vec::new(),
                 configs: Vec::new(),
                 drop_to_a: false,
+                b_offset: 0,
+                b_ppm: 0,
+                step_times: Vec::new(),
             };
             n.pump();
             n
@@ -1498,6 +1570,7 @@ mod tests {
                         Output::StepStarted {
                             step, transport, ..
                         } => {
+                            self.step_times.push((is_a, step, self.now));
                             self.transports.push((is_a, step, transport));
                             if is_a {
                                 self.a_steps.push(step)
@@ -1515,6 +1588,11 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// B'nin yerel saati (gerçek zaman `now`'a karşılık).
+        fn b_time(&self, now: u64) -> u64 {
+            (now as i64 + self.b_offset + now as i64 * self.b_ppm / 1_000_000).max(0) as u64
         }
 
         /// Bir adımın belirli yuvasındaki iki tarafın portları.
@@ -1538,14 +1616,21 @@ mod tests {
                     let socks = if to_a { &self.a_socks } else { &self.b_socks };
                     // Port'u dinleyen soket yoksa paket kaybolur.
                     if let Some((path, _)) = socks.iter().find(|(_, p)| u64::from(*p) == port) {
-                        let s = if to_a { &mut self.a } else { &mut self.b };
-                        s.handle_packet(*path, from, &packet, now);
+                        let path = *path;
+                        if to_a {
+                            self.a.handle_packet(path, from, &packet, now);
+                        } else {
+                            let bt = self.b_time(now);
+                            self.b.handle_packet(path, from, &packet, bt);
+                        }
                     }
                 }
-                for s in [&mut self.a, &mut self.b] {
-                    if s.poll_timeout().is_some_and(|t| t <= now) {
-                        s.handle_timeout(now);
-                    }
+                if self.a.poll_timeout().is_some_and(|t| t <= now) {
+                    self.a.handle_timeout(now);
+                }
+                let bt = self.b_time(now);
+                if self.b.poll_timeout().is_some_and(|t| t <= bt) {
+                    self.b.handle_timeout(bt);
                 }
                 self.pump();
             }
@@ -2239,6 +2324,86 @@ mod tests {
         n.run_until(16_000);
         assert_eq!(n.b_msgs, vec![b"bulustuk".to_vec()]);
         assert!(n.closed.is_empty());
+    }
+
+    /// A ve B'nin aynı adıma gerçek zamanda girdiği anlar arasındaki fark (ms).
+    fn boundary_skew(n: &Net, step: u64) -> i64 {
+        let at = |a: bool| {
+            n.step_times
+                .iter()
+                .find(|x| x.0 == a && x.1 == step)
+                .map(|x| x.2 as i64)
+                .unwrap()
+        };
+        at(true) - at(false)
+    }
+
+    fn skewed_net(sync: bool) -> Net {
+        let p = SessionParams {
+            heartbeat_ms: 500,
+            ..params()
+        };
+        let mut n = Net::with(p, false, 5);
+        // B'nin saati 400 ms ileride ve 500 ppm hızlı (saatte ~1,8 sn).
+        n.b_offset = 400;
+        n.b_ppm = 500;
+        n.a.set_clock_sync(sync);
+        n.b.set_clock_sync(sync);
+        n
+    }
+
+    #[test]
+    fn clock_sync_aligns_step_boundaries_despite_offset_and_drift() {
+        let mut n = skewed_net(true);
+        n.run_until(60_000);
+        // 400 ms ayrık başlar; heartbeat başına ≤ 50 ms düzeltildiği için ilk adımlarda
+        // fark hızla küçülür...
+        let (s1, s3) = (boundary_skew(&n, 1).abs(), boundary_skew(&n, 3).abs());
+        assert!(s1 < 400 && s3 < s1, "{s1} → {s3}");
+        // ...ve kayma boyunca hizalı kalır.
+        for step in 10..=29 {
+            let skew = boundary_skew(&n, step);
+            assert!(skew.abs() <= 25, "adım {step}: {skew} ms");
+        }
+        let b = n.b.status(n.b_time(n.now));
+        assert!(b.clock_offset_ms.unwrap().abs() <= 10, "{b:?}");
+        // A referanstır, düzeltme yapmaz.
+        assert_eq!(n.a.status(n.now).clock_adjusted_ms, 0);
+        assert!(b.clock_adjusted_ms < -400, "{}", b.clock_adjusted_ms);
+        n.a.send_message(CHANNEL_CHAT, b"hizali", n.now).unwrap();
+        n.pump();
+        n.run_until(60_300);
+        assert_eq!(n.b_msgs, vec![b"hizali".to_vec()]);
+        assert!(n.closed.is_empty());
+    }
+
+    /// Karşılaştırma: düzeltme kapalıyken fark kalır ve kayma ile büyür.
+    #[test]
+    fn without_clock_sync_boundaries_drift_apart() {
+        let mut n = skewed_net(false);
+        n.run_until(60_000);
+        let early = boundary_skew(&n, 2).abs();
+        let late = boundary_skew(&n, 29).abs();
+        assert!(early >= 390, "{early}");
+        assert!(late > early + 20, "{early} → {late}");
+    }
+
+    #[test]
+    fn clock_sample_math_and_slew_limit() {
+        let secret = SessionSecret::from_bytes([1; 32]);
+        let mut b = Session::new(&secret, PeerIndex::B, params(), A_IP, 500, 0);
+        // Karşı 100 ms ileride, RTT 20 ms.
+        b.on_clock_sample(0, 110, 110, 20);
+        assert_eq!(b.epoch_ms, 450); // en fazla 50 ms kaydırma
+        assert_eq!(b.clock_adjusted_ms, 50);
+        assert_eq!(b.clock_offset_ms, Some(50));
+        // RTT'si çok büyük örnek yok sayılır.
+        b.on_clock_sample(0, 5_000, 5_000, 3_000);
+        assert_eq!(b.epoch_ms, 450);
+        // A düzeltme yapmaz.
+        let mut a = Session::new(&secret, PeerIndex::A, params(), B_IP, 500, 0);
+        a.on_clock_sample(0, 110, 110, 20);
+        assert_eq!((a.epoch_ms, a.clock_offset_ms), (500, Some(100)));
     }
 
     #[test]

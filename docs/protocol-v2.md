@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 1.0 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği) |
+| **Durum** | Taslak 1.1 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -222,7 +222,13 @@ Her taraf kendi tercihini hello'da gönderir. Sonuç iki tercihin **simetrik** b
 
 - Adımlar **oturum epoch'una** göre sayılır: `step = floor((t_session − T0) / T)`. Duvar saati (NTP) şartı yok; v1 gibi monotonik saat kullanılır.
 - **Saat farkı tahmini:** Hello'daki `t_send`/`t_prev_recv` alanları NTP'nin dört zaman damgasını verir: `offset = ((t2 − t1) + (t3 − t4)) / 2`, `rtt = (t4 − t1) − (t3 − t2)`. IK'de ölçümü yalnız başlatan elde eder, XX'te iki taraf da. Ölçümü olmayan taraf ilk `PING/PONG` ile tamamlar. Sinyal kanalı sunucudan geçtiği için ilk tahmin kaba olabilir (onlarca ms).
-- **Sürekli düzeltme:** Her `PING/PONG` 4 zaman damgası taşır; tahmin EWMA ile güncellenir ve tek seferde en fazla 50 ms kaydırılır (zıplama yerine yumuşak düzeltme).
+- **Sürekli düzeltme** (uygulandı):
+  - `PING/PONG` zaman damgaları ham yerel saat değil, **oturum saatidir** (`şimdi − epoch`, ms; epoch'tan önce negatif, i64 değer u64 alanda taşınır). Bu yüzden ölçülen `θ = ((s2 − s1) + (s3 − s4)) / 2` doğrudan iki tarafın adım saatleri arasındaki kaymadır; ideali 0'dır.
+  - RTT'si 1 sn'den uzun örnekler kullanılmaz (asimetri hatası büyük).
+  - Tahmin EWMA ile (α = 1/4) yumuşatılır.
+  - **Salınımı önlemek için düzeltmeyi yalnızca B tarafı yapar;** A referanstır. B, `|θ| > 2 ms` ise epoch'unu tek seferde en fazla **50 ms** kaydırır (zıplama yerine yumuşak düzeltme) ve tahminden yapılan düzeltmeyi düşer.
+  - Her taraf, trafikten bağımsız olarak her heartbeat'te bir PING gönderir. Böylece sadece PONG gönderen taraf da sürekli örnek alır; aksi halde düzelten taraf hiç örnek alamayabilirdi.
+  - Simülasyonda 400 ms başlangıç farkı ve 500 ppm kayma (saatte ~1,8 sn) altında adım sınırları birkaç saniyede ±25 ms içine iner ve öyle kalır. Gerçek Mac ↔ Linux oturumunda ölçülen fark 0–6 ms'dir.
 - **Tolerans şartı:** saat hatası < `G/2`. Aşılırsa uyarı loglanır ve bir sonraki el sıkışmada parametreler yeniden ayarlanır.
 
 ## 8. Paket formatı (veri düzlemi)

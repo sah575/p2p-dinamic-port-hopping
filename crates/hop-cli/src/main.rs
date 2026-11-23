@@ -383,6 +383,16 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                                     s.last_recv_ago_ms,
                                     if s.unacked { " · onay bekleyen var" } else { "" },
                                 );
+                                if let Some(off) = s.clock_offset_ms {
+                                    println!(
+                                        "  saat: karşıyla fark {off:+} ms{}",
+                                        if s.clock_reference {
+                                            " · (saat referansı bu taraf)".to_string()
+                                        } else {
+                                            format!(" · bu oturumda {:+} ms düzeltildi", s.clock_adjusted_ms)
+                                        }
+                                    );
+                                }
                                 if s.emergency_level > 0 {
                                     println!("  ⚠ bu adımda acil yol kullanılıyor (seviye {})", s.emergency_level);
                                 }
