@@ -3,7 +3,8 @@
 //! ```text
 //! hop init                       # kimlik üret
 //! hop id                         # PeerId ve paylaşılacak kimlik metnini göster
-//! hop add <ad> <hop2:...>        # kişi ekle
+//! hop pair [ip]                  # 6 haneli kodla eşleştir (kişi otomatik eklenir)
+//! hop add <ad> <hop2:...>        # kişiyi kimlik metniyle elle ekle
 //! hop contacts                   # kişileri listele
 //! hop listen                     # LAN'da bağlantı bekle (TCP 55000)
 //! hop connect <ad> <ip[:port]>   # LAN'da bir kişiye bağlan
@@ -55,7 +56,19 @@ enum Cmd {
     },
     /// PeerId'yi ve karşı tarafa verilecek kimlik metnini gösterir
     Id,
-    /// Kişi listesine ekler
+    /// Başka bir cihazla eşleşir: iki ekranda aynı 6 haneli kod görünür, ikiniz de
+    /// onaylarsanız kişi kaydedilir. Bir taraf adres vermeden bekler, diğeri adres verir.
+    Pair {
+        /// Bekleyen cihazın IP adresi (isteğe bağlı `:port`); verilmezse beklenir
+        host: Option<String>,
+        /// Kişiye verilecek ad (verilmezse sorulur)
+        #[arg(long)]
+        name: Option<String>,
+        /// Beklerken dinlenecek TCP adresi
+        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_DISCOVERY_PORT)))]
+        bind: SocketAddr,
+    },
+    /// Kişi listesine kimlik metniyle elle ekler
     Add {
         name: String,
         /// Karşı tarafın `hop id` çıktısındaki `hop2:...` metni
@@ -177,6 +190,7 @@ async fn main() -> Result<()> {
                 println!("{:<16} {}", c.name, c.identity.peer_id().grouped());
             }
         }
+        Cmd::Pair { host, name, bind } => pair(&store, host, name, bind).await?,
         Cmd::Listen { bind, session } => listen(&store, bind, session).await?,
         Cmd::Connect {
             name,
@@ -192,6 +206,129 @@ fn print_id(id: &Identity) {
     println!();
     println!("Karşı tarafa bunu ver (`hop add <ad> <metin>`):");
     println!("{}", encode_public(id.public()));
+}
+
+fn parse_host(host: &str) -> Result<SocketAddr> {
+    match host.parse::<SocketAddr>() {
+        Ok(a) => Ok(a),
+        Err(_) => Ok(SocketAddr::new(
+            host.parse::<IpAddr>()
+                .with_context(|| format!("geçersiz adres: {host}"))?,
+            DEFAULT_DISCOVERY_PORT,
+        )),
+    }
+}
+
+/// Satır okur (stdin kapandıysa `None`).
+async fn prompt(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+    question: &str,
+) -> Result<Option<String>> {
+    use std::io::Write as _;
+    print!("{question}");
+    std::io::stdout().flush().ok();
+    Ok(lines.next_line().await?.map(|l| l.trim().to_string()))
+}
+
+async fn pair(
+    store: &Store,
+    host: Option<String>,
+    name: Option<String>,
+    bind: SocketAddr,
+) -> Result<()> {
+    let identity = store.load_identity()?;
+    let clock = MonoClock::new();
+    let pairing = match host {
+        Some(h) => {
+            let addr = parse_host(&h)?;
+            println!("{addr} ile eşleştirme başlatılıyor...");
+            lan::pair_connect(addr, &identity, &clock)
+                .await
+                .with_context(|| format!("{addr} ile eşleştirme el sıkışması başarısız"))?
+        }
+        None => {
+            let listener = LanListener::bind(bind)
+                .await
+                .with_context(|| format!("{bind} dinlenemedi"))?;
+            println!(
+                "Eşleştirme bekleniyor: {} — diğer cihazda `hop pair <bu cihazın IP'si>` çalıştırın.",
+                listener.local_addr()?
+            );
+            listener.accept_pairing(&identity, &clock).await?
+        }
+    };
+
+    let sas = pairing.sas.to_string();
+    println!();
+    println!(
+        "Karşı cihaz : {} ({})",
+        pairing.remote_peer_id.grouped(),
+        pairing.peer_ip
+    );
+    println!("Bu cihaz    : {}", identity.peer_id().grouped());
+    println!();
+    println!("    Doğrulama kodu:   {} {}", &sas[..3], &sas[3..]);
+    println!();
+    println!("Bu kodu karşı ekrandakiyle karşılaştırın (telefonla, yüz yüze...).");
+    println!("Kodlar farklıysa araya biri girmiş olabilir: ONAYLAMAYIN.");
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let answer = prompt(&mut lines, "Kodlar aynı mı? [e/H]: ").await?;
+    let mut accept = matches!(
+        answer.as_deref().map(str::to_lowercase).as_deref(),
+        Some("e" | "evet" | "y" | "yes")
+    );
+
+    let existing = store.contact_name_for(&pairing.remote)?;
+    let mut chosen = None;
+    if accept && existing.is_none() {
+        let mut candidate = name;
+        for _ in 0..3 {
+            let n = match candidate.take() {
+                Some(n) => n,
+                None => match prompt(&mut lines, "Bu kişiye bir ad verin: ").await? {
+                    Some(n) => n,
+                    None => break,
+                },
+            };
+            match store.check_new_name(&n) {
+                Ok(()) => {
+                    chosen = Some(n);
+                    break;
+                }
+                Err(e) => println!("  {e}"),
+            }
+        }
+        if chosen.is_none() {
+            println!("Geçerli bir ad girilmedi; eşleştirme iptal ediliyor.");
+            accept = false;
+        }
+    }
+
+    println!("Karşı tarafın kararı bekleniyor...");
+    let remote = pairing.remote.clone();
+    let peer_ip = pairing.peer_ip;
+    let both = pairing.exchange_decision(accept).await?;
+    if !both {
+        println!("✗ Eşleştirme iptal edildi (en az bir taraf onaylamadı); kişi kaydedilmedi.");
+        return Ok(());
+    }
+    let name = match (existing, chosen) {
+        (Some(n), _) => {
+            println!("✓ Eşleştirildi. Bu cihaz zaten '{n}' adıyla kayıtlıydı.");
+            n
+        }
+        (None, Some(n)) => {
+            store.add_contact(&n, &remote)?;
+            println!("✓ Eşleştirildi ve '{n}' olarak kaydedildi.");
+            n
+        }
+        (None, None) => unreachable!("onay için ad zorunlu"),
+    };
+    println!(
+        "  Bağlanmak için: bir tarafta `hop listen`, diğerinde `hop connect {name} {peer_ip}`"
+    );
+    Ok(())
 }
 
 async fn listen(store: &Store, bind: SocketAddr, args: SessionArgs) -> Result<()> {
@@ -236,14 +373,7 @@ async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Re
         .into_iter()
         .find(|c| c.name == name)
         .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
-    let addr = match host.parse::<SocketAddr>() {
-        Ok(a) => a,
-        Err(_) => SocketAddr::new(
-            host.parse::<IpAddr>()
-                .with_context(|| format!("geçersiz adres: {host}"))?,
-            DEFAULT_DISCOVERY_PORT,
-        ),
-    };
+    let addr = parse_host(host)?;
     let clock = MonoClock::new();
     println!("{name} ({addr}) ile bağlantı kuruluyor...");
     let c = lan::connect(addr, &identity, &contact.identity, args.hello()?, &clock)

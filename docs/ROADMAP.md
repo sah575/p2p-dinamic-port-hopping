@@ -10,7 +10,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 
 | Faz | Kapsam | Durum |
 |---|---|---|
-| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟢 LAN'daki tüm protokol özellikleri iki gerçek makinede doğrulandı; kalanlar: `hop pair`, yeniden el sıkışma, benchmark, fuzzing, anahtar zinciri |
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟢 LAN'daki tüm protokol özellikleri iki gerçek makinede doğrulandı; kalanlar: yeniden el sıkışma, benchmark, fuzzing, anahtar zinciri |
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
@@ -40,6 +40,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 16 | Koordineli acil durum geçişi (LAN): pasif acil port, benimseme, seviye 2 | §12 | Simülasyonda iki yönlü/tek yönlü engel ve seviye 2; Mac ↔ Linux gerçek ağda engellenen adımlarda mesaj kaybı yok |
 | 17 | Çalışırken config değişikliği (`/mode`, `/set port-range`) | §13 | Öneri/kabul, etkin adımda iki tarafta aynı anda uygulama, geç kabulde yakalama; Mac ↔ Linux'ta port aralığı ve UDP → TCP canlı değişti |
 | 18 | PING/PONG ile sürekli saat düzeltmesi | §7 | Oturum saatli PING/PONG, EWMA, B tarafında ±50 ms yumuşak düzeltme; 400 ms + 500 ppm kaymada sınırlar ±25 ms; Mac ↔ Linux 0–6 ms |
+| 19 | `hop pair`: Noise XX + 6 haneli SAS ile eşleştirme | §4.2 | İki onayla kayıt, tek ret iki tarafta iptal; Mac ↔ Linux'ta eşleşme, ret ve sonrasında oturum doğrulandı |
 
 ## 🔵 Devam ediyor
 
@@ -49,7 +50,6 @@ _(şu an yok)_
 
 | # | Görev | Spec | Bitti sayılması için |
 |---|---|---|---|
-| 19 | `hop pair`: XX + SAS ile eşleştirme | §4.2 | Kimlik metni elle kopyalanmadan eşleşme |
 | 20 | Oturum süresi dolunca otomatik yeniden el sıkışma | §6.3 | 1 saat sonra kesintisiz yeni oturum |
 | 21 | Benchmark: v1 (Python) ↔ v2 (Rust) | §18 | Hop süresi, gecikme, teslim oranı tablosu |
 | 22 | Fuzzing: paket, frame, hello ayrıştırıcıları | §18 | `cargo-fuzz` hedefleri, çökme yok |

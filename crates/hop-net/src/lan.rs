@@ -7,12 +7,20 @@
 //! 3. START (başlatan → dinleyen, Noise transport ile şifreli): adım 0'a kalan süre
 //!
 //! Ardından keşif bağlantısı kapanır; trafik adım adım değişen UDP portlarına geçer.
+//!
+//! **Eşleştirme** (`hop pair`, §4.2) aynı porttan Noise **XX** ile yapılır: taraflar
+//! birbirini önceden bilmez, el sıkışmadan sonra iki ekranda aynı 6 haneli doğrulama kodu
+//! (SAS) görünür. Kullanıcılar kodları karşılaştırıp onaylar; kararlar şifreli kanaldan
+//! karşılıklı gönderilir ve kişi yalnızca **iki taraf da onaylarsa** kaydedilir. Araya
+//! giren biri iki tarafla ayrı el sıkışma yapmak zorunda kalır ve kodlar tutmaz.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use hop_core::handshake::{Established, Handshake, HandshakeError, LocalHello, Pattern};
-use hop_core::identity::{Identity, PublicIdentity};
+use hop_core::handshake::{
+    Established, Handshake, HandshakeError, LocalHello, Pattern, Sas, SignalingChannel,
+};
+use hop_core::identity::{Identity, PeerId, PublicIdentity};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +30,8 @@ use crate::MonoClock;
 
 pub const DEFAULT_DISCOVERY_PORT: u16 = 55_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Eşleştirmede kullanıcının kodu karşılaştırıp karar vermesi için süre.
+pub const PAIR_DECISION_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_FRAME: usize = 4096;
 
 #[derive(Debug, Error)]
@@ -36,6 +46,8 @@ pub enum LanError {
     UnknownPeer(String),
     #[error("karşı taraf bozuk bir mesaj gönderdi")]
     Malformed,
+    #[error("karşı taraf zamanında karar vermedi")]
+    DecisionTimeout,
 }
 
 /// Kurulan oturum için gereken her şey.
@@ -102,6 +114,90 @@ impl LanListener {
         .await
         .map_err(|_| LanError::Timeout)?
     }
+}
+
+/// Kimlik doğrulaması bekleyen bir eşleştirme: kod iki ekranda karşılaştırılmalı.
+pub struct Pairing {
+    pub remote: PublicIdentity,
+    pub remote_peer_id: PeerId,
+    pub peer_ip: IpAddr,
+    /// İki ekranda da aynı görünmesi gereken 6 haneli doğrulama kodu.
+    pub sas: Sas,
+    stream: TcpStream,
+    signaling: SignalingChannel,
+}
+
+impl Pairing {
+    fn from_established(e: Established, stream: TcpStream, peer_ip: IpAddr) -> Self {
+        Self {
+            remote: e.remote,
+            remote_peer_id: e.remote_peer_id,
+            peer_ip,
+            sas: e.sas,
+            stream,
+            signaling: e.signaling,
+        }
+    }
+
+    /// Yerel kararı (kodlar aynı mı) şifreli kanaldan gönderir ve karşının kararını
+    /// bekler. `true` ancak iki taraf da onayladıysa.
+    pub async fn exchange_decision(mut self, accept: bool) -> Result<bool, LanError> {
+        let ct = self.signaling.encrypt(&[u8::from(accept)])?;
+        write_frame(&mut self.stream, &ct).await?;
+        let reply = timeout(PAIR_DECISION_TIMEOUT, read_frame(&mut self.stream))
+            .await
+            .map_err(|_| LanError::DecisionTimeout)??;
+        let plain = self.signaling.decrypt(&reply)?;
+        let peer_accept = match plain.as_slice() {
+            [0] => false,
+            [1] => true,
+            _ => return Err(LanError::Malformed),
+        };
+        self.stream.shutdown().await.ok();
+        Ok(accept && peer_accept)
+    }
+}
+
+impl LanListener {
+    /// Bir eşleştirme isteği kabul eder (Noise XX). Kimlik henüz doğrulanmamıştır:
+    /// çağıran `Pairing::sas`'ı göstermeli ve kullanıcı onayıyla `exchange_decision`
+    /// çağırmalıdır.
+    pub async fn accept_pairing(
+        &self,
+        identity: &Identity,
+        clock: &MonoClock,
+    ) -> Result<Pairing, LanError> {
+        let (mut stream, addr) = self.listener.accept().await?;
+        timeout(HANDSHAKE_TIMEOUT, async {
+            let mut hs = Handshake::respond(identity, Pattern::XX, None, LocalHello::default())?;
+            hs.read_message(&read_frame(&mut stream).await?, clock.now_ms())?;
+            write_frame(&mut stream, &hs.write_message(clock.now_ms())?).await?;
+            hs.read_message(&read_frame(&mut stream).await?, clock.now_ms())?;
+            let e = hs.finish()?;
+            Ok(Pairing::from_established(e, stream, addr.ip()))
+        })
+        .await
+        .map_err(|_| LanError::Timeout)?
+    }
+}
+
+/// Bir cihazla eşleştirme başlatır (Noise XX).
+pub async fn pair_connect(
+    addr: SocketAddr,
+    identity: &Identity,
+    clock: &MonoClock,
+) -> Result<Pairing, LanError> {
+    timeout(HANDSHAKE_TIMEOUT, async {
+        let mut stream = TcpStream::connect(addr).await?;
+        let mut hs = Handshake::initiate_xx(identity, None, LocalHello::default())?;
+        write_frame(&mut stream, &hs.write_message(clock.now_ms())?).await?;
+        hs.read_message(&read_frame(&mut stream).await?, clock.now_ms())?;
+        write_frame(&mut stream, &hs.write_message(clock.now_ms())?).await?;
+        let e = hs.finish()?;
+        Ok(Pairing::from_established(e, stream, addr.ip()))
+    })
+    .await
+    .map_err(|_| LanError::Timeout)?
 }
 
 async fn respond(

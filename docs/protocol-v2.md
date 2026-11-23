@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 1.1 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi) |
+| **Durum** | Taslak 1.2 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi, SAS ile eşleştirme) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -77,6 +77,11 @@ Amaç: v1'deki "public key ağdan geliyor, kime ait olduğu bilinmiyor" sorununu
 
 1. **QR ile (tercih edilen):** A ekranında QR gösterir: `hop2://pair?id=<PeerId>&k=<id_sign_pub>&r=<rendezvous-host>&t=<tek kullanımlık token>`. B okutur. Ardından B, A'ya bağlanır (Noise XX) ve el sıkışmada A'nın gösterdiği anahtar doğrulanır. Token, A'nın bilinmeyen eşleştirme isteklerini reddetmesini sağlar.
 2. **SAS ile (uzaktan):** QR mümkün değilse Noise XX el sıkışması yapılır; iki ekranda `SAS = u32_be(HKDF-Expand(HKDF-Extract(salt = yok, h), "hop/v2 sas", 4)) mod 10^6` (6 hane) gösterilir, kullanıcılar telefonda/sesli karşılaştırır ve onaylar.
+   - **LAN uygulaması (`hop pair`):** Bekleyen taraf keşif portunda (55000) dinler, diğeri bağlanır. Noise XX'in 3 mesajından sonra iki ekranda SAS görünür.
+   - Her kullanıcı kararını (kodlar aynı mı + kişi adı) verir. Karar 1 bayt olarak, el sıkışmanın transport şifrelemesiyle karşı tarafa gönderilir ve karşının kararı beklenir (en fazla 180 sn).
+   - Kişi **yalnızca iki taraf da onaylarsa** kaydedilir; bir taraf reddederse iki tarafta da hiçbir şey kaydedilmez.
+   - Araya giren bir saldırgan iki tarafla ayrı XX el sıkışması yapmak zorunda kalır. Handshake hash'leri farklı olacağından kodlar 10⁻⁶ dışında tutmaz.
+   - Aynı porta IK (oturum) ile gelen bağlantı XX bekleyen tarafta (ya da tersi) Noise hatasıyla reddedilir.
 3. Onaylanan karşı taraf **kişi listesine** `{PeerId, id_sign_pub, DeviceCert, doğrulandı: evet/hayır}` olarak kaydedilir. Doğrulanmamış kişi arayüzde açıkça uyarıyla gösterilir.
 
 ## 5. Mimari

@@ -135,16 +135,30 @@ impl Store {
         Ok(out)
     }
 
-    pub fn add_contact(&self, name: &str, identity: &PublicIdentity) -> Result<()> {
+    /// Bu kimlik kişi listesinde varsa adını döndürür.
+    pub fn contact_name_for(&self, identity: &PublicIdentity) -> Result<Option<String>> {
+        Ok(self
+            .load_contacts()?
+            .into_iter()
+            .find(|c| &c.identity == identity)
+            .map(|c| c.name))
+    }
+
+    /// Yeni bir kişi adı geçerli ve boş mu?
+    pub fn check_new_name(&self, name: &str) -> Result<()> {
         if name.is_empty() || name.chars().any(char::is_whitespace) {
             bail!("kişi adı boş olamaz ve boşluk içeremez");
         }
-        let contacts = self.load_contacts()?;
-        if contacts.iter().any(|c| c.name == name) {
+        if self.load_contacts()?.iter().any(|c| c.name == name) {
             bail!("'{name}' adında bir kişi zaten var");
         }
-        if let Some(c) = contacts.iter().find(|c| &c.identity == identity) {
-            bail!("bu kimlik zaten '{}' adıyla kayıtlı", c.name);
+        Ok(())
+    }
+
+    pub fn add_contact(&self, name: &str, identity: &PublicIdentity) -> Result<()> {
+        self.check_new_name(name)?;
+        if let Some(existing) = self.contact_name_for(identity)? {
+            bail!("bu kimlik zaten '{existing}' adıyla kayıtlı");
         }
         fs::create_dir_all(&self.dir)?;
         let mut f = fs::OpenOptions::new()
@@ -206,6 +220,24 @@ mod tests {
         let list = store.load_contacts().unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(&list[1].identity, b.public());
+        fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn name_checks_and_lookup() {
+        let store = temp_store("names");
+        let a = Identity::generate(1);
+        let b = Identity::generate(1);
+        store.add_contact("ali", a.public()).unwrap();
+        assert_eq!(
+            store.contact_name_for(a.public()).unwrap(),
+            Some("ali".into())
+        );
+        assert_eq!(store.contact_name_for(b.public()).unwrap(), None);
+        assert!(store.check_new_name("ali").is_err());
+        assert!(store.check_new_name("").is_err());
+        assert!(store.check_new_name("iki kelime").is_err());
+        store.check_new_name("veli").unwrap();
         fs::remove_dir_all(store.dir()).unwrap();
     }
 

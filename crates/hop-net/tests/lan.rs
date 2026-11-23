@@ -191,3 +191,84 @@ async fn unknown_peer_is_rejected() {
         Err(LanError::UnknownPeer(_))
     ));
 }
+
+/// Eşleştirme: iki tarafta aynı doğrulama kodu; iki onayla eşleşir ve eşleşme sonrası
+/// kimliklerle normal (IK) oturum kurulabilir.
+#[tokio::test]
+async fn pairing_with_matching_codes_then_session() {
+    let clock = MonoClock::new();
+    let alice = Identity::generate(1);
+    let bob = Identity::generate(1);
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let bob_secrets = bob.export_secrets();
+    let (seed, noise) = (*bob_secrets.sign_seed, *bob_secrets.noise_private);
+    let bob_side = tokio::spawn(async move {
+        let bob = Identity::from_secrets(&seed, &noise, 1);
+        listener.accept_pairing(&bob, &clock).await
+    });
+    let a = lan::pair_connect(addr, &alice, &clock).await.unwrap();
+    let b = bob_side.await.unwrap().unwrap();
+
+    assert_eq!(a.sas, b.sas, "iki ekranda aynı kod görünmeli");
+    assert_eq!(a.sas.to_string().len(), 6);
+    assert_eq!(&a.remote, bob.public());
+    assert_eq!(&b.remote, alice.public());
+    assert_eq!(b.remote_peer_id, alice.peer_id());
+
+    let alice_learned = a.remote.clone();
+    let (ra, rb) = tokio::join!(a.exchange_decision(true), b.exchange_decision(true));
+    assert!(ra.unwrap() && rb.unwrap());
+
+    // Eşleştirmede öğrenilen kimlikle normal oturum.
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bob_knows = vec![alice.public().clone()];
+    let bob_side = tokio::spawn(async move {
+        let bob = Identity::from_secrets(&seed, &noise, 1);
+        listener.accept(&bob, &bob_knows, hello(), &clock).await
+    });
+    lan::connect(addr, &alice, &alice_learned, hello(), &clock)
+        .await
+        .unwrap();
+    assert!(bob_side.await.unwrap().is_ok());
+}
+
+/// Bir taraf reddederse iki taraf da "eşleşmedi" sonucunu alır.
+#[tokio::test]
+async fn pairing_rejected_by_one_side() {
+    let clock = MonoClock::new();
+    let alice = Identity::generate(1);
+    let bob = Identity::generate(1);
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bob_side = tokio::spawn(async move { listener.accept_pairing(&bob, &clock).await });
+    let a = lan::pair_connect(addr, &alice, &clock).await.unwrap();
+    let b = bob_side.await.unwrap().unwrap();
+    let (ra, rb) = tokio::join!(a.exchange_decision(true), b.exchange_decision(false));
+    assert!(!ra.unwrap());
+    assert!(!rb.unwrap());
+}
+
+/// Eşleştirme portuna normal oturum (IK) gelirse ya da tersi, el sıkışma başarısız olur.
+#[tokio::test]
+async fn pairing_and_session_handshakes_do_not_mix() {
+    let clock = MonoClock::new();
+    let alice = Identity::generate(1);
+    let bob = Identity::generate(1);
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bob_pub = bob.public().clone();
+    let bob_side = tokio::spawn(async move { listener.accept_pairing(&bob, &clock).await });
+    let _ = lan::connect(addr, &alice, &bob_pub, hello(), &clock).await;
+    assert!(bob_side.await.unwrap().is_err());
+}

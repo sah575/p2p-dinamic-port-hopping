@@ -39,14 +39,21 @@ Her iki bilgisayarda:
 ```bash
 cargo build --release
 ./target/release/hop init        # kimlik üret
-./target/release/hop id          # PeerId + paylaşılacak hop2:... metni
 ```
 
-Kimlik metinlerini karşılıklı ekleyin ve ekranlardaki PeerId'leri karşılaştırın:
+Cihazları **eşleştirin** (bir kez). Bir taraf bekler, diğeri onun IP'sini verir:
 
 ```bash
-./target/release/hop add ali hop2:....
+./target/release/hop pair
 ```
+
+```bash
+./target/release/hop pair 192.168.1.22
+```
+
+İki ekranda aynı 6 haneli doğrulama kodu görünür. Kodları karşılaştırın (telefonla, yüz yüze); aynıysa iki tarafta da onaylayıp kişiye bir ad verin. Kişi yalnızca iki taraf da onaylarsa kaydedilir. Kodlar farklıysa araya biri girmiş olabilir; onaylamayın.
+
+Alternatif olarak kimlik metinleri elle de eklenebilir (`hop id` çıktısındaki `hop2:...` metni): `./target/release/hop add ali hop2:....`
 
 Bir taraf dinler, diğeri bağlanır:
 
