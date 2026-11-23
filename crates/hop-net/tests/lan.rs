@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use hop_core::config::SessionParams;
+use hop_core::config::{Mode, SessionParams};
+use hop_core::control::Transport;
 use hop_core::handshake::LocalHello;
 use hop_core::identity::Identity;
 use hop_core::session::{CloseReason, Session};
@@ -12,16 +13,24 @@ use hop_net::MonoClock;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-fn hello() -> LocalHello {
+fn hello_with(mode: Mode) -> LocalHello {
     LocalHello {
         params: SessionParams {
             interval_ms: 2_000,
             heartbeat_ms: 500,
             start_delay_ms: 500,
+            mode,
             ..SessionParams::desktop()
         },
-        ..LocalHello::default()
+        caps: hop_core::handshake::Capabilities {
+            ipv6: false,
+            tcp_direct: true,
+        },
     }
+}
+
+fn hello() -> LocalHello {
+    hello_with(Mode::Udp)
 }
 
 fn start(c: lan::Connected, clock: MonoClock) -> SessionHandle {
@@ -60,7 +69,24 @@ async fn status(h: &SessionHandle) -> hop_core::session::Status {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chat_across_port_hops_on_localhost() {
+async fn udp_chat_across_port_hops_on_localhost() {
+    chat_across_port_hops(Mode::Udp, Transport::Udp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_chat_across_port_hops_on_localhost() {
+    chat_across_port_hops(Mode::Tcp, Transport::Tcp).await;
+}
+
+async fn chat_across_port_hops(mode: Mode, expected: Transport) {
+    if let Some(path) = std::env::var_os("HOP_TEST_LOG") {
+        let file = std::fs::File::create(path).unwrap();
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::sync::Mutex::new(file))
+            .with_ansi(false)
+            .try_init();
+    }
     let clock = MonoClock::new();
     let alice = Identity::generate(1);
     let bob = Identity::generate(1);
@@ -79,11 +105,11 @@ async fn chat_across_port_hops_on_localhost() {
         );
         tokio::spawn(async move {
             listener
-                .accept(&bob_id, &bob_contacts, hello(), &clock)
+                .accept(&bob_id, &bob_contacts, hello_with(mode), &clock)
                 .await
         })
     };
-    let a = lan::connect(addr, &alice, bob.public(), hello(), &clock)
+    let a = lan::connect(addr, &alice, bob.public(), hello_with(mode), &clock)
         .await
         .unwrap();
     let b = bob_side.await.unwrap().unwrap();
@@ -104,6 +130,7 @@ async fn chat_across_port_hops_on_localhost() {
     assert_eq!(next_message(&mut ha).await, b"selam alice");
 
     let first = status(&ha).await;
+    assert_eq!(first.transport, expected);
 
     // İki port değişimi bekle (adım 0 epoch'ta, ~500 ms sonra başlar), sonra tekrar konuş.
     tokio::time::sleep(Duration::from_millis(5_000)).await;
@@ -115,17 +142,25 @@ async fn chat_across_port_hops_on_localhost() {
     ha.commands.send(Command::Send(big.clone())).await.unwrap();
     assert_eq!(next_message(&mut hb).await, big);
 
+    let before_close = status(&hb).await;
     ha.commands.send(Command::Close).await.unwrap();
+    let mut seen = Vec::new();
     let closed = timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(Event::Closed(r)) = hb.events.recv().await {
-                return r;
+            match hb.events.recv().await {
+                Some(Event::Closed(r)) => return Some(r),
+                Some(e) => seen.push(e),
+                None => return None,
             }
         }
     })
-    .await
-    .unwrap();
-    assert_eq!(closed, CloseReason::Remote);
+    .await;
+    if !matches!(closed, Ok(Some(CloseReason::Remote))) {
+        let after = status(&hb).await;
+        panic!(
+            "B kapanışı almadı: {closed:?}\nkapanıştan önce B: {before_close:?}\nsonra B: {after:?}\nB olayları: {seen:?}"
+        );
+    }
 }
 
 #[tokio::test]

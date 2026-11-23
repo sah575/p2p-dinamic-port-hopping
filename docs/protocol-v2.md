@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.6 — §4, §6, §8, §9, kontrol mesajları ve LAN modu (UDP) uygulandı |
+| **Durum** | Taslak 0.7 — §4, §6, §8, §9, kontrol mesajları, LAN modu (UDP + TCP) uygulandı |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -255,7 +255,7 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 | 0x05 | DATAGRAM | `len u16`, `data` | hayır |
 | 0x06 | PROBE | `challenge [8]` | hayır |
 | 0x07 | PROBE_ACK | `challenge [8]` | hayır |
-| 0x3F | CLOSE | `reason u8` | hayır |
+| 0x3F | CLOSE | `reason u8`; güvenilir kanalda değildir, bu yüzden kapatan taraf onu hazır olan **her yoldan** (mevcut, önceki, sonraki adım) ayrı paketle gönderir. Hiçbiri ulaşmazsa karşı taraf boşta kalma süresiyle kapanır | hayır |
 
 **Kanallar** (`MSG.channel`):
 - `0` = **kontrol**: aşağıdaki mesajlar. Her MSG bir kontrol mesajı taşır (gerekirse parçalanır).
@@ -334,7 +334,7 @@ proto_roll(n)  = u64(PRF(n, "proto")[0..8]) mod 100
      `{ step: n+1, adaylar: [host v4/v6, srflx, relay?], proto, config_id }`
 2. **PUNCH:** Karşının duyurusu gelince yeni soketten tüm adaylarına `PROBE` gönderilir: ilk 1 sn'de 50 ms aralıkla, sonra 200 ms. Doğrulanmış `PROBE`'a `PROBE_ACK` ile cevap verilir. Beklenmeyen bir kaynaktan gelen doğrulanmış `PROBE`'un adresi **peer-reflexive aday** olarak öğrenilir; tek tarafı simetrik NAT olan durumlar bu sayede çözülür.
 3. **SWITCH** (`start(n+1)`): Yeni yol iki yönde doğrulandıysa gönderim yeni yola alınır.
-   - Doğrulanmadıysa **geç hop**: gönderim eski yoldan `T/2` süre daha devam eder, denemeler sürer.
+   - Doğrulanmadıysa (ya da yeni yol koptuysa) **geç hop**: gönderim, eski yol açık kaldığı sürece (`start(n+1) + G`'ye kadar) eski yoldan devam eder, yeni yol kurulmaya çalışılır.
    - O da başarısız olursa → acil durum (§12).
 4. **CLOSE** (`start(n+1) + G`): Eski soket kapatılır, `chain_n` ve türevleri silinir.
 
@@ -386,7 +386,9 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 ## 11. Taşıma seçimi (AUTO) — senkron karar
 
 ### 11.1 Karar kuralı
-- `mode = UDP` veya `TCP` ise sabit. Ancak TCP sadece **doğrudan yolda** mümkündür (LAN, global IPv6, açık port). WAN/NAT/relay yolunda TCP istenirse UDP kullanılır ve kullanıcı uyarılır.
+- `mode = UDP` veya `TCP` ise sabit. Ancak TCP sadece **doğrudan yolda** mümkündür (LAN, global IPv6, açık port) ve iki tarafın da el sıkışmada `tcp_direct` yeteneğini bildirmesi gerekir. WAN/NAT/relay yolunda TCP istenirse UDP kullanılır ve kullanıcı uyarılır.
+- **TCP'de roller:** Adım `n`'in lideri (`leader(n)`, §10.1) kendi hesaplanan portunda (`port(n, lider, j)`, bind hatasında `j = 1..3`) dinler ve yalnızca karşı tarafın IP'sinden gelen ilk bağlantıyı kabul eder. Diğer taraf kendi hesaplanan portuna bind edip (`SO_REUSEADDR`) liderin aday portlarına sırayla, 200 ms arayla bağlanmayı dener. Lider PRF'ten geldiği için dinleyen taraf adımdan adıma değişir. Yol, bağlantı kurulunca "hazır" sayılır; paketler `u16 uzunluk ‖ paket` ile çerçevelenir (§8.1).
+- **TCP yolunun kapanışı:** Önce kuyruktaki paketler yazılır, sonra yazma yönü kapatılır (FIN) ve karşı taraf kapatana kadar (en fazla 1 sn) okunmaya devam edilir. Okunmamış veri varken soketi bırakmak RST'ye yol açar ve karşının henüz okumadığı son paketleri yok edebilir. Bir TCP bağlantısı beklenmedik şekilde koparsa o yol hazır sayılmaz ve gönderim diğer hazır yola geçer.
 - `mode = AUTO` için, adım `n+1`'in **lideri** (`leader(n+1)`) karar verir:
   ```
   durum     = CONGESTED, eğer max(RTT_A, RTT_B) > 200 ms veya max(kayıp_A, kayıp_B) > %5

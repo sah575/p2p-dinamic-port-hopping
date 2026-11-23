@@ -102,7 +102,7 @@ impl SessionArgs {
         let mode = match self.mode {
             ModeArg::Auto => Mode::Auto,
             ModeArg::Udp => Mode::Udp,
-            ModeArg::Tcp => bail!("TCP modu henüz desteklenmiyor (şimdilik sadece UDP)"),
+            ModeArg::Tcp => Mode::Tcp,
         };
         let params = SessionParams {
             interval_ms: self.interval.saturating_mul(1000),
@@ -112,7 +112,11 @@ impl SessionArgs {
         params.validate().context("geçersiz oturum parametresi")?;
         Ok(LocalHello {
             params,
-            caps: Capabilities::default(),
+            // LAN modu: doğrudan yol, TCP kullanılabilir (§11.1).
+            caps: Capabilities {
+                ipv6: false,
+                tcp_direct: true,
+            },
         })
     }
 }
@@ -248,11 +252,16 @@ async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Re
 
 async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Result<()> {
     let e = c.established;
-    if e.params.mode == Mode::Tcp {
-        bail!("karşı taraf TCP modu istiyor; bu sürüm sadece UDP destekliyor");
+    if e.params.mode == Mode::Tcp && !e.remote_caps.tcp_direct {
+        bail!("TCP modu seçildi ama karşı taraf doğrudan TCP desteklemiyor");
     }
+    let mode = match e.params.mode {
+        Mode::Auto => "AUTO (şimdilik UDP)",
+        Mode::Udp => "UDP",
+        Mode::Tcp => "TCP",
+    };
     println!(
-        "Bağlandı: {peer_name} ({}) · her {} sn'de port değişir · /status, /quit",
+        "Bağlandı: {peer_name} ({}) · {mode} · her {} sn'de port değişir · /status, /quit",
         e.remote_peer_id.grouped(),
         e.params.interval_ms / 1000
     );
@@ -284,8 +293,9 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                             h.commands.send(Command::Status(tx)).await.ok();
                             if let Ok(s) = rx.await {
                                 println!(
-                                    "  adım {} · yerel port {} · karşı {} · RTT {} · son paket {} ms önce{}",
+                                    "  adım {} · {:?} · yerel port {} · karşı {} · RTT {} · son paket {} ms önce{}",
                                     s.step,
+                                    s.transport,
                                     s.local_port.map_or("—".into(), |p| p.to_string()),
                                     s.peer_addr,
                                     s.srtt_ms.map_or("—".into(), |r| format!("{r} ms")),
@@ -313,8 +323,8 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
             },
             ev = h.events.recv() => match ev {
                 Some(Event::Message(m)) => println!("[{peer}] {}", String::from_utf8_lossy(&m)),
-                Some(Event::StepStarted { step, local_port, peer_port }) => tracing::info!(
-                    "↻ adım {step} · yerel port {} · karşı port {peer_port}",
+                Some(Event::StepStarted { step, transport, local_port, peer_port }) => tracing::info!(
+                    "↻ adım {step} · {transport:?} · yerel port {} · karşı port {peer_port}",
                     local_port.map_or("—".into(), |p| p.to_string())
                 ),
                 Some(Event::PeerSilent(true)) => tracing::warn!("{peer} bir süredir sessiz..."),
