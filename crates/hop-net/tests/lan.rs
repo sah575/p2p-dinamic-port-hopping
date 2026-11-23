@@ -35,7 +35,7 @@ fn hello() -> LocalHello {
 
 fn start(c: lan::Connected, clock: MonoClock) -> SessionHandle {
     let e = c.established;
-    let session = Session::new(
+    let mut session = Session::new(
         &e.secret,
         e.local_index,
         e.params,
@@ -43,6 +43,7 @@ fn start(c: lan::Connected, clock: MonoClock) -> SessionHandle {
         c.epoch_ms,
         clock.now_ms(),
     );
+    session.set_tcp_allowed(e.remote_caps.tcp_direct);
     driver::spawn(session, c.peer_ip, clock)
 }
 
@@ -70,15 +71,21 @@ async fn status(h: &SessionHandle) -> hop_core::session::Status {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_chat_across_port_hops_on_localhost() {
-    chat_across_port_hops(Mode::Udp, Transport::Udp).await;
+    chat_across_port_hops(Mode::Udp, Some(Transport::Udp)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_chat_across_port_hops_on_localhost() {
-    chat_across_port_hops(Mode::Tcp, Transport::Tcp).await;
+    chat_across_port_hops(Mode::Tcp, Some(Transport::Tcp)).await;
 }
 
-async fn chat_across_port_hops(mode: Mode, expected: Transport) {
+/// AUTO: taşıma adım adım değişebilir; mesajlar ve kapanış yine de çalışmalı.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_chat_across_port_hops_on_localhost() {
+    chat_across_port_hops(Mode::Auto, None).await;
+}
+
+async fn chat_across_port_hops(mode: Mode, expected: Option<Transport>) {
     if let Some(path) = std::env::var_os("HOP_TEST_LOG") {
         let file = std::fs::File::create(path).unwrap();
         let _ = tracing_subscriber::fmt()
@@ -130,7 +137,9 @@ async fn chat_across_port_hops(mode: Mode, expected: Transport) {
     assert_eq!(next_message(&mut ha).await, b"selam alice");
 
     let first = status(&ha).await;
-    assert_eq!(first.transport, expected);
+    if let Some(t) = expected {
+        assert_eq!(first.transport, t);
+    }
 
     // İki port değişimi bekle (adım 0 epoch'ta, ~500 ms sonra başlar), sonra tekrar konuş.
     tokio::time::sleep(Duration::from_millis(5_000)).await;

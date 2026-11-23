@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 0.7 — §4, §6, §8, §9, kontrol mesajları, LAN modu (UDP + TCP) uygulandı |
+| **Durum** | Taslak 0.8 — §4, §6, §8, §9, §11, kontrol mesajları, LAN modu (UDP + TCP + AUTO) uygulandı |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -397,14 +397,24 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
   proto     = proto_roll(n+1) ≥ eşik ? UDP : TCP
   TCP mümkün değilse proto = UDP
   ```
-- Lider kararı kendi `HOP_ANNOUNCE`'unda gönderir; takipçi buna uyar ve kendi duyurusunda aynı değeri geri yansıtır.
-- **Hata durumu:** Takipçi `start(n+1) − L/2` anına kadar liderin duyurusunu alamazsa UDP kullanır. Lider, takipçinin yansıtmasını aynı süre içinde göremezse o da UDP'ye döner. **İki taraf hata durumunda da aynı sonuca (UDP) yakınsar.**
+- **Akış** (adım `n+1` için, `start(n+1) − L` anında, kontrol kanalı üzerinden):
+  1. Lider kararı hesaplar ve `HOP_ANNOUNCE { step: n+1, proto }` gönderir.
+     - Karar **UDP** ise lider hemen UDP yolunu kurar; uyuşmazlık riski yoktur, çünkü takipçi ya UDP'yi alır ya da süre aşımında zaten UDP'ye düşer.
+     - Karar **TCP** ise lider takipçinin yansıtmasını bekler.
+  2. Takipçi duyuruyu alınca kararı uygular (kendisi TCP desteklemiyorsa UDP) ve aynı değeri `HOP_ANNOUNCE` ile geri yansıtır.
+  3. Lider yansıtmayı alınca, değer aynıysa onu, farklıysa UDP'yi kullanır.
+  4. Yol (soket / TCP bağlantısı) ancak karar kesinleşince kurulur.
+- **Süre aşımı:** Takipçi `start(n+1) − L/2`'ye kadar duyuru alamazsa UDP'yi seçer; geç gelen duyuruyu yok sayar ve yansıtmaz. Lider `start(n+1) − L/4`'e kadar yansıtma göremezse UDP'yi seçer. Liderin süresi daha geç olduğu için takipçinin süresi içinde gönderdiği bir yansıtmanın ulaşması için en az `L/4` (≥ 500 ms) vardır. **İki taraf hata durumunda da aynı sonuca (UDP) yakınsar.**
+  - Kalan tek uyuşmazlık durumu, yansıtmanın `L/4`'ten fazla gecikmesidir. O adımda yeni yol çalışmaz; gönderim önceki yoldan sürer (geç hop) ve sonraki adım bağımsız olarak yeniden müzakere edilir. Bu kadar gecikme zaten ciddi bir bağlantı sorunudur (§12).
+- **Müzakere edilmeyen adımlar:** Adım 0 ve uyku sonrası atlanan adımlar (zaman kalmadığında) AUTO'da UDP'dir.
+- LAN sürümünde `HOP_ANNOUNCE` sadece AUTO kararı için kullanılır ve aday listesi boştur; WAN'da (§10.2) adayları da taşıyacaktır.
 
 ### 11.2 Ölçüm
 - Her peer adım başına `PATH_STATS { step, rtt_ms, loss_permille, samples }` gönderir.
-- RTT: PING/PONG'dan, EWMA α = 1/8.
-- Kayıp: son 3 adımdaki (ACK beklenen paket / ACK alınan) oranı. v1'deki gibi kümülatif değil.
-- Karar, **iki tarafın en kötü değerine** göre verilir. Böylece iki taraf aynı girdiyi kullanır.
+- RTT: güvenilir kanalın SRTT'si (RFC 6298, EWMA α = 1/8).
+- Kayıp (adım başına): `(ARQ yeniden gönderimleri + cevapsız PING'ler) / (ilk gönderimler + PING'ler)`. PING'ler sayıldığı için sohbet boştayken de kayıp görülür.
+- Durum, son 3 adımın penceresiyle hesaplanır. Kayıp örnek sayısıyla ağırlıklandırılır. v1'deki gibi kümülatif değildir; eski kayıplar pencereden çıkınca unutulur.
+- Değerlendirme **iki tarafın kötü olanına** göre yapılır (yerel SRTT ve ölçüm ↔ karşının son `PATH_STATS`'ı). Kararı yalnızca lider verdiği için iki tarafın girdilerinin birebir aynı olması gerekmez.
 
 ## 12. Acil durum (koordineli)
 

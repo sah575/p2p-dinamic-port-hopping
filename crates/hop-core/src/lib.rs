@@ -5,6 +5,7 @@
 //! Bu sayede deterministik test edilebilir ve mobil platformlara taşınabilir.
 
 pub mod arq;
+pub mod auto;
 pub mod clock;
 pub mod config;
 pub mod control;

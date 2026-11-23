@@ -69,7 +69,7 @@ Bir taraf dinler, diğeri bağlanır:
 
 Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
 
-Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode tcp` ile trafik TCP üzerinden gider (her adımda bir taraf dinler, diğeri bağlanır); varsayılan UDP. Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
+Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
 
 ## Durum
 
@@ -80,7 +80,8 @@ Sohbette `/status` anlık port/adım bilgisini, `/quit` çıkışı verir. `--in
 - [x] Güvenilir mesaj kanalı: ARQ, RTO, parçalama, sıralı teslim (§9)
 - [x] LAN modunda uçtan uca çalışan CLI (UDP, make-before-break hopping)
 - [x] TCP taşıma (§11.1)
-- [ ] AUTO, acil durum, çalışırken config değişikliği (§11–§13)
+- [x] AUTO taşıma kararı (§11)
+- [ ] Acil durum, çalışırken config değişikliği (§12–§13)
 - [ ] Rendezvous sunucusu + coturn
 - [ ] WAN: STUN, hole punching, relay
 - [ ] Masaüstü uygulaması (Tauri), Android, iOS

@@ -10,7 +10,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 
 | Faz | Kapsam | Durum |
 |---|---|---|
-| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟡 Çekirdek bitti, LAN'da UDP ve TCP iki gerçek makinede doğrulandı; AUTO, acil durum, config kaldı |
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟡 Çekirdek bitti, LAN'da UDP/TCP/AUTO iki gerçek makinede doğrulandı; acil durum, config kaldı |
 | **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
@@ -36,6 +36,7 @@ Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm
 | 12 | Mac ↔ Linux gerçek LAN testi | §18 | İki rolde 4 ve 7 hop, tüm mesajlar sıralı; sonuçlar #12'de |
 | 13 | Kontrol kanalı mesajları + adım başı PATH_STATS alışverişi | §8.2 | `hop-core/src/control.rs`; `/status`'ta karşı tarafın ölçümü; Mac ↔ Linux doğrulandı |
 | 14 | TCP taşıma (doğrudan yol), geç hop, düzgün TCP kapanışı | §11.1, §10.2 | `--mode tcp`; lider dinler; Mac ↔ Linux 5 hop doğrulandı; 60 ardışık e2e çalıştırma hatasız |
+| 15 | AUTO kararı: ölçüm penceresi, lider duyurusu, yansıtma, süre aşımında UDP | §11 | `hop-core/src/auto.rs`; simülasyonda anlaşma/süre aşımı/tıkanıklık testleri; Mac ↔ Linux 9 adımda iki taraf aynı |
 
 ## 🔵 Devam ediyor
 
@@ -45,7 +46,6 @@ _(şu an yok)_
 
 | # | Görev | Spec | Bitti sayılması için |
 |---|---|---|---|
-| 15 | AUTO kararı: adım lideri duyurur, hata durumunda UDP | §11 | İki taraf her adımda aynı protokolü seçer; ayrışma testi |
 | 16 | Acil durum geçişi (LAN: pasif acil port) | §12 | Bir port engellendiğinde oturum kendini kurtarır |
 | 17 | Çalışırken config değişikliği (`/mode`, `/set port-range`) | §13 | Öneri/kabul + config_id ile ayrışma koruması |
 | 18 | PING/PONG ile sürekli saat düzeltmesi | §7 | Uzun oturumda saat kayması toleransı aşmaz |

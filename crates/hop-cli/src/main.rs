@@ -256,7 +256,7 @@ async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Res
         bail!("TCP modu seçildi ama karşı taraf doğrudan TCP desteklemiyor");
     }
     let mode = match e.params.mode {
-        Mode::Auto => "AUTO (şimdilik UDP)",
+        Mode::Auto => "AUTO",
         Mode::Udp => "UDP",
         Mode::Tcp => "TCP",
     };
@@ -265,7 +265,7 @@ async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Res
         e.remote_peer_id.grouped(),
         e.params.interval_ms / 1000
     );
-    let session = Session::new(
+    let mut session = Session::new(
         &e.secret,
         e.local_index,
         e.params,
@@ -273,6 +273,8 @@ async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Res
         c.epoch_ms,
         clock.now_ms(),
     );
+    // Bu istemci LAN modunda her zaman doğrudan TCP'yi destekler (caps.tcp_direct).
+    session.set_tcp_allowed(e.remote_caps.tcp_direct);
     let mut handle = driver::spawn(session, c.peer_ip, clock);
     chat_loop(&mut handle, &peer_name).await
 }
@@ -301,6 +303,13 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                                     s.srtt_ms.map_or("—".into(), |r| format!("{r} ms")),
                                     s.last_recv_ago_ms,
                                     if s.unacked { " · onay bekleyen var" } else { "" },
+                                );
+                                println!(
+                                    "  ağ durumu: {}",
+                                    match s.net_state {
+                                        hop_core::auto::NetState::Stable => "stabil",
+                                        hop_core::auto::NetState::Congested => "tıkanık (UDP ağırlıklı)",
+                                    }
                                 );
                                 if let Some(p) = s.peer_stats {
                                     println!(

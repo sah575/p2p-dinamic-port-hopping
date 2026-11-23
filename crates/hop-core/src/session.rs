@@ -13,7 +13,13 @@
 //! lideri (`leader(n)`) hesaplanan portunda dinler, diğer taraf kendi hesaplanan portundan
 //! ona bağlanır. TCP yalnızca doğrudan yolda (LAN) kullanılır.
 //!
-//! Bu sürümün kapsamı (LAN): NAT yok, STUN/HOP_ANNOUNCE/acil durum yok; mod AUTO ise UDP.
+//! AUTO modunda (§11) adım `n+1`'in taşımasını adımın lideri `start(n+1) − L` anında
+//! ölçümlere göre seçer ve `HOP_ANNOUNCE` ile duyurur; takipçi kararı uygular ve geri
+//! yansıtır. Lider UDP seçtiyse hemen, TCP seçtiyse yansıtmayı görünce bağlar. Süre
+//! aşımında (takipçi `start − L/2`, lider `start − L/4`) iki taraf da UDP'ye düşer.
+//! Adım 0 ve atlanan adımlar (zaman kalmadığında) AUTO'da UDP'dir.
+//!
+//! Bu sürümün kapsamı (LAN): NAT yok, STUN/aday toplama/acil durum yok.
 //! Karşı tarafın o adımdaki gerçek adresi doğrulanmış paketlerin kaynağından öğrenilir
 //! (peer-reflexive, §10.2); bu sayede bind yedeği (`attempt` 1..3) de çalışır.
 
@@ -21,13 +27,14 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::arq::{ArqError, ArqReceiver, ArqSender};
+use crate::auto::{self, LinkMonitor, NetState};
 use crate::config::Mode;
 use crate::config::{SessionParams, GRACE_MS};
-use crate::control::{ControlError, ControlMsg, PathStats, Transport, RTT_UNKNOWN};
+use crate::control::{ControlError, ControlMsg, PathStats, Transport};
 use crate::frame::{Frame, ACK_LEN};
 use crate::keys::{KeyChain, SessionSecret, StepKeys};
 use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
-use crate::schedule::{leader, port, PeerIndex};
+use crate::schedule::{leader, port, proto_roll, PeerIndex};
 
 /// Sohbet mesajları için kanal (§8.2).
 pub const CHANNEL_CHAT: u8 = 1;
@@ -128,6 +135,8 @@ pub struct Status {
     pub unacked: bool,
     /// Karşı tarafın son bildirdiği adım ölçümü (PATH_STATS).
     pub peer_stats: Option<PathStats>,
+    /// İki tarafın ölçümlerine göre ağ durumu (AUTO kararının girdisi).
+    pub net_state: NetState,
 }
 
 struct StepState {
@@ -140,11 +149,17 @@ struct StepState {
 }
 
 impl StepState {
-    fn new(keys: &StepKeys, local: PeerIndex, params: &SessionParams, peer_ip: IpAddr) -> Self {
+    fn new(
+        keys: &StepKeys,
+        local: PeerIndex,
+        params: &SessionParams,
+        peer_ip: IpAddr,
+        transport: Transport,
+    ) -> Self {
         let peer_port = port(keys.ports(), params.port_range, local.other(), 0);
         Self {
             step: keys.step(),
-            transport: transport_for(params),
+            transport,
             sealer: Sealer::new(keys, local),
             opener: Opener::new(keys, local),
             local_port: None,
@@ -153,11 +168,21 @@ impl StepState {
     }
 }
 
-/// Adımın taşıma protokolü. AUTO kararı (§11, #15) gelene kadar AUTO ⇒ UDP.
-fn transport_for(params: &SessionParams) -> Transport {
-    match params.mode {
-        Mode::Tcp => Transport::Tcp,
-        Mode::Udp | Mode::Auto => Transport::Udp,
+/// AUTO modunda bir sonraki adımın taşıma müzakeresi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Negotiation {
+    /// Lider TCP önerdi; takipçinin yansıtmasını bekliyor.
+    LeaderWaiting { proposed: Transport, deadline: u64 },
+    /// Takipçi liderin duyurusunu bekliyor.
+    FollowerWaiting { deadline: u64 },
+}
+
+impl Negotiation {
+    fn deadline(&self) -> u64 {
+        match self {
+            Negotiation::LeaderWaiting { deadline, .. }
+            | Negotiation::FollowerWaiting { deadline } => *deadline,
+        }
     }
 }
 
@@ -177,6 +202,11 @@ pub struct Session {
     next_ping_id: u32,
     clock_offset_ms: Option<i64>,
     peer_stats: Option<PathStats>,
+    monitor: LinkMonitor,
+    /// `next` adımı için devam eden AUTO müzakeresi; `None` ⇒ karar verildi.
+    negotiation: Option<Negotiation>,
+    /// İki taraf da doğrudan TCP kullanabiliyor mu (AUTO'da TCP seçilebilir mi)?
+    tcp_allowed: bool,
     last_sent_ms: u64,
     last_recv_ms: u64,
     silent: bool,
@@ -200,7 +230,17 @@ impl Session {
             params,
             peer_ip,
             epoch_ms,
-            current: StepState::new(&chain.keys(), local, &params, peer_ip),
+            current: StepState::new(
+                &chain.keys(),
+                local,
+                &params,
+                peer_ip,
+                match params.mode {
+                    Mode::Tcp => Transport::Tcp,
+                    // AUTO: adım 0 için müzakere zamanı yok.
+                    Mode::Udp | Mode::Auto => Transport::Udp,
+                },
+            ),
             chain,
             next: None,
             previous: None,
@@ -210,14 +250,24 @@ impl Session {
             next_ping_id: 0,
             clock_offset_ms: None,
             peer_stats: None,
+            monitor: LinkMonitor::default(),
+            negotiation: None,
+            tcp_allowed: false,
             last_sent_ms: now_ms,
             last_recv_ms: now_ms,
             silent: false,
             closed: false,
             outputs: VecDeque::new(),
         };
-        s.request_bind(0);
+        let t0 = s.current.transport;
+        s.request_bind(0, t0);
         s
+    }
+
+    /// İki tarafın da doğrudan TCP kullanabildiğini bildirir (el sıkışmadaki
+    /// `tcp_direct` yetenekleri). Sadece AUTO modunu etkiler.
+    pub fn set_tcp_allowed(&mut self, allowed: bool) {
+        self.tcp_allowed = allowed;
     }
 
     fn start_of(&self, step: u64) -> u64 {
@@ -237,11 +287,11 @@ impl Session {
         [0u8, 1, 2, 3].map(|j| port(keys.ports(), self.params.port_range, self.local, j))
     }
 
-    fn request_bind(&mut self, step: u64) {
+    fn request_bind(&mut self, step: u64, transport: Transport) {
         debug_assert_eq!(self.chain.step(), step);
         let keys = self.chain.keys();
         let candidates = self.candidates(&keys);
-        let path = match transport_for(&self.params) {
+        let path = match transport {
             Transport::Udp => PathKind::Udp,
             Transport::Tcp if leader(keys.ports()) == self.local => PathKind::TcpListen,
             Transport::Tcp => PathKind::TcpConnect {
@@ -400,6 +450,7 @@ impl Session {
                     t_send,
                     ..
                 } => {
+                    self.monitor.on_pong_received();
                     let a = t_recv as i128 - t_echo as i128;
                     let b = t_send as i128 - now_ms as i128;
                     self.clock_offset_ms = Some(((a + b) / 2) as i64);
@@ -418,7 +469,13 @@ impl Session {
                 continue;
             }
             match ControlMsg::decode(&data) {
-                Ok(ControlMsg::PathStats(stats)) => self.peer_stats = Some(stats),
+                Ok(ControlMsg::PathStats(stats)) => {
+                    self.peer_stats = Some(stats);
+                    self.monitor.on_peer_stats(stats);
+                }
+                Ok(ControlMsg::HopAnnounce { step, proto, .. }) => {
+                    self.on_hop_announce(step, proto);
+                }
                 Ok(other) => self.outputs.push_back(Output::Control(other)),
                 // İleriye uyumluluk: bilinmeyen kontrol mesajı yok sayılır.
                 Err(ControlError::UnknownType(_)) => {}
@@ -445,16 +502,25 @@ impl Session {
             }
         }
 
+        // AUTO müzakeresinin süresi doldu mu? (§11.1: iki taraf da UDP'ye düşer)
+        if self.negotiation.is_some_and(|n| now_ms >= n.deadline()) {
+            self.decide_next(Transport::Udp);
+        }
+
         let target = self.step_at(now_ms);
         if target > self.current.step {
             // Normalde target = current + 1; uyku/askı sonrası birden fazla adım atlanabilir.
-            if self.next.as_ref().map(|n| n.step) != Some(target) && !self.prepare(target) {
+            if self.next.as_ref().map(|n| n.step) != Some(target) && !self.prepare(target, now_ms) {
                 return;
+            }
+            if self.negotiation.is_some() {
+                // Karar sınıra kadar çıkmadı (olmamalı; süreler sınırdan önce dolar).
+                self.decide_next(Transport::Udp);
             }
             self.switch(now_ms);
         } else if self.next.is_none()
             && now_ms + u64::from(self.params.lead_ms()) >= self.start_of(self.current.step + 1)
-            && !self.prepare(self.current.step + 1)
+            && !self.prepare(self.current.step + 1, now_ms)
         {
             return;
         }
@@ -481,17 +547,20 @@ impl Session {
                 id: self.next_ping_id,
                 t_send: now_ms,
             });
+            self.monitor.on_ping_sent();
             self.next_ping_id = self.next_ping_id.wrapping_add(1);
         }
         self.flush(now_ms);
     }
 
-    /// Bir sonraki adımı hazırlar (anahtar + soket isteği). Başarısızsa oturum kapanır.
-    fn prepare(&mut self, step: u64) -> bool {
+    /// Bir sonraki adımı hazırlar: anahtarlar, taşıma kararı (AUTO'da müzakere) ve
+    /// karar verilince yol isteği. Başarısızsa oturum kapanır.
+    fn prepare(&mut self, step: u64, now_ms: u64) -> bool {
         if let Some(n) = self.next.take() {
-            // Atlanan bir adım için hazırlanmıştı.
+            // Atlanan bir adım için hazırlanmıştı (yol henüz istenmediyse kapatma zararsız).
             self.outputs.push_back(Output::CloseSocket { step: n.step });
         }
+        self.negotiation = None;
         if self.chain.advance_to(step).is_err() {
             self.close_with(CloseReason::Expired);
             return false;
@@ -502,9 +571,91 @@ impl Session {
             self.local,
             &self.params,
             self.peer_ip,
+            Transport::Udp,
         ));
-        self.request_bind(step);
+        match self.params.mode {
+            Mode::Udp => self.decide_next(Transport::Udp),
+            Mode::Tcp => self.decide_next(Transport::Tcp),
+            Mode::Auto => {
+                let start = self.start_of(step);
+                let lead = u64::from(self.params.lead_ms());
+                let follower_deadline = start.saturating_sub(lead / 2);
+                if now_ms >= follower_deadline {
+                    // Müzakere için zaman yok (adım 0, uyku sonrası atlama).
+                    self.decide_next(Transport::Udp);
+                } else if leader(keys.ports()) == self.local {
+                    let state = self.monitor.state(self.arq_tx.rtt().srtt_ms());
+                    let proposed = auto::decide(proto_roll(keys.ports()), state, self.tcp_allowed);
+                    self.send_announce(step, proposed);
+                    if proposed == Transport::Udp {
+                        // UDP'de uyuşmazlık riski yok: takipçi ya UDP'yi alır ya da süre
+                        // aşımında zaten UDP'ye düşer.
+                        self.decide_next(Transport::Udp);
+                    } else {
+                        self.negotiation = Some(Negotiation::LeaderWaiting {
+                            proposed,
+                            deadline: start.saturating_sub(lead / 4),
+                        });
+                    }
+                } else {
+                    self.negotiation = Some(Negotiation::FollowerWaiting {
+                        deadline: follower_deadline,
+                    });
+                }
+            }
+        }
         true
+    }
+
+    /// `next` adımının taşımasını kesinleştirir ve yolunu ister.
+    fn decide_next(&mut self, transport: Transport) {
+        self.negotiation = None;
+        let Some(next) = self.next.as_mut() else {
+            return;
+        };
+        next.transport = transport;
+        let step = next.step;
+        self.request_bind(step, transport);
+    }
+
+    fn send_announce(&mut self, step: u64, proto: Transport) {
+        let msg = ControlMsg::HopAnnounce {
+            step,
+            candidates: Vec::new(),
+            proto,
+            config_id: 0,
+        };
+        if let Ok(bytes) = msg.encode() {
+            // Gönderilemezse süre aşımında UDP'ye düşülür.
+            let _ = self.arq_tx.send_message(CHANNEL_CONTROL, &bytes);
+        }
+    }
+
+    /// Karşıdan gelen HOP_ANNOUNCE (§11.1).
+    fn on_hop_announce(&mut self, step: u64, proto: Transport) {
+        if self.next.as_ref().map(|n| n.step) != Some(step) {
+            return; // eski ya da beklenmeyen adım
+        }
+        match self.negotiation {
+            Some(Negotiation::FollowerWaiting { .. }) => {
+                let chosen = if proto == Transport::Tcp && !self.tcp_allowed {
+                    Transport::Udp
+                } else {
+                    proto
+                };
+                self.send_announce(step, chosen);
+                self.decide_next(chosen);
+            }
+            Some(Negotiation::LeaderWaiting { proposed, .. }) => {
+                let chosen = if proto == proposed {
+                    proposed
+                } else {
+                    Transport::Udp
+                };
+                self.decide_next(chosen);
+            }
+            None => {}
+        }
     }
 
     fn switch(&mut self, now_ms: u64) {
@@ -522,7 +673,10 @@ impl Session {
         self.arq_tx.on_path_change();
         // Biten adımın ölçümünü karşı tarafa bildir (§11.2).
         let finished = self.previous.as_ref().map_or(0, |(p, _)| p.step);
-        let stats = self.local_path_stats(finished);
+        let srtt = self.arq_tx.rtt().srtt_ms();
+        let stats = self
+            .monitor
+            .finish_step(finished, self.arq_tx.take_stats(), srtt);
         if let Ok(bytes) = ControlMsg::PathStats(stats).encode() {
             // Kuyruk doluysa bu adımın ölçümü atlanır; kritik değil.
             let _ = self.arq_tx.send_message(CHANNEL_CONTROL, &bytes);
@@ -533,25 +687,6 @@ impl Session {
             local_port: self.current.local_port,
             peer_port: self.current.peer_addr.port(),
         });
-    }
-
-    /// Biten adım için yerel ölçüm; gönderim sayaçlarını sıfırlar.
-    fn local_path_stats(&mut self, step: u64) -> PathStats {
-        let st = self.arq_tx.take_stats();
-        let loss = (st.retransmitted * 1000)
-            .checked_div(st.sent)
-            .unwrap_or(0)
-            .min(1000);
-        PathStats {
-            step,
-            rtt_ms: self
-                .arq_tx
-                .rtt()
-                .srtt_ms()
-                .map_or(RTT_UNKNOWN, |r| u16::try_from(r).unwrap_or(RTT_UNKNOWN - 1)),
-            loss_permille: loss as u16,
-            samples: u16::try_from(st.sent).unwrap_or(u16::MAX),
-        }
     }
 
     fn close_with(&mut self, reason: CloseReason) {
@@ -685,6 +820,7 @@ impl Session {
             );
         }
         t.extend(self.previous.as_ref().map(|(_, at)| *at));
+        t.extend(self.negotiation.map(|n| n.deadline()));
         if self.arq_tx.has_pending() && ready {
             t.push(0);
         }
@@ -706,6 +842,7 @@ impl Session {
             last_recv_ago_ms: now_ms.saturating_sub(self.last_recv_ms),
             unacked: !self.arq_tx.is_idle(),
             peer_stats: self.peer_stats,
+            net_state: self.monitor.state(self.arq_tx.rtt().srtt_ms()),
         }
     }
 }
@@ -724,6 +861,7 @@ mod tests {
             interval_ms: 2_000,
             heartbeat_ms: 500,
             start_delay_ms: 500,
+            mode: Mode::Udp,
             ..SessionParams::desktop()
         }
     }
@@ -744,13 +882,23 @@ mod tests {
         closed: Vec<(bool, CloseReason)>,
         controls: Vec<(bool, ControlMsg)>,
         drop_all: bool,
+        /// Tek yön gecikme (ms).
+        delay: u64,
+        /// (A mı, adım, taşıma)
+        transports: Vec<(bool, u64, Transport)>,
     }
 
     impl Net {
         fn new() -> Self {
+            Self::with(params(), false, 5)
+        }
+
+        fn with(p: SessionParams, tcp_allowed: bool, delay: u64) -> Self {
             let secret = SessionSecret::from_bytes([42; 32]);
-            let a = Session::new(&secret, PeerIndex::A, params(), B_IP, 500, 0);
-            let b = Session::new(&secret, PeerIndex::B, params(), A_IP, 500, 0);
+            let mut a = Session::new(&secret, PeerIndex::A, p, B_IP, 500, 0);
+            let mut b = Session::new(&secret, PeerIndex::B, p, A_IP, 500, 0);
+            a.set_tcp_allowed(tcp_allowed);
+            b.set_tcp_allowed(tcp_allowed);
             let mut n = Self {
                 a,
                 b,
@@ -764,6 +912,8 @@ mod tests {
                 closed: Vec::new(),
                 controls: Vec::new(),
                 drop_all: false,
+                delay,
+                transports: Vec::new(),
             };
             n.pump();
             n
@@ -794,7 +944,7 @@ mod tests {
                             if !self.drop_all {
                                 // Alıcı, hedef portu dinleyen soketin adımına teslim eder.
                                 self.wire.push((
-                                    self.now + 5,
+                                    self.now + self.delay,
                                     !is_a,
                                     u64::from(to.port()),
                                     SocketAddr::new(from_ip, from_port),
@@ -809,7 +959,10 @@ mod tests {
                                 self.b_msgs.push(data)
                             }
                         }
-                        Output::StepStarted { step, .. } => {
+                        Output::StepStarted {
+                            step, transport, ..
+                        } => {
+                            self.transports.push((is_a, step, transport));
                             if is_a {
                                 self.a_steps.push(step)
                             }
@@ -1155,6 +1308,81 @@ mod tests {
             })
             .collect();
         assert_eq!(steps, vec![0]);
+    }
+
+    fn auto_params() -> SessionParams {
+        SessionParams {
+            mode: Mode::Auto,
+            ..params()
+        }
+    }
+
+    fn side(n: &Net, a: bool) -> Vec<(u64, Transport)> {
+        n.transports
+            .iter()
+            .filter(|t| t.0 == a)
+            .map(|t| (t.1, t.2))
+            .collect()
+    }
+
+    /// AUTO: her adımda iki taraf aynı taşımayı kullanır; hem TCP hem UDP adımları olur.
+    #[test]
+    fn auto_both_sides_agree_every_step() {
+        let mut n = Net::with(auto_params(), true, 5);
+        for i in 0..14u64 {
+            n.run_until(1_000 + i * 2_000);
+            n.a.send_message(CHANNEL_CHAT, format!("m{i}").as_bytes(), n.now)
+                .unwrap();
+            n.pump();
+        }
+        n.run_until(30_000);
+        let (a, b) = (side(&n, true), side(&n, false));
+        assert!(a.len() >= 12, "{a:?}");
+        assert_eq!(a, b, "taraflar farklı taşıma seçti");
+        assert!(a.iter().any(|(_, t)| *t == Transport::Tcp), "{a:?}");
+        assert!(a.iter().any(|(_, t)| *t == Transport::Udp), "{a:?}");
+        assert_eq!(n.b_msgs.len(), 14);
+        assert!(n.closed.is_empty());
+    }
+
+    /// İletişim yokken müzakere süre aşımına uğrar: iki taraf da UDP'ye düşer.
+    #[test]
+    fn auto_timeout_falls_back_to_udp_on_both_sides() {
+        let mut n = Net::with(auto_params(), true, 5);
+        // Adım 1'in müzakeresi 500 ms'de başlar; ondan önce bağlantıyı kes.
+        n.run_until(300);
+        n.drop_all = true;
+        n.run_until(12_000);
+        let (a, b) = (side(&n, true), side(&n, false));
+        assert!(a.len() >= 4);
+        assert_eq!(a, b);
+        assert!(a.iter().all(|(_, t)| *t == Transport::Udp), "{a:?}");
+    }
+
+    #[test]
+    fn auto_without_tcp_support_is_always_udp() {
+        let mut n = Net::with(auto_params(), false, 5);
+        n.run_until(20_000);
+        let a = side(&n, true);
+        assert!(a.len() >= 8);
+        assert!(a.iter().all(|(_, t)| *t == Transport::Udp), "{a:?}");
+        assert_eq!(a, side(&n, false));
+    }
+
+    /// Yüksek gecikme (RTT ~300 ms) tıkanıklık sayılır; kararlar yine de iki tarafta aynı.
+    #[test]
+    fn auto_detects_congestion_from_rtt() {
+        let mut n = Net::with(auto_params(), true, 150);
+        for i in 0..8u64 {
+            n.run_until(1_000 + i * 2_000);
+            n.a.send_message(CHANNEL_CHAT, b"x", n.now).unwrap();
+            n.b.send_message(CHANNEL_CHAT, b"y", n.now).unwrap();
+            n.pump();
+        }
+        n.run_until(18_000);
+        assert_eq!(n.a.status(n.now).net_state, NetState::Congested);
+        assert_eq!(n.b.status(n.now).net_state, NetState::Congested);
+        assert_eq!(side(&n, true), side(&n, false));
     }
 
     #[test]
