@@ -484,6 +484,13 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Tutarlı bir kopya yazar (`VACUUM INTO`; sunucu çalışırken güvenli). Hedef var olmamalı.
+    pub fn backup_to(&self, path: &Path) -> Result<(), DbError> {
+        self.conn()
+            .execute("VACUUM INTO ?1", params![path.to_string_lossy()])?;
+        Ok(())
+    }
+
     pub fn touch(&self, peer_id: &str, now: i64) -> Result<(), DbError> {
         self.conn().execute(
             "UPDATE accounts SET last_seen = ?2 WHERE peer_id = ?1",
@@ -757,6 +764,27 @@ mod tests {
             db.friend_request("Q", "A", 3).unwrap(),
             Ok(RequestOutcome::Pending)
         );
+    }
+
+    #[test]
+    fn backup_is_a_consistent_copy() {
+        let dir = std::env::temp_dir().join(format!("hop-db-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("hop.db")).unwrap();
+        db.register("A", b"x", None, Some("ali"), 1)
+            .unwrap()
+            .unwrap();
+        let bak = dir.join("yedek.db");
+        db.backup_to(&bak).unwrap();
+        // Yedekten sonraki değişiklik yedekte yok; yedek açılabilir ve şema güncel.
+        db.register("B", b"y", None, None, 2).unwrap().unwrap();
+        let copy = Db::open(&bak).unwrap();
+        assert_eq!(copy.find_by_nickname("ali").unwrap().unwrap().peer_id, "A");
+        assert!(copy.account("B").unwrap().is_none());
+        // Var olan dosyanın üzerine yazmaz.
+        assert!(db.backup_to(&bak).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

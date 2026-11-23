@@ -1,0 +1,32 @@
+name: Linux ikilileri
+
+# Elle (Actions sekmesi ya da `gh workflow run release.yml`) ya da v* etiketiyle çalışır.
+# Çıktı: hop-server ve hop (x86_64-unknown-linux-gnu, Ubuntu 24.04 glibc) + SHA-256 özetleri.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --release
+      - run: cargo build --release -p hop-server -p hop-cli
+      - name: Paketle
+        run: |
+          mkdir dist
+          cp target/release/hop-server target/release/hop dist/
+          strip dist/hop-server dist/hop
+          cd dist && sha256sum hop-server hop > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hop-linux-x86_64
+          path: dist/
+          retention-days: 30

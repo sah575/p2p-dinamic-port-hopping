@@ -1,0 +1,15 @@
+[Unit]
+Description=hop veritabanı yedeği
+
+[Service]
+Type=oneshot
+User=hop
+Group=hop
+ExecStart=/usr/local/bin/hop-server backup --dir /var/lib/hop --to /var/backups/hop --keep 7
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hop /var/backups/hop
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+UMask=0077

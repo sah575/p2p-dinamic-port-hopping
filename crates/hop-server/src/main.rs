@@ -7,6 +7,7 @@
 //! hop-server invite list   --dir /var/lib/hop
 //! hop-server fingerprint   --dir /var/lib/hop
 //! hop-server turn-secret   --dir /var/lib/hop      # coturn static-auth-secret
+//! hop-server backup --dir /var/lib/hop --to /var/backups/hop [--keep 7]
 //! ```
 
 use std::net::SocketAddr;
@@ -74,6 +75,17 @@ enum Cmd {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Veritabanının tutarlı bir kopyasını alır (çalışırken güvenli); eskileri temizler
+    Backup {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Yedeklerin yazılacağı klasör
+        #[arg(long)]
+        to: PathBuf,
+        /// Saklanacak en yeni yedek sayısı
+        #[arg(long, default_value_t = 7)]
+        keep: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -119,6 +131,31 @@ async fn main() -> Result<()> {
         }
         Cmd::TurnSecret { dir } => {
             println!("{}", ServerDir::new(dir).turn_secret()?);
+        }
+        Cmd::Backup { dir, to, keep } => {
+            let db = Db::open(&ServerDir::new(dir).db_path())?;
+            std::fs::create_dir_all(&to)?;
+            let name = format!("hop-{}.db", now());
+            let path = to.join(&name);
+            db.backup_to(&path)
+                .with_context(|| format!("{} yazılamadı", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            // Eski yedekler: yalnızca bizim adlandırdıklarımız, en yeni `keep` tanesi kalır.
+            let mut old: Vec<_> = std::fs::read_dir(&to)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("hop-") && n.ends_with(".db"))
+                .collect();
+            old.sort();
+            let removed = old.len().saturating_sub(keep.max(1));
+            for n in &old[..removed] {
+                std::fs::remove_file(to.join(n))?;
+            }
+            println!("yedek: {} ({removed} eski yedek silindi)", path.display());
         }
         Cmd::Fingerprint { dir } => {
             println!("{}", tls::format_pin(&ServerDir::new(dir).fingerprint()?));
