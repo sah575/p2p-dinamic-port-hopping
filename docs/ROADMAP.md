@@ -1,0 +1,93 @@
+# Yol Haritası Panosu
+
+Projenin neresinde olduğumuzu gösteren pano. GitHub Projects panosu
+`scripts/create-github-board.sh` ile aynı görevlerden oluşturulur. Bu dosya ve
+script birlikte güncellenmeli.
+
+Son güncelleme: 2026-11-23 · Spec: [protocol-v2.md](protocol-v2.md) · Bölüm numaraları (§) spec'e aittir.
+
+## Özet
+
+| Faz | Kapsam | Durum |
+|---|---|---|
+| **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | 🟡 Çekirdek bitti, LAN v0 çalışıyor; TCP/AUTO, acil durum, config kaldı |
+| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
+| **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
+| **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
+| **Faz 5** — Mobil | Android, ardından iOS | ⚪ Başlamadı |
+
+---
+
+## ✅ Tamamlandı
+
+| # | Görev | Spec | Kanıt |
+|---|---|---|---|
+| 1 | Protokol v2 tasarım dokümanı | tümü | `docs/protocol-v2.md` |
+| 2 | Rust workspace iskeleti + GitHub Actions CI | — | `Cargo.toml`, `.github/workflows/ci.yml` |
+| 3 | Port / rol / protokol çizelgesi | §10.1 | `hop-core/src/schedule.rs`, Python test vektörleri |
+| 4 | Cihaz kimliği, DeviceCert, PeerId | §4.1 | `hop-core/src/identity.rs` |
+| 5 | Noise IK/XX el sıkışması, SAS, şifreli sinyal kanalı | §6.2 | `hop-core/src/handshake.rs` |
+| 6 | Oturum sırrı ve adım anahtar zinciri | §6.3 | `hop-core/src/keys.rs`, Python HKDF vektörleri |
+| 7 | Oturum parametreleri ve simetrik müzakere | §6.5 | `hop-core/src/config.rs` |
+| 8 | Paket formatı, ChaCha20-Poly1305, replay penceresi, TCP çerçeveleme | §8 | `hop-core/src/packet.rs`, `frame.rs` |
+| 9 | Güvenilir mesaj kanalı (ARQ, RTO, parçalama, sıralı teslim) | §9 | `hop-core/src/arq.rs`, kayıplı ağ testleri |
+| 10 | Oturum durum makinesi, make-before-break hopping (UDP) | §10 (LAN) | `hop-core/src/session.rs` |
+| 11 | LAN el sıkışması + tokio sürücüsü + `hop` CLI | §6.4 | `hop-net`, `hop-cli`, localhost uçtan uca test |
+
+## 🔵 Devam ediyor
+
+| # | Görev | Spec | Bitti sayılması için |
+|---|---|---|---|
+| 12 | Mac ↔ Linux gerçek LAN testi | §18 | İki makine en az 5 hop boyunca iki yönlü mesajlaşır; firewall notları README'ye eklenir |
+
+## 🟢 Sıradaki (Faz 1'in kalanı)
+
+| # | Görev | Spec | Bitti sayılması için |
+|---|---|---|---|
+| 13 | Kontrol kanalı mesajları: HOP_ANNOUNCE, PATH_STATS, CONFIG_*, EMERGENCY | §8.2, §10.2 | Kanal 0 mesajları kodlanıp çözülüyor, testli |
+| 14 | TCP taşıma (doğrudan yol) | §11.1 | `--mode tcp` LAN'da hop'lar boyunca çalışır |
+| 15 | AUTO kararı: adım lideri duyurur, hata durumunda UDP | §11 | İki taraf her adımda aynı protokolü seçer; ayrışma testi |
+| 16 | Acil durum geçişi (LAN: pasif acil port) | §12 | Bir port engellendiğinde oturum kendini kurtarır |
+| 17 | Çalışırken config değişikliği (`/mode`, `/set port-range`) | §13 | Öneri/kabul + config_id ile ayrışma koruması |
+| 18 | PING/PONG ile sürekli saat düzeltmesi | §7 | Uzun oturumda saat kayması toleransı aşmaz |
+| 19 | `hop pair`: XX + SAS ile eşleştirme | §4.2 | Kimlik metni elle kopyalanmadan eşleşme |
+| 20 | Oturum süresi dolunca otomatik yeniden el sıkışma | §6.3 | 1 saat sonra kesintisiz yeni oturum |
+| 21 | Benchmark: v1 (Python) ↔ v2 (Rust) | §18 | Hop süresi, gecikme, teslim oranı tablosu |
+| 22 | Fuzzing: paket, frame, hello ayrıştırıcıları | §18 | `cargo-fuzz` hedefleri, çökme yok |
+| 23 | Kimliği OS anahtar zincirinde saklama | §16 | macOS Keychain / Linux Secret Service |
+
+## ⚪ Planlanan
+
+### Faz 2 — Sunucu
+| # | Görev | Spec |
+|---|---|---|
+| 24 | Rendezvous sunucusu (axum + WSS, kimlik doğrulama, blob iletimi, oran sınırı) | §6.1 |
+| 25 | coturn kurulumu (docker-compose, TURN REST kimlik bilgileri, TLS) | §5, §6.1 |
+| 26 | QR kod ile eşleştirme | §4.2 |
+
+### Faz 3 — WAN
+| # | Görev | Spec |
+|---|---|---|
+| 27 | STUN istemcisi ve NAT tipi tespiti | §10.4 |
+| 28 | Hole punching: aday toplama, PROBE, öncelikler, peer-reflexive | §10.2–10.3 |
+| 29 | TURN relay ve relay modunda hopping | §10.5 |
+| 30 | Acil durumun sinyal kanalı üzerinden koordinasyonu | §12 |
+| 31 | NAT simülasyon matrisi (Linux netns + iptables + tc netem) | §18 |
+| 32 | Gerçek WAN testi: ev Wi-Fi ↔ mobil hotspot | §18 |
+
+### Faz 4 — Masaüstü
+| # | Görev | Spec |
+|---|---|---|
+| 33 | Tauri 2 masaüstü uygulaması (v1 arayüzünün yeniden kullanımı) | §15 |
+
+### Faz 5 — Mobil
+| # | Görev | Spec |
+|---|---|---|
+| 34 | Android: foreground service, ağ değişimi, pil ayarları | §16 |
+| 35 | iOS: arka plan davranışı, Keychain, local network izni | §16 |
+
+## ❓ Açık kararlar
+
+| # | Karar | Spec |
+|---|---|---|
+| 36 | Açık kararlar K1–K6 (TCP'nin kalması, QUIC, adım başı STUN, kişi listesi, sunucu alan adı, lisans) | §17 |
