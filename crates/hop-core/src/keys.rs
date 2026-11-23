@@ -11,6 +11,18 @@
 //!
 //! Zincir yalnızca ileri gider ve eski halkalar üzerine yazılarak silinir; bu yüzden
 //! o an ele geçirilen durum geçmiş adımların anahtarlarını vermez (oturum içi forward secrecy).
+//!
+//! **Anahtar yenileme** (§6.3, DH ratchet): oturum içinde taze X25519 değişimiyle
+//!
+//! ```text
+//! R           = HKDF-Expand(S, "hop/v2 rekey root", 32)
+//! S'          = HKDF-Extract(salt = R, IKM = DH(e_A, e_B) ‖ epk_A ‖ epk_B)
+//! zincir'     = S'den yeni zincir; adım indeksi = adım − etkin_adım
+//! R'          = HKDF-Expand(S', "hop/v2 rekey root", 32)
+//! ```
+//!
+//! `R` eski oturuma bağlar (kimlik doğrulaması korunur), taze DH ise ele geçirme sonrası
+//! güvenliği sağlar.
 
 use std::fmt;
 
@@ -88,17 +100,51 @@ impl fmt::Debug for SessionSecret {
 
 /// İleri giden adım anahtar zinciri.
 pub struct KeyChain {
+    /// Bu zincirin başladığı adım (yenilemeden sonra > 0).
+    base: u64,
     step: u64,
     chain: Zeroizing<[u8; 32]>,
+    /// Bir sonraki anahtar yenilemesinin tuzu (`R`).
+    rekey_root: Zeroizing<[u8; 32]>,
 }
 
 impl KeyChain {
     /// Adım 0'da başlayan zincir.
     pub fn new(secret: &SessionSecret) -> Self {
+        Self::from_secret(&secret.0, 0)
+    }
+
+    fn from_secret(s: &[u8; 32], base: u64) -> Self {
         Self {
-            step: 0,
-            chain: expand(&secret.0, b"hop/v2 chain"),
+            base,
+            step: base,
+            chain: expand(s, b"hop/v2 chain"),
+            rekey_root: expand(s, b"hop/v2 rekey root"),
         }
+    }
+
+    /// DH ratchet: `shared` = X25519(e_yerel, epk_karşı); `epk_a`/`epk_b` A ve B'nin geçici
+    /// açık anahtarları. Dönen zincir `base_step`'te başlar.
+    pub fn rekeyed(
+        &self,
+        shared: &[u8; 32],
+        epk_a: &[u8; 32],
+        epk_b: &[u8; 32],
+        base_step: u64,
+    ) -> Self {
+        let mut ikm = Zeroizing::new([0u8; 96]);
+        ikm[..32].copy_from_slice(shared);
+        ikm[32..64].copy_from_slice(epk_a);
+        ikm[64..].copy_from_slice(epk_b);
+        let (prk, _) = Hkdf::<Sha256>::extract(Some(self.rekey_root.as_ref()), ikm.as_ref());
+        let mut s = Zeroizing::new([0u8; 32]);
+        s.copy_from_slice(&prk);
+        Self::from_secret(&s, base_step)
+    }
+
+    /// Bu zincirin başladığı adım.
+    pub fn base(&self) -> u64 {
+        self.base
     }
 
     pub fn step(&self) -> u64 {
@@ -124,7 +170,7 @@ impl KeyChain {
                 requested: step,
             });
         }
-        if step >= MAX_SESSION_STEPS {
+        if step - self.base >= MAX_SESSION_STEPS {
             return Err(KeyChainError::SessionExpired);
         }
         if step - current > MAX_STEP_JUMP {
@@ -294,6 +340,47 @@ mod tests {
             Err(KeyChainError::SessionExpired)
         );
         assert_eq!(c.step(), 3);
+    }
+
+    /// Anahtar yenileme türetmesi — Python ile bağımsız hesaplandı.
+    #[test]
+    fn rekey_test_vectors() {
+        let chain = KeyChain::new(&vector_secret());
+        assert_eq!(
+            chain.rekey_root.as_ref(),
+            &hex("884e93411c6da87d4a1d7adba26e5d05326e88843265573b55aa94f61f903013")
+        );
+        let next = chain.rekeyed(&seq(0x60), &seq(0x70), &seq(0x80), 100);
+        assert_eq!((next.base(), next.step()), (100, 100));
+        let k = next.keys();
+        assert_eq!(k.step(), 100);
+        assert_eq!(
+            k.send_key(PeerIndex::A),
+            &hex("178124c4099ff3931f4ce74e8dec617822428305b9518e3b91cd4121472ab5fa")
+        );
+        assert_eq!(
+            next.rekey_root.as_ref(),
+            &hex("52919aa88af028bc606b80eaaeb2854839c00226e5d662961d305445246a1739")
+        );
+    }
+
+    #[test]
+    fn rekeyed_chain_limits_are_relative_to_base() {
+        let chain = KeyChain::new(&SessionSecret::from_bytes([1; 32]));
+        let mut next = chain.rekeyed(&[2; 32], &[3; 32], &[4; 32], MAX_SESSION_STEPS - 10);
+        // Eski zincir için sınır olan adım, yeni zincirde sorun değil.
+        next.advance_to(MAX_SESSION_STEPS + 5).unwrap();
+        assert!(matches!(
+            next.advance_to(5),
+            Err(KeyChainError::Backwards { .. })
+        ));
+        // Farklı DH → farklı anahtarlar.
+        let other = chain.rekeyed(&[9; 32], &[3; 32], &[4; 32], MAX_SESSION_STEPS - 10);
+        let a = chain.rekeyed(&[2; 32], &[3; 32], &[4; 32], MAX_SESSION_STEPS - 10);
+        assert_ne!(
+            a.keys().send_key(PeerIndex::A),
+            other.keys().send_key(PeerIndex::A)
+        );
     }
 
     #[test]

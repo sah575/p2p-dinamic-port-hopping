@@ -10,6 +10,9 @@
 //! | 0x10 | `CONFIG_PROPOSE` — çalışırken config değişikliği önerisi |
 //! | 0x11 | `CONFIG_ACCEPT` — öneriye cevap |
 //! | 0x20 | `EMERGENCY` — acil durum seviyesi ve yeni adaylar |
+//! | 0x30 | `REKEY_INIT` — anahtar yenileme: kimlik, etkin adım, geçici açık anahtar |
+//! | 0x31 | `REKEY_ACK` — kabul ve karşının geçici açık anahtarı |
+//! | 0x32 | `REKEY_CANCEL` — yenileme iptali |
 //!
 //! Bilinen bir tipin bozuk gelmesi protokol hatasıdır. Bilinmeyen tip ise
 //! [`ControlError::UnknownType`] döner; alıcı bunu yok sayar (ileriye uyumluluk).
@@ -33,6 +36,9 @@ mod kind {
     pub const CONFIG_PROPOSE: u8 = 0x10;
     pub const CONFIG_ACCEPT: u8 = 0x11;
     pub const EMERGENCY: u8 = 0x20;
+    pub const REKEY_INIT: u8 = 0x30;
+    pub const REKEY_ACK: u8 = 0x31;
+    pub const REKEY_CANCEL: u8 = 0x32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -164,6 +170,18 @@ pub enum ControlMsg {
         level: u8,
         candidates: Vec<Candidate>,
     },
+    RekeyInit {
+        id: u32,
+        effective_step: u64,
+        epk: [u8; 32],
+    },
+    RekeyAck {
+        id: u32,
+        epk: [u8; 32],
+    },
+    RekeyCancel {
+        id: u32,
+    },
 }
 
 fn write_candidates(w: &mut Writer, cands: &[Candidate]) -> Result<(), ControlError> {
@@ -264,6 +282,22 @@ impl ControlMsg {
                 w.u8(kind::EMERGENCY).u64(*step).u8(*level);
                 write_candidates(&mut w, candidates)?;
             }
+            ControlMsg::RekeyInit {
+                id,
+                effective_step,
+                epk,
+            } => {
+                w.u8(kind::REKEY_INIT)
+                    .u32(*id)
+                    .u64(*effective_step)
+                    .bytes(epk);
+            }
+            ControlMsg::RekeyAck { id, epk } => {
+                w.u8(kind::REKEY_ACK).u32(*id).bytes(epk);
+            }
+            ControlMsg::RekeyCancel { id } => {
+                w.u8(kind::REKEY_CANCEL).u32(*id);
+            }
         }
         Ok(w.finish())
     }
@@ -338,6 +372,16 @@ impl ControlMsg {
                     candidates: read_candidates(&mut r)?,
                 }
             }
+            kind::REKEY_INIT => ControlMsg::RekeyInit {
+                id: r.u32()?,
+                effective_step: r.u64()?,
+                epk: r.array()?,
+            },
+            kind::REKEY_ACK => ControlMsg::RekeyAck {
+                id: r.u32()?,
+                epk: r.array()?,
+            },
+            kind::REKEY_CANCEL => ControlMsg::RekeyCancel { id: r.u32()? },
             other => return Err(ControlError::UnknownType(other)),
         };
         r.finish()?;
@@ -412,6 +456,16 @@ mod tests {
                 level: 2,
                 candidates: cands(),
             },
+            ControlMsg::RekeyInit {
+                id: 4,
+                effective_step: 99,
+                epk: [7; 32],
+            },
+            ControlMsg::RekeyAck {
+                id: 4,
+                epk: [8; 32],
+            },
+            ControlMsg::RekeyCancel { id: 4 },
         ]
     }
 

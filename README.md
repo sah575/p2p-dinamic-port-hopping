@@ -78,7 +78,7 @@ Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
 
 **Acil durum denemesi:** Bir port engellendiğinde iki taraf koordineli olarak yedek (acil) porta geçer. Root gerektirmeden denemek için bir tarafta `HOP_DEBUG_BLOCK_STEPS=3,4 ./target/release/hop listen` çalıştırın: 3. ve 4. adımların ana yoluna gelen paketler düşürülür, logda `⚠ acil durum` satırları görünür ve mesajlar kaybolmaz.
 
-Sohbette `/status` anlık port/adım/ağ bilgisini gösterir. `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` ayarları iki tarafta birlikte değiştirir (karşı taraf kabul eder, 3 adım sonra yürürlüğe girer). `/help` tüm komutları listeler, `/quit` çıkış yapar. `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
+Sohbette `/status` anlık port/adım/ağ bilgisini gösterir. `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` ayarları iki tarafta birlikte değiştirir (karşı taraf kabul eder, 3 adım sonra yürürlüğe girer). `/help` tüm komutları listeler, `/quit` çıkış yapar. Oturum anahtarları 30 dakikada bir kesintisiz yenilenir (`--rekey-interval <sn>` ile değiştirilebilir). `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
 
 ## Durum
 

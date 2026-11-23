@@ -62,6 +62,11 @@ pub enum Event {
         initiated_by_us: bool,
     },
     Config(ConfigEvent),
+    /// Oturum anahtarları yenilendi.
+    Rekeyed {
+        step: u64,
+        epoch: u32,
+    },
     Closed(CloseReason),
 }
 
@@ -274,6 +279,9 @@ async fn run(
                             initiated_by_us,
                         })
                         .await;
+                }
+                Output::Rekeyed { step, epoch } => {
+                    let _ = events.send(Event::Rekeyed { step, epoch }).await;
                 }
                 Output::Config(ev) => {
                     let _ = events.send(Event::Config(ev)).await;

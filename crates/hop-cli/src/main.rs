@@ -103,6 +103,9 @@ struct SessionArgs {
     /// Taşıma modu
     #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
     mode: ModeArg,
+    /// Oturum anahtarlarını yenileme aralığı (saniye; yenilemeyi A tarafı başlatır)
+    #[arg(long, default_value_t = 1800)]
+    rekey_interval: u64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -356,7 +359,7 @@ async fn listen(store: &Store, bind: SocketAddr, args: SessionArgs) -> Result<()
                     .find(|k| k.identity == c.established.remote)
                     .map(|k| k.name.clone())
                     .unwrap_or_default();
-                return run_chat(c, name, clock).await;
+                return run_chat(c, name, clock, args).await;
             }
             Err(LanError::UnknownPeer(id)) => {
                 tracing::warn!("tanınmayan cihaz reddedildi: {id}");
@@ -379,10 +382,15 @@ async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Re
     let c = lan::connect(addr, &identity, &contact.identity, args.hello()?, &clock)
         .await
         .with_context(|| format!("{addr} ile el sıkışma başarısız"))?;
-    run_chat(c, contact.name, clock).await
+    run_chat(c, contact.name, clock, args).await
 }
 
-async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Result<()> {
+async fn run_chat(
+    c: lan::Connected,
+    peer_name: String,
+    clock: MonoClock,
+    args: SessionArgs,
+) -> Result<()> {
     let e = c.established;
     if e.params.mode == Mode::Tcp && !e.remote_caps.tcp_direct {
         bail!("TCP modu seçildi ama karşı taraf doğrudan TCP desteklemiyor");
@@ -407,6 +415,7 @@ async fn run_chat(c: lan::Connected, peer_name: String, clock: MonoClock) -> Res
     );
     // Bu istemci LAN modunda her zaman doğrudan TCP'yi destekler (caps.tcp_direct).
     session.set_tcp_allowed(e.remote_caps.tcp_direct);
+    session.set_rekey_interval(args.rekey_interval.saturating_mul(1000));
     let mut handle = driver::spawn(session, c.peer_ip, clock);
     chat_loop(&mut handle, &peer_name).await
 }
@@ -523,6 +532,7 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                                         }
                                     );
                                 }
+                                println!("  anahtar yenileme: {} kez", s.key_epoch);
                                 if s.emergency_level > 0 {
                                     println!("  ⚠ bu adımda acil yol kullanılıyor (seviye {})", s.emergency_level);
                                 }
@@ -564,6 +574,9 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                     if initiated_by_us { "sessizlik algılandı, acil porta geçildi" } else { "karşı taraf acil porta geçti, uyuldu" }
                 ),
                 Some(Event::PeerSilent(false)) => tracing::info!("{peer} tekrar ulaşılabilir"),
+                Some(Event::Rekeyed { step, epoch }) => tracing::info!(
+                    "🔑 oturum anahtarları yenilendi (adım {step}'ten itibaren, #{epoch})"
+                ),
                 Some(Event::Config(ev)) => match ev {
                     ConfigEvent::Accepted { effective_step, .. } => println!("  ✓ {peer} öneriyi kabul etti; adım {effective_step}'te geçerli"),
                     ConfigEvent::Rejected { reason, .. } => println!("  ✗ öneri uygulanmadı: {}", reject_text(reason)),

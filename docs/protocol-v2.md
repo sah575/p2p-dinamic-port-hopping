@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Durum** | Taslak 1.2 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi, SAS ile eşleştirme) |
+| **Durum** | Taslak 1.3 — Faz 1 çekirdeği: §4, §6–§13 LAN'da uygulandı (UDP + TCP + AUTO, acil durum, config değişikliği, sürekli saat düzeltmesi, SAS ile eşleştirme, anahtar yenileme) |
 | **Tarih** | 2026-11-23 |
 | **Kapsam** | Rust yeniden yazımı (masaüstü → Android → iOS), LAN + WAN |
 | **Önceki sürüm** | v1 — Python (`P2P-Dynamic-Port-Switching-py/`) |
@@ -192,7 +192,21 @@ Adım n için (chain_n'den):
   pk[n]        = HKDF-Expand(chain_n, "hop/v2 ports", 32)     → port, rol, protokol PRF anahtarı
 ```
 - `chain_n` ve türevleri, adım `n` bittikten ve tolerans süresi `G` geçtikten sonra **bellekten silinir**. Böylece o an ele geçirilen bir cihaz durumu, geçmiş adımların trafiğini çözemez (oturum içi forward secrecy).
-- Oturum en fazla **1 saat** ya da **2^20 adım** sürer; sonra yeni bir Noise el sıkışmasıyla yeni oturum açılır (yeni geçici DH → ele geçirme sonrası güvenlik).
+- **Anahtar yenileme (DH ratchet, uygulandı):** Bir anahtar zinciri en fazla **2^20 adım** kullanılabilir. Ayrıca varsayılan olarak **30 dakikada bir**, oturum kapanmadan, mevcut şifreli ve doğrulanmış kontrol kanalı içinde taze bir X25519 değişimiyle yenilenir. Yeni bir Noise el sıkışmasına gerek yoktur.
+  ```
+  R      = HKDF-Expand(S, "hop/v2 rekey root", 32)            (her zincirle birlikte tutulur)
+  S'     = HKDF-Extract(salt = R, IKM = DH(e_A, e_B) ‖ epk_A ‖ epk_B)
+  zincir' = S'den yeni zincir, adım indeksi = adım − etkin_adım
+  R'     = HKDF-Expand(S', "hop/v2 rekey root", 32)
+  ```
+  - `R`, yeni sırrı eski oturuma bağlar: kimlik doğrulaması korunur, araya girilemez. Taze DH ise **ele geçirme sonrası güvenlik** sağlar: bir anda anahtarları çalınan cihazın sonraki trafiği yeniden korunur.
+  - **Akış:**
+    1. A `REKEY_INIT { id, etkin = n+4, epk_A }` gönderir.
+    2. B, etkin adım henüz hazırlanmamışsa yeni zinciri hesaplar ve `REKEY_ACK { id, epk_B }` döner.
+    3. İki taraf etkin adımı hazırlarken, portları ve anahtarları hesaplamadan önce yeni zincire geçer.
+  - **İptal:** A, `etkin − 1` adımını hazırlarken hâlâ ACK almadıysa `REKEY_CANCEL { id }` gönderir ve 60 sn sonra yeniden dener. B iptali kendi geçişinden en az bir adım süresi önce alır; bu yüzden tek yönlü kopukluk ayrışma yaratmaz. İki yön birden bir adım süresinden uzun kopuksa ayrışma mümkündür; o zaman oturum zaten kullanılamaz durumdadır ve boşta kalma süresiyle kapanır.
+  - Karşının geçici anahtarı düşük dereceli bir nokta ise (katkısız DH) yenileme yapılmaz.
+  - Testte: `--rekey-interval <sn>`.
 
 ### 6.4 LAN modu (sunucusuz)
 Rendezvous yoksa dinleyen taraf bir **TCP keşif portunda** (varsayılan 55000) bekler. Bu bağlantı üzerinden yalnızca şunlar geçer (her biri `u16 uzunluk ‖ veri`):
@@ -281,6 +295,9 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 | 0x10 | CONFIG_PROPOSE | `config_id u32`, `effective_step u64`, `bayraklar u8` (bit0 mod, bit1 port aralığı; en az biri), [`mode u8`], [`port_min u16`, `port_max u16`] |
 | 0x11 | CONFIG_ACCEPT | `config_id u32`, `kabul u8` (0/1), `sebep u8` |
 | 0x20 | EMERGENCY | `step u64`, `seviye u8` (1–3), `n u8`, `aday × n` |
+| 0x30 | REKEY_INIT | `id u32`, `effective_step u64`, `epk [32]` (X25519 geçici açık anahtar) |
+| 0x31 | REKEY_ACK | `id u32`, `epk [32]` |
+| 0x32 | REKEY_CANCEL | `id u32` |
 
 - Bilinen bir tipin bozuk gelmesi **protokol hatasıdır** ve oturumu kapatır. **Bilinmeyen tip yok sayılır** (ileriye uyumluluk).
 - Her adım geçişinde taraflar biten adımın `PATH_STATS`'ını gönderir: RTT ARQ'nun SRTT'si, kayıp `yeniden gönderilen / ilk kez gönderilen` (binde).
@@ -474,7 +491,7 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 | Replay koruması | ✅ Adım başı anahtar + 128 bitlik pencere |
 | MITM direnci | ✅ Eşleştirmede doğrulanmış kimlik + Noise IK/XX |
 | Forward secrecy | ✅ Noise ephemeral DH + adım anahtar zinciri silme |
-| Ele geçirme sonrası güvenlik | ⚠️ Saatlik yeniden el sıkışma ile sınırlı |
+| Ele geçirme sonrası güvenlik | ✅ 30 dakikada bir DH ratchet ile anahtar yenileme |
 | Port tahmin edilemezliği (yol dışı saldırgana karşı) | ✅ Oturum anahtarından türeyen PRF |
 | Port tahmin edilemezliği (yol üstü saldırgana karşı) | ❌ Aktif port trafikte görünür |
 | Hop'lar arası bağlanamazlık | ❌ IP adresleri aynı kalır; zamanlama ilişkilendirilebilir |

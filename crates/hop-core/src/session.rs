@@ -35,6 +35,12 @@
 //! (ideali 0). Fark EWMA ile yumuşatılır. Salınımı önlemek için düzeltmeyi yalnızca B
 //! tarafı yapar: epoch'unu her ölçümde en fazla ±50 ms kaydırarak A'ya yaklaşır.
 //!
+//! **Anahtar yenileme** (§6.3, DH ratchet): A her `rekey_interval`'da (varsayılan 30 dk)
+//! `REKEY_INIT { etkin adım = n+4, geçici açık anahtar }` gönderir. B yeni zinciri
+//! hesaplar ve `REKEY_ACK` ile kendi geçici anahtarını yollar. İki taraf etkin adımı
+//! hazırlarken yeni zincire geçer. A, `etkin−1` adımını hazırlarken hâlâ ACK almadıysa
+//! `REKEY_CANCEL` gönderir; B iptali, kendi geçişinden en az bir adım önce alır.
+//!
 //! Karşı tarafın o adımdaki gerçek adresi doğrulanmış paketlerin kaynağından öğrenilir
 //! (peer-reflexive, §10.2); bu sayede bind yedeği (`attempt` 1..3) de çalışır.
 
@@ -50,6 +56,8 @@ use crate::frame::{Frame, ACK_LEN};
 use crate::keys::{KeyChain, SessionSecret, StepKeys};
 use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
 use crate::schedule::{emergency_port, leader, port, proto_roll, PeerIndex};
+use crate::wire::random_bytes;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
 /// Sohbet mesajları için kanal (§8.2).
 pub const CHANNEL_CHAT: u8 = 1;
@@ -67,6 +75,14 @@ const MIN_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_LAN_EMERGENCY_LEVEL: u8 = 2;
 /// Acil durumda PROBE gönderme aralığı.
 const PROBE_INTERVAL_MS: u64 = 200;
+/// Anahtar yenileme varsayılan aralığı (§6.3: oturum anahtarı en fazla 1 saat).
+pub const DEFAULT_REKEY_INTERVAL_MS: u64 = 30 * 60 * 1000;
+/// Yenileme bu kadar adım sonra yürürlüğe girer.
+pub const REKEY_LEAD_STEPS: u64 = 4;
+/// Başarısız yenilemeden sonra yeniden deneme beklemesi.
+const REKEY_RETRY_MS: u64 = 60_000;
+/// Zincir adım sınırına bu kadar kala zaman beklenmeden yenilenir.
+const REKEY_STEP_MARGIN: u64 = 1_000;
 /// Saat düzeltmesi: tek seferde en fazla kaydırma (§7).
 pub const CLOCK_MAX_SLEW_MS: i64 = 50;
 /// Bu kadar küçük farklar düzeltilmez (ölçüm gürültüsü).
@@ -163,8 +179,27 @@ pub enum Output {
     Closed(CloseReason),
     /// Çalışırken config değişikliğiyle ilgili olay (§13).
     Config(ConfigEvent),
+    /// Oturum anahtarları yenilendi; `step`'ten itibaren yeni zincir (`epoch`: kaçıncı).
+    Rekeyed { step: u64, epoch: u32 },
     /// Oturumun kendisinin işlemediği bir kontrol mesajı (§8.2 kanal 0).
     Control(ControlMsg),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RekeyRole {
+    Initiator,
+    Acceptor,
+}
+
+/// Devam eden anahtar yenilemesi.
+struct PendingRekey {
+    id: u32,
+    effective_step: u64,
+    role: RekeyRole,
+    secret: StaticSecret,
+    epk: [u8; 32],
+    /// Hesaplandıysa yeni zincir (B: INIT'te, A: ACK'te).
+    new_chain: Option<KeyChain>,
 }
 
 /// Config değişikliği olayları.
@@ -307,6 +342,8 @@ pub struct Status {
     pub port_range: crate::schedule::PortRange,
     /// Bekleyen config değişikliğinin etkin adımı.
     pub pending_config_step: Option<u64>,
+    /// Bu oturumda yapılan anahtar yenileme sayısı.
+    pub key_epoch: u32,
 }
 
 /// Bir acil durum yolu.
@@ -441,6 +478,11 @@ pub struct Session {
     /// Geç gelen kabul: bir sonraki hazırlanan adımda uygulanacak.
     late_config: Option<PendingConfig>,
     config_counter: u32,
+    rekey: Option<PendingRekey>,
+    rekey_interval_ms: u64,
+    last_rekey_ms: u64,
+    rekey_counter: u32,
+    key_epoch: u32,
     last_recv_ms: u64,
     silent: bool,
     closed: bool,
@@ -494,6 +536,11 @@ impl Session {
             abandoned_config: None,
             late_config: None,
             config_counter: 0,
+            rekey: None,
+            rekey_interval_ms: DEFAULT_REKEY_INTERVAL_MS,
+            last_rekey_ms: now_ms,
+            rekey_counter: 0,
+            key_epoch: 0,
             last_recv_ms: now_ms,
             silent: false,
             closed: false,
@@ -509,6 +556,147 @@ impl Session {
     /// `tcp_direct` yetenekleri). Sadece AUTO modunu etkiler.
     pub fn set_tcp_allowed(&mut self, allowed: bool) {
         self.tcp_allowed = allowed;
+    }
+
+    /// Anahtar yenileme aralığını ayarlar (yalnızca A tarafında etkili; A başlatır).
+    pub fn set_rekey_interval(&mut self, interval_ms: u64) {
+        self.rekey_interval_ms = interval_ms.max(1_000);
+    }
+
+    fn send_ctrl(&mut self, msg: ControlMsg) {
+        if let Ok(bytes) = msg.encode() {
+            let _ = self.arq_tx.send_message(CHANNEL_CONTROL, &bytes);
+        }
+    }
+
+    fn new_ephemeral() -> (StaticSecret, [u8; 32]) {
+        let secret = StaticSecret::from(random_bytes::<32>());
+        let epk = X25519Public::from(&secret).to_bytes();
+        (secret, epk)
+    }
+
+    /// Ortak sır; karşının anahtarı düşük dereceli bir noktaysa (`None`) reddedilir.
+    fn dh(secret: &StaticSecret, peer_epk: &[u8; 32]) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        let shared = secret.diffie_hellman(&X25519Public::from(*peer_epk));
+        shared
+            .was_contributory()
+            .then(|| zeroize::Zeroizing::new(*shared.as_bytes()))
+    }
+
+    /// A: süre dolduysa (ya da zincir adım sınırına yaklaştıysa) yenileme başlatır.
+    fn maybe_start_rekey(&mut self, now_ms: u64) {
+        if self.local != PeerIndex::A || self.rekey.is_some() || !self.can_send() {
+            return;
+        }
+        let near_limit = self.chain.step() - self.chain.base()
+            >= crate::keys::MAX_SESSION_STEPS - REKEY_STEP_MARGIN;
+        if !near_limit && now_ms.saturating_sub(self.last_rekey_ms) < self.rekey_interval_ms {
+            return;
+        }
+        self.rekey_counter += 1;
+        let id = self.rekey_counter;
+        let effective_step = self.current.step + REKEY_LEAD_STEPS;
+        let (secret, epk) = Self::new_ephemeral();
+        self.send_ctrl(ControlMsg::RekeyInit {
+            id,
+            effective_step,
+            epk,
+        });
+        self.rekey = Some(PendingRekey {
+            id,
+            effective_step,
+            role: RekeyRole::Initiator,
+            secret,
+            epk,
+            new_chain: None,
+        });
+    }
+
+    /// B: A'nın yenileme isteği.
+    fn on_rekey_init(&mut self, id: u32, effective_step: u64, epk_a: [u8; 32]) {
+        if self.local != PeerIndex::B || self.rekey.is_some() {
+            return;
+        }
+        // Etkin adım henüz hazırlanmamış olmalı; değilse yanıt verme (A iptal eder).
+        let prepared = self.next.as_ref().map_or(self.current.step, |n| n.step);
+        if effective_step <= prepared {
+            return;
+        }
+        let (secret, epk_b) = Self::new_ephemeral();
+        let Some(shared) = Self::dh(&secret, &epk_a) else {
+            return;
+        };
+        let new_chain = self.chain.rekeyed(&shared, &epk_a, &epk_b, effective_step);
+        self.rekey = Some(PendingRekey {
+            id,
+            effective_step,
+            role: RekeyRole::Acceptor,
+            secret,
+            epk: epk_b,
+            new_chain: Some(new_chain),
+        });
+        self.send_ctrl(ControlMsg::RekeyAck { id, epk: epk_b });
+    }
+
+    /// A: B'nin kabulü.
+    fn on_rekey_ack(&mut self, id: u32, epk_b: [u8; 32]) {
+        let Some(r) = self.rekey.as_ref() else {
+            return;
+        };
+        if r.role != RekeyRole::Initiator || r.id != id || r.new_chain.is_some() {
+            return;
+        }
+        let Some(shared) = Self::dh(&r.secret, &epk_b) else {
+            return;
+        };
+        let new_chain = self
+            .chain
+            .rekeyed(&shared, &r.epk, &epk_b, r.effective_step);
+        if let Some(r) = self.rekey.as_mut() {
+            r.new_chain = Some(new_chain);
+        }
+    }
+
+    /// B: A yenilemeyi iptal etti.
+    fn on_rekey_cancel(&mut self, id: u32) {
+        if self
+            .rekey
+            .as_ref()
+            .is_some_and(|r| r.role == RekeyRole::Acceptor && r.id == id)
+        {
+            self.rekey = None;
+        }
+    }
+
+    /// `step` hazırlanırken: yeni zincire geçiş ya da (A) zamanında kabul gelmediyse iptal.
+    fn apply_rekey_for(&mut self, step: u64, now_ms: u64) {
+        let Some(r) = self.rekey.as_ref() else {
+            return;
+        };
+        if r.role == RekeyRole::Initiator && r.new_chain.is_none() && step + 1 >= r.effective_step {
+            // B'nin geçişinden en az bir adım önce iptal (§6.3).
+            let id = r.id;
+            self.rekey = None;
+            self.send_ctrl(ControlMsg::RekeyCancel { id });
+            self.last_rekey_ms = now_ms
+                .saturating_sub(self.rekey_interval_ms)
+                .saturating_add(REKEY_RETRY_MS);
+            return;
+        }
+        if step >= r.effective_step && r.new_chain.is_some() {
+            let Some(r) = self.rekey.take() else {
+                return;
+            };
+            if let Some(chain) = r.new_chain {
+                self.chain = chain;
+                self.key_epoch += 1;
+                self.last_rekey_ms = now_ms;
+                self.outputs.push_back(Output::Rekeyed {
+                    step,
+                    epoch: self.key_epoch,
+                });
+            }
+        }
     }
 
     /// Saat düzeltmesini açar/kapatır (varsayılan açık).
@@ -1009,6 +1197,13 @@ impl Session {
                     accepted,
                     reason,
                 }) => self.on_config_accept(config_id, accepted, reason),
+                Ok(ControlMsg::RekeyInit {
+                    id,
+                    effective_step,
+                    epk,
+                }) => self.on_rekey_init(id, effective_step, epk),
+                Ok(ControlMsg::RekeyAck { id, epk }) => self.on_rekey_ack(id, epk),
+                Ok(ControlMsg::RekeyCancel { id }) => self.on_rekey_cancel(id),
                 Ok(other) => self.outputs.push_back(Output::Control(other)),
                 // İleriye uyumluluk: bilinmeyen kontrol mesajı yok sayılır.
                 Err(ControlError::UnknownType(_)) => {}
@@ -1071,6 +1266,7 @@ impl Session {
             }
             self.escalate_emergency(now_ms);
         }
+        self.maybe_start_rekey(now_ms);
         // Acil durumda düzenli PROBE.
         if self.current.probing && now_ms >= self.current.next_probe_ms {
             self.current.next_probe_ms = now_ms + PROBE_INTERVAL_MS;
@@ -1135,6 +1331,8 @@ impl Session {
             self.outputs.push_back(Output::CloseSocket { step: n.step });
         }
         self.negotiation = None;
+        // Anahtar yenileme: etkin adımdan itibaren yeni zincir (zincir ilerletilmeden önce).
+        self.apply_rekey_for(step, now_ms);
         if self.chain.advance_to(step).is_err() {
             self.close_with(CloseReason::Expired);
             return false;
@@ -1430,6 +1628,7 @@ impl Session {
             mode: self.params.mode,
             port_range: self.params.port_range,
             pending_config_step: self.pending_config.map(|p| p.effective_step),
+            key_epoch: self.key_epoch,
         }
     }
 }
@@ -1468,6 +1667,8 @@ mod tests {
         /// (A mı, adım, seviye, biz mi başlattık)
         emergencies: Vec<(bool, u64, u8, bool)>,
         configs: Vec<(bool, ConfigEvent)>,
+        /// (A mı, adım, epoch)
+        rekeys: Vec<(bool, u64, u32)>,
         /// B'den A'ya giden her şey düşer.
         drop_to_a: bool,
         /// B'nin saati: gerçek zaman + kayma + ppm hızında sapma.
@@ -1516,6 +1717,7 @@ mod tests {
                 blocked: Vec::new(),
                 emergencies: Vec::new(),
                 configs: Vec::new(),
+                rekeys: Vec::new(),
                 drop_to_a: false,
                 b_offset: 0,
                 b_ppm: 0,
@@ -1585,6 +1787,7 @@ mod tests {
                         Output::Closed(r) => self.closed.push((is_a, r)),
                         Output::Control(m) => self.controls.push((is_a, m)),
                         Output::Config(e) => self.configs.push((is_a, e)),
+                        Output::Rekeyed { step, epoch } => self.rekeys.push((is_a, step, epoch)),
                     }
                 }
             }
@@ -2404,6 +2607,108 @@ mod tests {
         let mut a = Session::new(&secret, PeerIndex::A, params(), B_IP, 500, 0);
         a.on_clock_sample(0, 110, 110, 20);
         assert_eq!((a.epoch_ms, a.clock_offset_ms), (500, Some(100)));
+    }
+
+    fn rekeys_of(n: &Net, a: bool) -> Vec<(u64, u32)> {
+        n.rekeys
+            .iter()
+            .filter(|r| r.0 == a)
+            .map(|r| (r.1, r.2))
+            .collect()
+    }
+
+    /// Kısa aralıkla sürekli yenileme: iki taraf aynı adımda yeni zincire geçer,
+    /// trafik ve port değişimi kesintisiz sürer.
+    #[test]
+    fn periodic_rekey_keeps_session_alive() {
+        let mut n = Net::new();
+        n.a.set_rekey_interval(5_000);
+        for i in 0..18u64 {
+            n.run_until(1_000 + i * 2_000);
+            n.a.send_message(CHANNEL_CHAT, format!("a{i}").as_bytes(), n.now)
+                .unwrap();
+            n.b.send_message(CHANNEL_CHAT, format!("b{i}").as_bytes(), n.now)
+                .unwrap();
+            n.pump();
+        }
+        n.run_until(38_000);
+        let (a, b) = (rekeys_of(&n, true), rekeys_of(&n, false));
+        // Aralık son yenilemeden sayılır + 4 adım öncelik → ~10 sn'de bir.
+        assert!(a.len() >= 3, "{a:?}");
+        assert_eq!(a, b, "iki taraf aynı adımda aynı epoch'a geçmeli");
+        assert_eq!(n.a.status(n.now).key_epoch, n.b.status(n.now).key_epoch);
+        assert_eq!(n.b_msgs.len(), 18);
+        assert_eq!(n.a_msgs.len(), 18);
+        assert!(n.emergencies.is_empty(), "{:?}", n.emergencies);
+        assert!(n.closed.is_empty());
+    }
+
+    /// B'nin kabulü A'ya ulaşmazsa A, B'nin geçişinden önce iptal eder: ayrışma olmaz.
+    /// Bağlantı düzelince yenileme yeniden denenir ve başarılır.
+    #[test]
+    fn rekey_cancelled_when_ack_lost_then_retried() {
+        let mut n = Net::new();
+        n.a.set_rekey_interval(5_000);
+        // A ~5000 ms'de başlatır; B → A yönünü o andan A'nın iptal anına kadar kes.
+        n.run_until(4_900);
+        n.drop_to_a = true;
+        n.run_until(14_000);
+        n.drop_to_a = false;
+        assert!(rekeys_of(&n, true).is_empty() && rekeys_of(&n, false).is_empty());
+        assert_eq!(
+            n.b.status(n.now).key_epoch,
+            0,
+            "B iptali almalı ve geçmemeli"
+        );
+        // Yeniden deneme (60 sn) sonrası başarılı.
+        n.run_until(80_000);
+        let (a, b) = (rekeys_of(&n, true), rekeys_of(&n, false));
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+        n.a.send_message(CHANNEL_CHAT, b"yeni anahtarlar", n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(80_500);
+        assert!(n.b_msgs.contains(&b"yeni anahtarlar".to_vec()));
+        assert!(n.closed.is_empty());
+    }
+
+    /// Yenilemeden sonra eski adımların anahtarlarıyla yeni adımın paketi açılamaz.
+    #[test]
+    fn rekeyed_steps_use_fresh_keys() {
+        let secret = SessionSecret::from_bytes([42; 32]);
+        let old = KeyChain::new(&secret);
+        let mut a = Net::new();
+        a.a.set_rekey_interval(3_000);
+        a.run_until(20_000);
+        let (step, _) = *rekeys_of(&a, true).first().expect("yenileme olmadı");
+        // Aynı adım için eski zincirin anahtarları ile oturumun anahtarları farklı.
+        let mut old_at = old;
+        old_at.advance_to(step).unwrap();
+        let st = a.a.status(a.now);
+        assert!(st.key_epoch >= 1);
+        let mut probe = Sealer::new(&old_at.keys(), PeerIndex::A);
+        let pkt = probe.seal(&[Frame::Ping { id: 1, t_send: 0 }]).unwrap();
+        let cur = a.a.status(a.now).step;
+        // Son alımdan sonraki bir anda enjekte et: kabul edilseydi "son paket" 0 ms olurdu.
+        let later = a.now + 7;
+        a.b.handle_packet(PathId::main(cur), from_a(), &pkt, later);
+        assert!(
+            a.b.status(later).last_recv_ago_ms >= 7,
+            "eski anahtarlı paket kabul edildi"
+        );
+        // Kontrol: oturumun bu adımdaki kendi şifreleyicisiyle mühürlenen paket kabul edilir.
+        let ok =
+            a.a.current
+                .sealer
+                .seal(&[Frame::Ping { id: 2, t_send: 0 }])
+                .unwrap();
+        a.b.handle_packet(PathId::main(cur), from_a(), &ok, later);
+        assert_eq!(a.b.status(later).last_recv_ago_ms, 0);
+    }
+
+    fn from_a() -> SocketAddr {
+        SocketAddr::new(A_IP, 1)
     }
 
     #[test]
