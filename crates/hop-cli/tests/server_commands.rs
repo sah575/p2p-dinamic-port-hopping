@@ -182,6 +182,14 @@ async fn register_find_befriend_verify_and_chat_through_server() {
         .contains("@alice"));
     ok(&b, &["register", "bob", "--invite", &inv_b]).await;
 
+    // Kayıtlı hesap davetsiz `register` ile nickname değiştirir (kapalı sunucuda da).
+    let rn = ok(&b, &["register", "robert"]).await;
+    assert!(rn.contains("@robert"), "{rn}");
+    // Eski ad 30 gün başkasına verilmez ama sahibi geri alabilir.
+    let (success, text) = run(&a, &["register", "bob"]).await;
+    assert!(!success && text.contains("alınmış"), "{text}");
+    ok(&b, &["register", "bob"]).await;
+
     // Arama ve istek.
     let found = ok(&a, &["find", "bob"]).await;
     assert!(

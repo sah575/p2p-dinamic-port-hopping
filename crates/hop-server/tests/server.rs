@@ -193,6 +193,37 @@ async fn auth_register_with_invite_and_reconnect() {
 }
 
 #[tokio::test]
+async fn registered_account_is_told_so_even_without_invite() {
+    let ts = start(Options::default()).await; // kapalı sunucu
+    let alice = Identity::generate(1);
+    ts.server
+        .db
+        .register(
+            &alice.peer_id().to_string(),
+            &alice.public().encode(),
+            None,
+            None,
+            now(),
+        )
+        .unwrap()
+        .unwrap();
+    let (mut ws, _) = login(&ts, &alice).await;
+    send(
+        &mut ws,
+        3,
+        ClientMsg::Register {
+            invite: None,
+            nickname: Some("ali".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        error_code(recv(&mut ws).await),
+        ErrorCode::AlreadyRegistered
+    );
+}
+
+#[tokio::test]
 async fn open_registration_needs_no_invite() {
     let ts = start(Options {
         open_registration: true,

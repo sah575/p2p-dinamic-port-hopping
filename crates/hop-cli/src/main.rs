@@ -149,6 +149,11 @@ enum Cmd {
     Reject { who: String },
     /// Arkadaş listesi ve çevrimiçi durumu
     Friends,
+    /// Tanılama: sunucudan kısa ömürlü TURN kimlik bilgisi alır
+    Turn {
+        #[arg(long)]
+        show_password: bool,
+    },
     /// Sunucuya bağlı bekler; arkadaşlardan gelen bağlantıyı kabul eder
     Online {
         #[command(flatten)]
@@ -407,6 +412,7 @@ async fn main() -> Result<()> {
         Cmd::Accept { who } => remote::respond(&store, &who, true).await?,
         Cmd::Reject { who } => remote::respond(&store, &who, false).await?,
         Cmd::Friends => remote::friends(&store).await?,
+        Cmd::Turn { show_password } => remote::turn(&store, show_password).await?,
         Cmd::Online { session } => {
             let clock = MonoClock::new();
             let (c, name) = remote::online(&store, session.hello()?, &clock).await?;

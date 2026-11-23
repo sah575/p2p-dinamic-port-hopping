@@ -395,6 +395,15 @@ impl Conn {
             }
             (
                 State::Authenticated {
+                    registered: true, ..
+                },
+                ClientMsg::Register { .. },
+            ) => {
+                // Hesap varken davet kodu sorulmaz: doğru cevap "zaten var"dır.
+                reply(error(ErrorCode::AlreadyRegistered, "hesap zaten var"))
+            }
+            (
+                State::Authenticated {
                     peer_id, identity, ..
                 },
                 ClientMsg::Register { invite, nickname },

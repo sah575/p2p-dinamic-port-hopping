@@ -111,6 +111,17 @@ fn mark(c: &Contact) -> &'static str {
 
 pub async fn register(store: &Store, nickname: &str, invite: Option<&str>) -> Result<()> {
     let r = connect(store).await?;
+    // Hesap zaten varsa (sunucu bağlanırken söyler) yalnızca nickname değiştirilir.
+    if let hop_net::signaling::ConnState::Connected {
+        registered: true, ..
+    } = r.sig.state()
+    {
+        let res = r.sig.set_nickname(nickname).await;
+        r.close().await;
+        let n = res.map_err(|e| anyhow::anyhow!("nickname ayarlanamadı: {e}"))?;
+        println!("Hesap zaten vardı; nickname @{n} olarak ayarlandı.");
+        return Ok(());
+    }
     let result = r.sig.register(invite, Some(nickname)).await;
     let out = match result {
         Ok(n) => {
@@ -275,6 +286,32 @@ pub async fn respond(store: &Store, who: &str, accept: bool) -> Result<()> {
     .await;
     r.close().await;
     out
+}
+
+/// Tanılama: sunucudan kısa ömürlü TURN kimlik bilgisi alır.
+pub async fn turn(store: &Store, show_password: bool) -> Result<()> {
+    let r = connect(store).await?;
+    let res = r.sig.turn_credentials().await;
+    r.close().await;
+    let c = match res {
+        Ok(c) => c,
+        Err(e) if e.code() == Some(ErrorCode::NotFriends) => {
+            bail!("TURN kimlik bilgisi için en az bir arkadaş gerekli")
+        }
+        Err(e) if e.code() == Some(ErrorCode::Unavailable) => bail!("bu sunucuda TURN yok"),
+        Err(e) => return Err(e.into()),
+    };
+    for u in &c.urls {
+        println!("adres:      {u}");
+    }
+    println!("kullanıcı:  {}", c.username);
+    if show_password {
+        println!("şifre:      {}", c.password);
+    } else {
+        println!("şifre:      (gizli; göstermek için --show-password)");
+    }
+    println!("geçerlilik: {} sn", c.ttl.as_secs());
+    Ok(())
 }
 
 pub async fn friends(store: &Store) -> Result<()> {
