@@ -134,15 +134,15 @@ async fn main() -> Result<()> {
             let d = ServerDir::new(dir);
             let (cert, key) = d.load_cert()?;
             let fingerprint = tls::fingerprint_pem(&cert)?;
-            let server = Arc::new(Server {
-                db: Db::open(&d.db_path())?,
+            let server = Arc::new(Server::new(
+                Db::open(&d.db_path())?,
                 fingerprint,
-                tls: TlsAcceptor::from(tls::server_config(&cert, &key)?),
-                opts: Options {
+                TlsAcceptor::from(tls::server_config(&cert, &key)?),
+                Options {
                     open_registration,
                     ..Options::default()
                 },
-            });
+            ));
             let listener = TcpListener::bind(listen)
                 .await
                 .with_context(|| format!("{listen} dinlenemedi"))?;

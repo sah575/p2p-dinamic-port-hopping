@@ -3,7 +3,8 @@
 //! Bağlantı durumları:
 //! 1. `hello { identity }` → sertifika doğrulanır → `challenge { nonce }`
 //! 2. `auth { sig }` → imza (sunucu parmak izine bağlı) doğrulanır → `welcome`
-//! 3. Kimliği doğrulanmış komutlar (`register`, `ping`, …)
+//! 3. Kimliği doğrulanmış komutlar (`register`, `lookup`, `friend_request`, …) ve diğer
+//!    bağlantılardan gelen bildirimler ([`crate::online`])
 //!
 //! Kimlik doğrulama süresi içinde bitmezse ya da başarısız olursa bağlantı kapatılır.
 
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use hop_core::identity::PublicIdentity;
-use hop_proto::msg::{ClientMsg, Envelope, ErrorCode, ServerMsg, B64};
+use hop_proto::msg::{ClientMsg, Envelope, ErrorCode, Friend, PeerInfo, ServerMsg, B64};
 use hop_proto::{auth, WS_PATH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -24,7 +25,11 @@ use tokio_tungstenite::tungstenite::Message;
 
 use hop_proto::nickname;
 
-use crate::db::{Db, RegisterError, SetNicknameError};
+use crate::db::{
+    Account, Db, FriendError, PeerEntry, RegisterError, RequestOutcome, SetNicknameError,
+};
+use crate::online::{Event, Online, OnlineGuard};
+use tokio::sync::mpsc;
 
 /// Sunucu ayarları.
 #[derive(Debug, Clone)]
@@ -40,6 +45,8 @@ pub struct Options {
     pub idle_timeout: Duration,
     /// Bağlantı başına dakikada `lookup` (nickname taramasını yavaşlatır).
     pub lookups_per_min: f64,
+    /// Bağlantı başına saatte `friend_request` (spam'e karşı).
+    pub friend_requests_per_hour: f64,
 }
 
 impl Default for Options {
@@ -51,6 +58,7 @@ impl Default for Options {
             rate_burst: 40.0,
             idle_timeout: Duration::from_secs(90),
             lookups_per_min: 30.0,
+            friend_requests_per_hour: 20.0,
         }
     }
 }
@@ -61,6 +69,19 @@ pub struct Server {
     pub fingerprint: [u8; 32],
     pub tls: TlsAcceptor,
     pub opts: Options,
+    pub online: Online,
+}
+
+impl Server {
+    pub fn new(db: Db, fingerprint: [u8; 32], tls: TlsAcceptor, opts: Options) -> Self {
+        Self {
+            db,
+            fingerprint,
+            tls,
+            opts,
+            online: Online::default(),
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -168,6 +189,17 @@ struct Conn {
     state: State,
     limiter: RateLimiter,
     lookup_limiter: RateLimiter,
+    request_limiter: RateLimiter,
+    /// Kimlik doğrulandıktan sonra: bildirim kanalı ve çevrimiçi kaydı.
+    events: Option<mpsc::Receiver<Event>>,
+    _online: Option<OnlineGuard>,
+}
+
+async fn next_event(rx: &mut Option<mpsc::Receiver<Event>>) -> Option<Event> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Bir mesajı işledikten sonra ne yapılacağı.
@@ -181,11 +213,16 @@ impl Conn {
         let limiter = RateLimiter::new(server.opts.rate_per_sec, server.opts.rate_burst);
         let per_min = server.opts.lookups_per_min;
         let lookup_limiter = RateLimiter::new(per_min / 60.0, per_min);
+        let per_hour = server.opts.friend_requests_per_hour;
+        let request_limiter = RateLimiter::new(per_hour / 3600.0, per_hour);
         Self {
             server,
             state: State::AwaitHello,
             limiter,
             lookup_limiter,
+            request_limiter,
+            events: None,
+            _online: None,
         }
     }
 
@@ -194,66 +231,112 @@ impl Conn {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let auth_deadline = tokio::time::Instant::now() + self.server.opts.auth_timeout;
+        let mut idle_deadline = auth_deadline;
         loop {
-            let timeout = if matches!(self.state, State::Authenticated { .. }) {
-                tokio::time::Instant::now() + self.server.opts.idle_timeout
+            let deadline = if self.events.is_some() {
+                idle_deadline
             } else {
                 auth_deadline
             };
-            let msg = match tokio::time::timeout_at(timeout, ws.next()).await {
-                Err(_) => {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
                     let _ =
                         send(&mut ws, None, error(ErrorCode::Unauthorized, "zaman aşımı")).await;
                     break;
                 }
-                Ok(None) => break,
-                Ok(Some(m)) => m?,
-            };
-            let text = match msg {
-                Message::Text(t) => t,
-                Message::Ping(_) | Message::Pong(_) => continue,
-                Message::Close(_) => break,
-                Message::Binary(_) | Message::Frame(_) => {
-                    send(
-                        &mut ws,
-                        None,
-                        error(ErrorCode::BadRequest, "metin mesajı bekleniyor"),
-                    )
-                    .await?;
-                    continue;
+                ev = next_event(&mut self.events) => match ev {
+                    Some(Event::Msg(m)) => send(&mut ws, None, m).await?,
+                    Some(Event::Kick) | None => {
+                        let _ = send(
+                            &mut ws,
+                            None,
+                            error(ErrorCode::SessionReplaced, "hesaba başka bir bağlantıdan girildi"),
+                        )
+                        .await;
+                        break;
+                    }
+                },
+                msg = ws.next() => {
+                    let Some(msg) = msg else { break };
+                    idle_deadline = tokio::time::Instant::now() + self.server.opts.idle_timeout;
+                    if let Next::Close = self.on_message(msg?, &mut ws).await? {
+                        break;
+                    }
                 }
-            };
-            if !self.limiter.allow() {
-                let _ = send(
-                    &mut ws,
-                    None,
-                    error(ErrorCode::RateLimited, "çok fazla mesaj"),
-                )
-                .await;
-                break;
-            }
-            let env: Envelope<ClientMsg> = match serde_json::from_str(&text) {
-                Ok(e) => e,
-                Err(_) => {
-                    send(
-                        &mut ws,
-                        None,
-                        error(ErrorCode::BadRequest, "mesaj ayrıştırılamadı"),
-                    )
-                    .await?;
-                    continue;
-                }
-            };
-            let (replies, next) = self.handle(env.body);
-            for r in replies {
-                send(&mut ws, env.id, r).await?;
-            }
-            if let Next::Close = next {
-                break;
             }
         }
         let _ = ws.close(None).await;
         Ok(())
+    }
+
+    async fn on_message<S>(
+        &mut self,
+        msg: Message,
+        ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    ) -> anyhow::Result<Next>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let text = match msg {
+            Message::Text(t) => t,
+            Message::Ping(_) | Message::Pong(_) => return Ok(Next::Continue),
+            Message::Close(_) => return Ok(Next::Close),
+            Message::Binary(_) | Message::Frame(_) => {
+                send(
+                    ws,
+                    None,
+                    error(ErrorCode::BadRequest, "metin mesajı bekleniyor"),
+                )
+                .await?;
+                return Ok(Next::Continue);
+            }
+        };
+        if !self.limiter.allow() {
+            let _ = send(ws, None, error(ErrorCode::RateLimited, "çok fazla mesaj")).await;
+            return Ok(Next::Close);
+        }
+        let env: Envelope<ClientMsg> = match serde_json::from_str(&text) {
+            Ok(e) => e,
+            Err(_) => {
+                send(
+                    ws,
+                    None,
+                    error(ErrorCode::BadRequest, "mesaj ayrıştırılamadı"),
+                )
+                .await?;
+                return Ok(Next::Continue);
+            }
+        };
+        let (replies, next) = self.handle(env.body);
+        // Kimlik yeni doğrulandıysa bildirim almak için kaydol.
+        if self.events.is_none() {
+            if let State::Authenticated { peer_id, .. } = &self.state {
+                let (guard, rx) = Online::register(&self.server, peer_id);
+                self._online = Some(guard);
+                self.events = Some(rx);
+            }
+        }
+        for r in replies {
+            send(ws, env.id, r).await?;
+        }
+        Ok(next)
+    }
+
+    /// Bu hesabın başkalarına gösterilen bilgisi.
+    fn me(&self, since: i64) -> Result<PeerInfo, crate::db::DbError> {
+        let State::Authenticated {
+            peer_id, identity, ..
+        } = &self.state
+        else {
+            unreachable!("yalnızca kimliği doğrulanmış bağlantıda çağrılır");
+        };
+        let nickname = self.server.db.account(peer_id)?.and_then(|a| a.nickname);
+        Ok(PeerInfo {
+            peer_id: peer_id.clone(),
+            nickname,
+            identity: B64(identity.encode()),
+            since,
+        })
     }
 
     fn handle(&mut self, msg: ClientMsg) -> (Vec<ServerMsg>, Next) {
@@ -362,8 +445,69 @@ impl Conn {
                 State::Authenticated {
                     registered: false, ..
                 },
-                ClientMsg::SetNickname { .. } | ClientMsg::Lookup { .. },
+                ClientMsg::SetNickname { .. }
+                | ClientMsg::Lookup { .. }
+                | ClientMsg::FriendRequest { .. }
+                | ClientMsg::Requests
+                | ClientMsg::Respond { .. }
+                | ClientMsg::Friends,
             ) => reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı")),
+            (State::Authenticated { peer_id, .. }, ClientMsg::FriendRequest { to }) => {
+                if !self.request_limiter.allow() {
+                    return close(ErrorCode::RateLimited, "çok fazla arkadaşlık isteği");
+                }
+                let me = peer_id.clone();
+                let t = now();
+                match self.server.db.friend_request(&me, &to, t) {
+                    Ok(Ok(RequestOutcome::Pending)) => {
+                        match self.me(t) {
+                            Ok(info) => {
+                                self.server
+                                    .online
+                                    .notify(&to, ServerMsg::FriendRequestIn { from: info });
+                            }
+                            Err(e) => return internal(e),
+                        }
+                        reply(ServerMsg::RequestSent { to })
+                    }
+                    Ok(Ok(RequestOutcome::Accepted)) => self.friendship_made(&to, t),
+                    Ok(Err(e)) => reply(friend_error(e)),
+                    Err(e) => internal(e),
+                }
+            }
+            (State::Authenticated { peer_id, .. }, ClientMsg::Requests) => {
+                match self.server.db.pending_requests(peer_id) {
+                    Ok((incoming, outgoing)) => reply(ServerMsg::RequestsList {
+                        incoming: incoming.into_iter().map(peer_info).collect(),
+                        outgoing: outgoing.into_iter().map(peer_info).collect(),
+                    }),
+                    Err(e) => internal(e),
+                }
+            }
+            (State::Authenticated { peer_id, .. }, ClientMsg::Respond { from, accept }) => {
+                let me = peer_id.clone();
+                let t = now();
+                match self.server.db.respond(&me, &from, accept, t) {
+                    Ok(Ok(())) if accept => self.friendship_made(&from, t),
+                    Ok(Ok(())) => reply(ServerMsg::Ok),
+                    Ok(Err(e)) => reply(friend_error(e)),
+                    Err(e) => internal(e),
+                }
+            }
+            (State::Authenticated { peer_id, .. }, ClientMsg::Friends) => {
+                match self.server.db.friends(peer_id) {
+                    Ok(list) => reply(ServerMsg::FriendsList {
+                        friends: list
+                            .into_iter()
+                            .map(|e| Friend {
+                                online: self.server.online.is_online(&e.peer_id),
+                                info: peer_info(e),
+                            })
+                            .collect(),
+                    }),
+                    Err(e) => internal(e),
+                }
+            }
             (State::Authenticated { peer_id, .. }, ClientMsg::SetNickname { nickname }) => {
                 let nickname = match nickname::normalize(&nickname) {
                     Ok(n) => n,
@@ -415,6 +559,53 @@ fn error(code: ErrorCode, msg: &str) -> ServerMsg {
         code,
         msg: msg.into(),
     }
+}
+
+impl Conn {
+    /// Arkadaşlık kuruldu: karşı tarafa bildirim, bu bağlantıya karşı tarafın bilgisi.
+    fn friendship_made(&self, other: &str, since: i64) -> (Vec<ServerMsg>, Next) {
+        let other_acc: Account = match self.server.db.account(other) {
+            Ok(Some(a)) => a,
+            Ok(None) => return internal("arkadaş hesabı bulunamadı"),
+            Err(e) => return internal(e),
+        };
+        match self.me(since) {
+            Ok(me) => {
+                self.server
+                    .online
+                    .notify(other, ServerMsg::FriendAdded { friend: me });
+            }
+            Err(e) => return internal(e),
+        }
+        tracing::info!(peer = %other, "arkadaşlık kuruldu");
+        reply(ServerMsg::FriendAdded {
+            friend: PeerInfo {
+                peer_id: other_acc.peer_id,
+                nickname: other_acc.nickname,
+                identity: B64(other_acc.identity),
+                since,
+            },
+        })
+    }
+}
+
+fn peer_info(e: PeerEntry) -> PeerInfo {
+    PeerInfo {
+        peer_id: e.peer_id,
+        nickname: e.nickname,
+        identity: B64(e.identity),
+        since: e.since,
+    }
+}
+
+fn friend_error(e: FriendError) -> ServerMsg {
+    let code = match e {
+        FriendError::NotFound | FriendError::NoSuchRequest => ErrorCode::NotFound,
+        FriendError::SelfRequest => ErrorCode::BadRequest,
+        FriendError::AlreadyFriends => ErrorCode::AlreadyFriends,
+        FriendError::TooManyPending => ErrorCode::TooManyPending,
+    };
+    error(code, &e.to_string())
 }
 
 fn reply(msg: ServerMsg) -> (Vec<ServerMsg>, Next) {

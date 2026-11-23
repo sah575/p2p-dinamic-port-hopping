@@ -93,6 +93,42 @@ pub struct Account {
     pub created_at: i64,
 }
 
+/// Bir hesabın başkasına gösterilen bilgileri (istek ve arkadaş listelerinde).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEntry {
+    pub peer_id: String,
+    pub identity: Vec<u8>,
+    pub nickname: Option<String>,
+    /// İsteğin ya da arkadaşlığın zamanı.
+    pub since: i64,
+}
+
+/// Arkadaşlık isteğinin sonucu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// İstek kaydedildi (ya da zaten bekliyordu).
+    Pending,
+    /// Karşı taraf da istek göndermişti: artık arkadaşlar.
+    Accepted,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FriendError {
+    #[error("hesap yok")]
+    NotFound,
+    #[error("kendine istek gönderilemez")]
+    SelfRequest,
+    #[error("zaten arkadaşsınız")]
+    AlreadyFriends,
+    #[error("bekleyen istek sınırı doldu")]
+    TooManyPending,
+    #[error("böyle bir istek yok")]
+    NoSuchRequest,
+}
+
+/// Bir hesabın aynı anda bekleyen en fazla giden isteği.
+pub const MAX_PENDING_OUT: i64 = 50;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
     pub code: String,
@@ -307,6 +343,147 @@ impl Db {
         Ok(Ok(()))
     }
 
+    /// `from` → `to` arkadaşlık isteği. Ters yönde bekleyen istek varsa ikisi arkadaş olur.
+    pub fn friend_request(
+        &self,
+        from: &str,
+        to: &str,
+        now: i64,
+    ) -> Result<Result<RequestOutcome, FriendError>, DbError> {
+        if from == to {
+            return Ok(Err(FriendError::SelfRequest));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !exists(
+            &tx,
+            "SELECT 1 FROM accounts WHERE peer_id = ?1",
+            params![to],
+        )? {
+            return Ok(Err(FriendError::NotFound));
+        }
+        let (a, b) = pair(from, to);
+        if exists(
+            &tx,
+            "SELECT 1 FROM friendships WHERE peer_a = ?1 AND peer_b = ?2",
+            params![a, b],
+        )? {
+            return Ok(Err(FriendError::AlreadyFriends));
+        }
+        let reverse = tx.execute(
+            "DELETE FROM friend_requests WHERE from_peer = ?1 AND to_peer = ?2",
+            params![to, from],
+        )?;
+        if reverse == 1 {
+            tx.execute(
+                "INSERT INTO friendships (peer_a, peer_b, created_at) VALUES (?1, ?2, ?3)",
+                params![a, b, now],
+            )?;
+            tx.commit()?;
+            return Ok(Ok(RequestOutcome::Accepted));
+        }
+        if exists(
+            &tx,
+            "SELECT 1 FROM friend_requests WHERE from_peer = ?1 AND to_peer = ?2",
+            params![from, to],
+        )? {
+            return Ok(Ok(RequestOutcome::Pending));
+        }
+        let pending: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM friend_requests WHERE from_peer = ?1",
+            params![from],
+            |r| r.get(0),
+        )?;
+        if pending >= MAX_PENDING_OUT {
+            return Ok(Err(FriendError::TooManyPending));
+        }
+        tx.execute(
+            "INSERT INTO friend_requests (from_peer, to_peer, created_at) VALUES (?1, ?2, ?3)",
+            params![from, to, now],
+        )?;
+        tx.commit()?;
+        Ok(Ok(RequestOutcome::Pending))
+    }
+
+    /// `me`'ye `from`'dan gelen isteği kabul eder ya da reddeder.
+    pub fn respond(
+        &self,
+        me: &str,
+        from: &str,
+        accept: bool,
+        now: i64,
+    ) -> Result<Result<(), FriendError>, DbError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM friend_requests WHERE from_peer = ?1 AND to_peer = ?2",
+            params![from, me],
+        )?;
+        if removed != 1 {
+            return Ok(Err(FriendError::NoSuchRequest));
+        }
+        if accept {
+            let (a, b) = pair(me, from);
+            tx.execute(
+                "INSERT OR IGNORE INTO friendships (peer_a, peer_b, created_at) VALUES (?1, ?2, ?3)",
+                params![a, b, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+
+    /// Bekleyen istekler: (gelen, giden).
+    pub fn pending_requests(&self, me: &str) -> Result<(Vec<PeerEntry>, Vec<PeerEntry>), DbError> {
+        let incoming = self.peer_entries(
+            "SELECT a.peer_id, a.identity, a.nickname, r.created_at FROM friend_requests r \
+             JOIN accounts a ON a.peer_id = r.from_peer WHERE r.to_peer = ?1 ORDER BY r.created_at",
+            me,
+        )?;
+        let outgoing = self.peer_entries(
+            "SELECT a.peer_id, a.identity, a.nickname, r.created_at FROM friend_requests r \
+             JOIN accounts a ON a.peer_id = r.to_peer WHERE r.from_peer = ?1 ORDER BY r.created_at",
+            me,
+        )?;
+        Ok((incoming, outgoing))
+    }
+
+    pub fn friends(&self, me: &str) -> Result<Vec<PeerEntry>, DbError> {
+        self.peer_entries(
+            "SELECT a.peer_id, a.identity, a.nickname, f.created_at FROM friendships f \
+             JOIN accounts a ON a.peer_id = CASE WHEN f.peer_a = ?1 THEN f.peer_b ELSE f.peer_a END \
+             WHERE f.peer_a = ?1 OR f.peer_b = ?1 ORDER BY a.nickname, a.peer_id",
+            me,
+        )
+    }
+
+    pub fn are_friends(&self, x: &str, y: &str) -> Result<bool, DbError> {
+        let (a, b) = pair(x, y);
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM friendships WHERE peer_a = ?1 AND peer_b = ?2",
+                params![a, b],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn peer_entries(&self, sql: &str, me: &str) -> Result<Vec<PeerEntry>, DbError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(sql)?;
+        let rows = st.query_map(params![me], |r| {
+            Ok(PeerEntry {
+                peer_id: r.get(0)?,
+                identity: r.get(1)?,
+                nickname: r.get(2)?,
+                since: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn touch(&self, peer_id: &str, now: i64) -> Result<(), DbError> {
         self.conn().execute(
             "UPDATE accounts SET last_seen = ?2 WHERE peer_id = ?1",
@@ -314,6 +491,23 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// Arkadaşlık satırı sırası: `peer_a < peer_b`.
+fn pair<'a>(x: &'a str, y: &'a str) -> (&'a str, &'a str) {
+    if x < y {
+        (x, y)
+    } else {
+        (y, x)
+    }
+}
+
+fn exists(
+    tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+    p: impl rusqlite::Params,
+) -> Result<bool, DbError> {
+    Ok(tx.query_row(sql, p, |_| Ok(())).optional()?.is_some())
 }
 
 /// `peer_id`'ye `nickname`'i atar; başkasında ya da başkası adına bekletiliyorsa `false`.
@@ -467,6 +661,101 @@ mod tests {
         assert_eq!(
             db.account("A").unwrap().unwrap().nickname.as_deref(),
             Some("ali")
+        );
+    }
+
+    #[test]
+    fn friend_requests_flow() {
+        let db = Db::open_in_memory().unwrap();
+        for p in ["A", "B", "C"] {
+            db.register(
+                p,
+                p.as_bytes(),
+                None,
+                Some(&format!("n{p}").to_lowercase()),
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(
+            db.friend_request("A", "A", 2).unwrap(),
+            Err(FriendError::SelfRequest)
+        );
+        assert_eq!(
+            db.friend_request("A", "Z", 2).unwrap(),
+            Err(FriendError::NotFound)
+        );
+        assert_eq!(
+            db.friend_request("A", "B", 2).unwrap(),
+            Ok(RequestOutcome::Pending)
+        );
+        // Tekrar göndermek sorun değil, çift kayıt olmaz.
+        assert_eq!(
+            db.friend_request("A", "B", 3).unwrap(),
+            Ok(RequestOutcome::Pending)
+        );
+        let (inc, out) = db.pending_requests("B").unwrap();
+        assert_eq!(inc.len(), 1);
+        assert_eq!(inc[0].peer_id, "A");
+        assert_eq!(inc[0].nickname.as_deref(), Some("na"));
+        assert!(out.is_empty());
+        assert_eq!(db.pending_requests("A").unwrap().1[0].peer_id, "B");
+
+        // Yalnızca isteği alan kabul edebilir.
+        assert_eq!(
+            db.respond("A", "B", true, 4).unwrap(),
+            Err(FriendError::NoSuchRequest)
+        );
+        assert_eq!(db.respond("B", "A", true, 4).unwrap(), Ok(()));
+        assert!(db.are_friends("A", "B").unwrap() && db.are_friends("B", "A").unwrap());
+        assert_eq!(db.friends("A").unwrap()[0].peer_id, "B");
+        assert_eq!(db.friends("B").unwrap()[0].peer_id, "A");
+        assert_eq!(db.friends("B").unwrap()[0].since, 4);
+        assert!(db.pending_requests("B").unwrap().0.is_empty());
+        assert_eq!(
+            db.friend_request("B", "A", 5).unwrap(),
+            Err(FriendError::AlreadyFriends)
+        );
+
+        // Ret: istek silinir, arkadaşlık olmaz; yeniden istenebilir.
+        db.friend_request("C", "A", 6).unwrap().unwrap();
+        assert_eq!(db.respond("A", "C", false, 7).unwrap(), Ok(()));
+        assert!(!db.are_friends("A", "C").unwrap());
+        assert_eq!(
+            db.respond("A", "C", true, 7).unwrap(),
+            Err(FriendError::NoSuchRequest)
+        );
+
+        // Karşılıklı istek: ikincisi otomatik kabul.
+        db.friend_request("C", "B", 8).unwrap().unwrap();
+        assert_eq!(
+            db.friend_request("B", "C", 9).unwrap(),
+            Ok(RequestOutcome::Accepted)
+        );
+        assert!(db.are_friends("C", "B").unwrap());
+        assert!(db.pending_requests("C").unwrap().1.is_empty());
+        assert_eq!(db.friends("B").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pending_request_cap() {
+        let db = Db::open_in_memory().unwrap();
+        db.register("A", b"a", None, None, 1).unwrap().unwrap();
+        for i in 0..MAX_PENDING_OUT {
+            let p = format!("P{i}");
+            db.register(&p, b"x", None, None, 1).unwrap().unwrap();
+            db.friend_request("A", &p, 2).unwrap().unwrap();
+        }
+        db.register("Q", b"x", None, None, 1).unwrap().unwrap();
+        assert_eq!(
+            db.friend_request("A", "Q", 3).unwrap(),
+            Err(FriendError::TooManyPending)
+        );
+        // Gelen istek sınıra takılmaz.
+        assert_eq!(
+            db.friend_request("Q", "A", 3).unwrap(),
+            Ok(RequestOutcome::Pending)
         );
     }
 

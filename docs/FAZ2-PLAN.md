@@ -134,10 +134,10 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 | C→S | `register {invite, nickname?}` | Davet koduyla hesap açma → `registered {peer_id, nickname}`. Nickname alınmışsa hesap açılmaz, davet kodu harcanmaz |
 | C→S | `set_nickname {nickname}` | → `nickname_set {nickname}` (normalleştirilmiş) |
 | C→S | `lookup {nickname}` | → `found {nickname, peer_id, identity}` ya da `not_found`. İstemci kimliği doğrular ve `peer_id`'nin ondan türediğini kontrol eder. Hesap gerektirir |
-| C→S | `friend_request {to}` | `to` = peer_id. Karşı çevrimiçiyse `friend_request_in` bildirimi |
-| C→S | `requests` | Gelen/giden bekleyen istekler |
-| C→S | `respond {from, accept}` | Kabulde iki tarafa `friend_added {peer_id, identity, nickname}` |
-| C→S | `friends` | Arkadaş listesi + çevrimiçi durumu |
+| C→S | `friend_request {to}` | `to` = peer_id → `request_sent`. Karşı çevrimiçiyse anında `friend_request_in {from}`; değilse istek bekler. Karşı taraf da istek göndermişse doğrudan arkadaş olunur. En fazla 50 bekleyen giden istek |
+| C→S | `requests` | → `requests_list {incoming, outgoing}` |
+| C→S | `respond {from, accept}` | Kabulde iki tarafa `friend_added {friend}` (kabul edene cevap, gönderene bildirim). Ret → `ok`; gönderene **bildirilmez** |
+| C→S | `friends` | → `friends_list {friends}`: her biri `peer_id, nickname, identity, since, online` |
 | S→C | `presence {peer_id, online}` | **Sadece arkadaşlara** bildirilir |
 | C→S | `signal {to, blob}` | Sadece arkadaş + çevrimiçi; `blob` Noise mesajı (sunucu okuyamaz), ≤ 4 KiB |
 | S→C | `signal_in {from, blob}` | |
@@ -147,9 +147,11 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 
 WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. `hello`+`auth` 10 sn içinde bitmeli; kimlik doğrulanmadan gelen başka bir mesaj bağlantıyı kapatır. Kimliği doğrulanmış bağlantı 90 sn sessiz kalırsa kapatılır.
 
-**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `invalid_nickname`, `nickname_taken`, `not_found`, `rate_limited`, `internal`.
+**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `invalid_nickname`, `nickname_taken`, `not_found`, `already_friends`, `too_many_pending`, `session_replaced`, `rate_limited`, `internal`.
 
-**Oran sınırları:** Bağlantı başına saniyede 20 mesaj (token kovası, 40'lık patlama payı; 2.2'de uygulandı), `lookup` dakikada 30 (2.3'te uygulandı), `friend_request` saatte 20; aşılırsa bağlantı kapatılır.
+**Tek bağlantı:** Faz 2'de bir hesap = bir cihaz. Aynı hesap yeniden bağlanırsa eski bağlantı `session_replaced` ile kapatılır, bildirimler yenisine gider. Çevrimiçi bilgisi yalnızca bellekte tutulur.
+
+**Oran sınırları:** Bağlantı başına saniyede 20 mesaj (token kovası, 40'lık patlama payı; 2.2'de uygulandı), `lookup` dakikada 30 (2.3'te uygulandı), `friend_request` saatte 20 (2.4'te uygulandı); aşılırsa bağlantı kapatılır.
 
 ## 7. Akışlar
 
@@ -243,7 +245,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.1 ✅ | VDS güvenliği (SSH, güvenlik duvarı, güncellemeler) | — | 0,5 gün |
 | 2.2 ✅ | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
 | 2.3 ✅ | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
-| 2.4 | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
+| 2.4 ✅ | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
 | 2.5 | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
 | 2.6 | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
 | 2.7 | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |

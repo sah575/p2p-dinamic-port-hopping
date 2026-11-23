@@ -73,6 +73,20 @@ pub enum ClientMsg {
     Lookup {
         nickname: String,
     },
+    /// Arkadaşlık isteği (`to` = peer_id, `lookup` ile bulunur). Karşı taraf da istek
+    /// göndermişse doğrudan arkadaş olunur (`friend_added`).
+    FriendRequest {
+        to: String,
+    },
+    /// Bekleyen gelen ve giden istekler → `requests_list`.
+    Requests,
+    /// Gelen isteği kabul et ya da reddet. Ret karşı tarafa bildirilmez.
+    Respond {
+        from: String,
+        accept: bool,
+    },
+    /// Arkadaş listesi → `friends_list`.
+    Friends,
     Ping,
 }
 
@@ -103,11 +117,50 @@ pub enum ServerMsg {
         peer_id: String,
         identity: B64,
     },
+    /// İstek kaydedildi; karşı taraf kabul edince `friend_added` gelir.
+    RequestSent {
+        to: String,
+    },
+    /// Bildirim (`id` yok): biri arkadaşlık isteği gönderdi.
+    FriendRequestIn {
+        from: PeerInfo,
+    },
+    RequestsList {
+        incoming: Vec<PeerInfo>,
+        outgoing: Vec<PeerInfo>,
+    },
+    /// Arkadaşlık kuruldu (kabul eden tarafa cevap, gönderene bildirim). İstemci kimliği
+    /// doğrulayıp kişi listesine sabitler (TOFU).
+    FriendAdded {
+        friend: PeerInfo,
+    },
+    FriendsList {
+        friends: Vec<Friend>,
+    },
+    /// Cevabı olmayan isteklerin onayı (ör. ret).
+    Ok,
     Pong,
     Error {
         code: ErrorCode,
         msg: String,
     },
+}
+
+/// Bir hesabın gösterilen bilgileri. `identity`: `PublicIdentity` (136 bayt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub peer_id: String,
+    pub nickname: Option<String>,
+    pub identity: B64,
+    /// İsteğin ya da arkadaşlığın zamanı (Unix saniye).
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friend {
+    #[serde(flatten)]
+    pub info: PeerInfo,
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +180,11 @@ pub enum ErrorCode {
     /// Nickname başkasında ya da 30 günlük bekletmede.
     NicknameTaken,
     NotFound,
+    AlreadyFriends,
+    /// Bekleyen giden istek sınırı (50) doldu.
+    TooManyPending,
+    /// Aynı hesap başka bir bağlantıdan girdi; bu bağlantı kapatılıyor.
+    SessionReplaced,
     RateLimited,
     Internal,
 }

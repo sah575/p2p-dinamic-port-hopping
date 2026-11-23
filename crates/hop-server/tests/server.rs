@@ -25,12 +25,12 @@ async fn start(opts: Options) -> TestServer {
     let cert = ck.cert.pem();
     let key = ck.key_pair.serialize_pem();
     let pin = tls::fingerprint(ck.cert.der());
-    let server = Arc::new(Server {
-        db: Db::open_in_memory().unwrap(),
-        fingerprint: pin,
-        tls: TlsAcceptor::from(tls::server_config(cert.as_bytes(), key.as_bytes()).unwrap()),
+    let server = Arc::new(Server::new(
+        Db::open_in_memory().unwrap(),
+        pin,
+        TlsAcceptor::from(tls::server_config(cert.as_bytes(), key.as_bytes()).unwrap()),
         opts,
-    });
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(serve(listener, server.clone()));
@@ -602,4 +602,252 @@ async fn lookup_rate_limit() {
     .await;
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::RateLimited);
     assert!(recv(&mut ws).await.is_none());
+}
+
+// ---- Arkadaşlık (2.4) ----
+
+async fn req(ws: &mut ClientStream, msg: ClientMsg) -> Option<ServerMsg> {
+    send(ws, 99, msg).await;
+    recv(ws).await
+}
+
+fn friend_request(to: &Identity) -> ClientMsg {
+    ClientMsg::FriendRequest {
+        to: to.peer_id().to_string(),
+    }
+}
+
+/// `friends` → (peer_id, online) listesi.
+async fn friends(ws: &mut ClientStream) -> Vec<(String, bool)> {
+    match req(ws, ClientMsg::Friends).await {
+        Some(ServerMsg::FriendsList { friends }) => friends
+            .into_iter()
+            .map(|f| (f.info.peer_id, f.online))
+            .collect(),
+        other => panic!("friends_list bekleniyordu: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn friend_request_accept_with_live_notifications() {
+    let ts = start(open()).await;
+    let (alice, bob) = (Identity::generate(1), Identity::generate(1));
+    let mut a = registered(&ts, &alice, Some("alice")).await;
+    let mut b = registered(&ts, &bob, Some("bob")).await;
+
+    assert!(matches!(
+        req(&mut a, friend_request(&bob)).await,
+        Some(ServerMsg::RequestSent { to }) if to == bob.peer_id().to_string()
+    ));
+    // Bob çevrimiçi: istek anında gelir, gönderenin kimliğiyle.
+    match recv(&mut b).await {
+        Some(ServerMsg::FriendRequestIn { from }) => {
+            assert_eq!(from.peer_id, alice.peer_id().to_string());
+            assert_eq!(from.nickname.as_deref(), Some("alice"));
+            assert_eq!(from.identity.0, alice.public().encode());
+        }
+        other => panic!("{other:?}"),
+    }
+    match req(&mut b, ClientMsg::Requests).await {
+        Some(ServerMsg::RequestsList { incoming, outgoing }) => {
+            assert_eq!(incoming.len(), 1);
+            assert!(outgoing.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    match req(&mut a, ClientMsg::Requests).await {
+        Some(ServerMsg::RequestsList { incoming, outgoing }) => {
+            assert!(incoming.is_empty());
+            assert_eq!(outgoing[0].nickname.as_deref(), Some("bob"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let accept = ClientMsg::Respond {
+        from: alice.peer_id().to_string(),
+        accept: true,
+    };
+    match req(&mut b, accept.clone()).await {
+        Some(ServerMsg::FriendAdded { friend }) => {
+            assert_eq!(friend.peer_id, alice.peer_id().to_string());
+            assert_eq!(friend.identity.0, alice.public().encode());
+        }
+        other => panic!("{other:?}"),
+    }
+    match recv(&mut a).await {
+        Some(ServerMsg::FriendAdded { friend }) => {
+            assert_eq!(friend.peer_id, bob.peer_id().to_string());
+            assert_eq!(friend.nickname.as_deref(), Some("bob"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        friends(&mut a).await,
+        vec![(bob.peer_id().to_string(), true)]
+    );
+    assert_eq!(
+        friends(&mut b).await,
+        vec![(alice.peer_id().to_string(), true)]
+    );
+    // İkinci kabul / tekrar istek.
+    assert_eq!(error_code(req(&mut b, accept).await), ErrorCode::NotFound);
+    assert_eq!(
+        error_code(req(&mut a, friend_request(&bob)).await),
+        ErrorCode::AlreadyFriends
+    );
+
+    // Bob çıkınca listede çevrimdışı görünür.
+    drop(b);
+    let mut online = true;
+    for _ in 0..50 {
+        online = friends(&mut a).await[0].1;
+        if !online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!online, "bob hâlâ çevrimiçi görünüyor");
+}
+
+#[tokio::test]
+async fn offline_request_waits_and_reject_is_silent() {
+    let ts = start(open()).await;
+    let (alice, bob) = (Identity::generate(1), Identity::generate(1));
+    let mut a = registered(&ts, &alice, None).await;
+    drop(registered(&ts, &bob, None).await); // bob hesabı var, çevrimdışı
+
+    assert!(matches!(
+        req(&mut a, friend_request(&bob)).await,
+        Some(ServerMsg::RequestSent { .. })
+    ));
+    let (mut b, _) = login(&ts, &bob).await;
+    match req(&mut b, ClientMsg::Requests).await {
+        Some(ServerMsg::RequestsList { incoming, .. }) => {
+            assert_eq!(incoming[0].peer_id, alice.peer_id().to_string())
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        req(
+            &mut b,
+            ClientMsg::Respond {
+                from: alice.peer_id().to_string(),
+                accept: false,
+            }
+        )
+        .await,
+        Some(ServerMsg::Ok)
+    ));
+    // Alice'e bildirim gitmez; bir sonraki mesajı kendi isteğinin cevabıdır.
+    assert!(friends(&mut a).await.is_empty());
+    match req(&mut a, ClientMsg::Requests).await {
+        Some(ServerMsg::RequestsList { outgoing, .. }) => assert!(outgoing.is_empty()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mutual_requests_become_friends() {
+    let ts = start(open()).await;
+    let (alice, bob) = (Identity::generate(1), Identity::generate(1));
+    let mut a = registered(&ts, &alice, None).await;
+    let mut b = registered(&ts, &bob, None).await;
+    req(&mut a, friend_request(&bob)).await.unwrap();
+    assert!(matches!(
+        recv(&mut b).await,
+        Some(ServerMsg::FriendRequestIn { .. })
+    ));
+    assert!(matches!(
+        req(&mut b, friend_request(&alice)).await,
+        Some(ServerMsg::FriendAdded { friend }) if friend.peer_id == alice.peer_id().to_string()
+    ));
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::FriendAdded { friend }) if friend.peer_id == bob.peer_id().to_string()
+    ));
+}
+
+#[tokio::test]
+async fn friend_request_errors() {
+    let ts = start(open()).await;
+    let alice = Identity::generate(1);
+    let mut a = registered(&ts, &alice, None).await;
+    assert_eq!(
+        error_code(req(&mut a, friend_request(&alice)).await),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        error_code(req(&mut a, friend_request(&Identity::generate(1))).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        error_code(
+            req(
+                &mut a,
+                ClientMsg::Respond {
+                    from: "YOK".into(),
+                    accept: true
+                }
+            )
+            .await
+        ),
+        ErrorCode::NotFound
+    );
+    // Hesabı olmayan arkadaşlık işlemi yapamaz.
+    let (mut x, _) = login(&ts, &Identity::generate(1)).await;
+    assert_eq!(
+        error_code(req(&mut x, friend_request(&alice)).await),
+        ErrorCode::NotRegistered
+    );
+    assert_eq!(
+        error_code(req(&mut x, ClientMsg::Friends).await),
+        ErrorCode::NotRegistered
+    );
+}
+
+#[tokio::test]
+async fn second_login_replaces_first() {
+    let ts = start(open()).await;
+    let alice = Identity::generate(1);
+    let mut first = registered(&ts, &alice, None).await;
+    let (mut second, _) = login(&ts, &alice).await;
+    assert_eq!(
+        error_code(recv(&mut first).await),
+        ErrorCode::SessionReplaced
+    );
+    assert!(recv(&mut first).await.is_none());
+    assert!(matches!(
+        req(&mut second, ClientMsg::Ping).await,
+        Some(ServerMsg::Pong)
+    ));
+    // Bildirimler yeni bağlantıya gider.
+    let bob = Identity::generate(1);
+    let mut b = registered(&ts, &bob, None).await;
+    req(&mut b, friend_request(&alice)).await.unwrap();
+    assert!(matches!(
+        recv(&mut second).await,
+        Some(ServerMsg::FriendRequestIn { .. })
+    ));
+}
+
+#[tokio::test]
+async fn friend_request_rate_limit() {
+    let ts = start(Options {
+        friend_requests_per_hour: 2.0,
+        ..open()
+    })
+    .await;
+    let mut a = registered(&ts, &Identity::generate(1), None).await;
+    for _ in 0..2 {
+        // Var olmayan hesaplar da sınırdan düşer (tarama yavaşlar).
+        assert_eq!(
+            error_code(req(&mut a, friend_request(&Identity::generate(1))).await),
+            ErrorCode::NotFound
+        );
+    }
+    assert_eq!(
+        error_code(req(&mut a, friend_request(&Identity::generate(1))).await),
+        ErrorCode::RateLimited
+    );
+    assert!(recv(&mut a).await.is_none());
 }
