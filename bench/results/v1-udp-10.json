@@ -1,0 +1,1 @@
+{"impl": "v1-python", "mode": "UDP", "rate": 10.0, "duration_s": 60.0, "sent": 600, "echoed": 237, "delivery_pct": 39.5, "rtt_ms": {"p50": 2862.65, "p95": 39164.25, "p99": 48097.9, "max": 48191.35, "mean": 9545.76}, "max_gap_ms": 6248.6}

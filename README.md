@@ -4,7 +4,7 @@
 dışarıdan tahmin edilemeyecek şekilde sürekli değişir (Moving Target Defense).
 LAN'da ve WAN'da (NAT arkası, mobil veri) çalışması hedeflenir.
 
-Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [docs/ROADMAP.md](docs/ROADMAP.md)
+Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [docs/ROADMAP.md](docs/ROADMAP.md) · Ölçümler (v1 ↔ v2): [docs/BENCHMARK.md](docs/BENCHMARK.md)
 
 ## Yapı
 
@@ -14,6 +14,7 @@ Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [d
 | `crates/hop-net` | Ağ katmanı: UDP/TCP, STUN, hole punching, TURN relay, sinyal istemcisi |
 | `crates/hop-cli` | Masaüstü komut satırı istemcisi (`hop`) |
 | `crates/hop-server` | Rendezvous / sinyal sunucusu |
+| `crates/hop-bench` | v1 ↔ v2 ölçüm aracı (`bench/` betikleriyle) |
 
 ## Kurulum
 

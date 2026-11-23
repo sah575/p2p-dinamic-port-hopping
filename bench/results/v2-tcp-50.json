@@ -1,0 +1,1 @@
+{"impl": "v2-rust", "mode": "TCP", "rate": 50, "duration_s": 60, "sent": 3000, "echoed": 3000, "delivery_pct": 100.00, "rtt_ms": {"p50": 0.17, "p95": 0.20, "p99": 0.23, "max": 0.36, "mean": 0.18}, "max_gap_ms": 21.89}

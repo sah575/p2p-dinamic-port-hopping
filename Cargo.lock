@@ -416,6 +416,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hop-bench"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hop-core",
+ "hop-net",
+ "tokio",
+]
+
+[[package]]
 name = "hop-cli"
 version = "0.1.0"
 dependencies = [

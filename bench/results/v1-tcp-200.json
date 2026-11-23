@@ -1,0 +1,1 @@
+{"impl": "v1-python", "mode": "TCP", "rate": 200.0, "duration_s": 60.0, "sent": 12000, "echoed": 482, "delivery_pct": 4.02, "rtt_ms": {"p50": 1165.06, "p95": 1919.17, "p99": 2407.25, "max": 2452.44, "mean": 1159.25}, "max_gap_ms": 645.6}

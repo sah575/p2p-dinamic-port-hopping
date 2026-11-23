@@ -1,0 +1,1 @@
+{"impl": "v2-rust", "mode": "UDP", "rate": 50, "duration_s": 60, "sent": 3000, "echoed": 3000, "delivery_pct": 100.00, "rtt_ms": {"p50": 0.19, "p95": 0.22, "p99": 0.26, "max": 0.40, "mean": 0.19}, "max_gap_ms": 22.28}

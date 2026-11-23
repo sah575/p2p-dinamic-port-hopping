@@ -1,0 +1,17 @@
+[package]
+name = "hop-bench"
+description = "v2 ölçüm aracı (docs/BENCHMARK.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hop-core.workspace = true
+hop-net.workspace = true
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
+clap = { version = "4.5.61", features = ["derive"] }
+
+[lints]
+workspace = true
