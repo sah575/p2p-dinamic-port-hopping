@@ -11,7 +11,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | Faz | Kapsam | Durum |
 |---|---|---|
 | **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | ✅ Tamamlandı: tüm görevler iki gerçek makinede doğrulandı |
-| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | 🟡 Sürüyor (2.1–2.5 bitti) |
+| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | 🟡 Sürüyor (2.1–2.6 bitti) |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
@@ -55,6 +55,7 @@ _(şu an yok)_
 Faz 1 tamamlandı. Şu an: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLAN.md](FAZ2-PLAN.md).
 
 - ✅ **2.2 (#40)** hop-server iskeleti: TLS 1.3 (kendinden imzalı sertifika, istemcide parmak izi sabitleme), WebSocket `/v1`, Ed25519 meydan okumalı kimlik doğrulama (imza sunucu parmak izine bağlı), SQLite (WAL, şema sürümü), tek kullanımlık süreli davet kodları, oran sınırı ve zaman aşımları. Yeni `hop-proto` crate'i (ortak mesajlar, TLS, istemci bağlantısı). 7 uçtan uca test; Linux'ta sunucu ↔ Mac bağlantısı denendi.
+- ✅ **2.6 (#44)** `hop-net` sinyal istemcisi: WSS + parmak izi sabitleme, kimlik doğrulama, istek/cevap eşleştirme, olay akışı, ping, artan beklemeyle yeniden bağlanma, ikinci cihazda durma. 7 test (kesilebilir TCP vekiliyle kopma) + gerçek ağ: Linux sunucu ↔ Mac istemci, 4 KiB sinyal 33 ms, sunucu yeniden başlatılınca ~10 sn'de geri bağlanma.
 - ✅ **2.5 (#43)** Varlık (yalnızca arkadaşlara), arkadaşlar arası sinyal aktarımı (≤ 4 KiB, içerik okunmaz), coturn REST TURN kimlik bilgisi (OpenSSL test vektörü; `hop-server run --turn-url …`, `hop-server turn-secret`). 3 yeni uçtan uca test.
 - ✅ **2.4 (#42)** Arkadaşlık: istek / kabul / ret / liste, çevrimiçi karşı tarafa anlık bildirim (bellekte çevrimiçi kaydı), karşılıklı istekte otomatik kabul, ret sessiz, en fazla 50 bekleyen istek, saatte 20 istek, aynı hesabın ikinci girişi eskisini kapatır. 6 yeni uçtan uca test.
 - ✅ **2.3 (#41)** Nickname dizini: `[a-z0-9_]{3,20}` kuralları (ayrılmış adlar, Unicode taklidine kapalı), kayıtta ya da sonradan atama, eski adın 30 gün bekletilmesi (şema v2 + v1'den geçiş), `lookup` (dakikada 30). 5 yeni uçtan uca test.

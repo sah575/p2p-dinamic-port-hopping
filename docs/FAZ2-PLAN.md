@@ -189,7 +189,8 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | `hop connect <nickname>` | Sunucu üzerinden bağlan |
 
 - **Kişi listesi biçimi** genişler: `ad`, kimlik, `nickname`, `verified`, `source` (pair / sunucu / elle).
-- **hop-net'e eklenecekler:** `signaling.rs` (WSS istemcisi, sertifika sabitleme, yeniden bağlanma) ve aday toplama (yerel arayüzlerin IPv4/IPv6 adresleri).
+- **hop-net'e eklenecekler:** `signaling.rs` (WSS istemcisi, sertifika sabitleme, yeniden bağlanma — **2.6'da yapıldı**) ve aday toplama (yerel arayüzlerin IPv4/IPv6 adresleri).
+- **`hop_net::signaling::SignalClient`:** tek arka plan görevi; istekler `id` ile eşleşir, `id`'siz mesajlar `Event` olarak akar. 25 sn'de bir `ping`, cevapsız kalırsa kopmuş sayılır. Kopunca 1 sn → 60 sn artan, rastgele dağıtılmış bekleme ile yeniden bağlanır ve kimlik doğrular; her bağlantıda `Event::Connected` (uygulama listeleri yeniden almalı). `session_replaced` ya da kimlik reddinde **yeniden bağlanmaz** (iki cihaz birbirini düşürmesin). `lookup` sonucundaki kimlik istemcide doğrulanır ve `peer_id`'nin ondan türediği kontrol edilir (`verify_peer`).
 
 ## 9. Sunucu (VDS) kurulumu
 
@@ -247,7 +248,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.3 ✅ | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
 | 2.4 ✅ | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
 | 2.5 ✅ | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |
-| 2.6 | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
+| 2.6 ✅ | hop-net: sinyal istemcisi (WSS, sertifika sabitleme, yeniden bağlanma) | 2.2 | 1,5 gün |
 | 2.7 | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
 | 2.8 | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
 | 2.9 | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |

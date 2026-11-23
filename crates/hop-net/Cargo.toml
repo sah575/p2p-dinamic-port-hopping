@@ -8,6 +8,10 @@ license.workspace = true
 
 [dependencies]
 hop-core.workspace = true
+hop-proto.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde_json = "1"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 thiserror = "2.0.20"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }
 tracing = "0.1.44"
@@ -16,4 +20,7 @@ tracing = "0.1.44"
 workspace = true
 
 [dev-dependencies]
+hop-server = { path = "../hop-server" }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

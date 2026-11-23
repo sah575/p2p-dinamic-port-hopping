@@ -947,9 +947,16 @@ dependencies = [
 name = "hop-net"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "hop-core",
+ "hop-proto",
+ "hop-server",
+ "rcgen",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
 ]
