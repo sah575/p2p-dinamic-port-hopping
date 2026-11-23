@@ -12,6 +12,7 @@ repository = "https://github.com/sah575/p2p-dinamic-port-hopping"
 [workspace.dependencies]
 hop-core = { path = "crates/hop-core" }
 hop-net = { path = "crates/hop-net" }
+hop-proto = { path = "crates/hop-proto" }
 hmac = "0.12"
 sha2 = "0.10"
 

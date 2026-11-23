@@ -51,7 +51,7 @@ LAN modu (`hop listen` / `hop connect <ad> <ip>` / `hop pair`) sunucusuz çalı�
                  (aday sırası: LAN → IPv6 → IPv4 hole punching → relay)
 ```
 
-- **hop-server:** Rust, axum, tokio-tungstenite (WebSocket), rusqlite (SQLite, WAL modu). Mevcut `crates/hop-server`'da.
+- **hop-server:** Rust, tokio + rustls (TLS 1.3, ring) + tokio-tungstenite (WebSocket), rusqlite (SQLite, WAL modu). `crates/hop-server`. Mesaj tipleri, TLS sabitleme ve istemci bağlantısı sunucu ile istemcinin paylaştığı `crates/hop-proto`'da.
 - **coturn:** Hazır, olgun TURN/STUN sunucusu; kendimiz yazmıyoruz.
 - **Dağıtım:** Docker Compose (hop-server + coturn), kalıcı veritabanı volume'u, otomatik yeniden başlatma.
 
@@ -124,9 +124,9 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 |---|---|---|
 | C→S | `hello {identity}` | Kimlik (sertifika doğrulanır) |
 | S→C | `challenge {nonce}` | 32 bayt |
-| C→S | `auth {sig}` | `Ed25519("hop/v2 rendezvous" ‖ sunucu_adı ‖ nonce)` |
-| S→C | `welcome {registered, nickname}` | Hesap yoksa `registered=false` |
-| C→S | `register {invite, nickname}` | Davet koduyla hesap açma |
+| C→S | `auth {sig}` | `Ed25519("hop/v2 rendezvous" ‖ SHA-256(sunucu sertifikası) ‖ nonce)` — imza o sunucuya bağlı, başka sunucuya aktarılamaz |
+| S→C | `welcome {peer_id, registered, nickname}` | Hesap yoksa `registered=false` |
+| C→S | `register {invite}` | Davet koduyla hesap açma → `registered {peer_id}` (nickname 2.3'te `set_nickname` ile) |
 | C→S | `set_nickname {nickname}` | |
 | C→S | `lookup {nickname}` | → `{peer_id, identity}` ya da bulunamadı |
 | C→S | `friend_request {to}` | `to` = peer_id. Karşı çevrimiçiyse `friend_request_in` bildirimi |
@@ -140,7 +140,11 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 | C→S | `push_register {platform, token}` | Faz 5 |
 | C↔S | `ping` / `pong` | 25 sn'de bir (NAT ve vekil sunucu zaman aşımlarına karşı) |
 
-**Oran sınırları:** Bağlantı başına saniyede 20 mesaj, `lookup` dakikada 30, `friend_request` saatte 20; aşılırsa bağlantı kapatılır.
+WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. `hello`+`auth` 10 sn içinde bitmeli; kimlik doğrulanmadan gelen başka bir mesaj bağlantıyı kapatır. Kimliği doğrulanmış bağlantı 90 sn sessiz kalırsa kapatılır.
+
+**Hata kodları:** `bad_request`, `unauthorized`, `not_registered`, `already_registered`, `invalid_invite`, `rate_limited`, `internal`.
+
+**Oran sınırları:** Bağlantı başına saniyede 20 mesaj (token kovası, 40'lık patlama payı; 2.2'de uygulandı), `lookup` dakikada 30, `friend_request` saatte 20; aşılırsa bağlantı kapatılır.
 
 ## 7. Akışlar
 
@@ -224,7 +228,7 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 | # | İş | Bağımlılık | Kaba süre |
 |---|---|---|---|
 | 2.1 | VDS güvenliği (SSH, güvenlik duvarı, güncellemeler) | — | 0,5 gün |
-| 2.2 | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
+| 2.2 ✅ | hop-server iskeleti: WSS, kimlik doğrulama, SQLite, davet kodu | — | 2 gün |
 | 2.3 | Dizin: nickname kayıt/arama | 2.2 | 1 gün |
 | 2.4 | Arkadaşlık istekleri, kabul/ret, arkadaş listesi | 2.3 | 1,5 gün |
 | 2.5 | Varlık + sinyal aktarımı (sadece arkadaşlar), TURN kimlik bilgisi | 2.4 | 1,5 gün |

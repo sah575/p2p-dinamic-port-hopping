@@ -11,7 +11,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | Faz | Kapsam | Durum |
 |---|---|---|
 | **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | ✅ Tamamlandı: tüm görevler iki gerçek makinede doğrulandı |
-| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | ⚪ Başlamadı |
+| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | 🟡 Sürüyor (2.2 bitti) |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
@@ -52,7 +52,10 @@ _(şu an yok)_
 
 ## 🟢 Sıradaki
 
-Faz 1 tamamlandı. Sıradaki faz: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLAN.md](FAZ2-PLAN.md).
+Faz 1 tamamlandı. Şu an: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLAN.md](FAZ2-PLAN.md).
+
+- ✅ **2.2 (#40)** hop-server iskeleti: TLS 1.3 (kendinden imzalı sertifika, istemcide parmak izi sabitleme), WebSocket `/v1`, Ed25519 meydan okumalı kimlik doğrulama (imza sunucu parmak izine bağlı), SQLite (WAL, şema sürümü), tek kullanımlık süreli davet kodları, oran sınırı ve zaman aşımları. Yeni `hop-proto` crate'i (ortak mesajlar, TLS, istemci bağlantısı). 7 uçtan uca test; Linux'ta sunucu ↔ Mac bağlantısı denendi.
+- ⏳ **2.1 (#39)** VDS güvenliği — SSH anahtar erişimi bekleniyor.
 
 
 ## ⚪ Planlanan

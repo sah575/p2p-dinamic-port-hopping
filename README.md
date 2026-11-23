@@ -13,7 +13,8 @@ Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [d
 | `crates/hop-core` | I/O içermeyen protokol çekirdeği: port çizelgesi, anahtarlar, paket formatı, ARQ, durum makinesi |
 | `crates/hop-net` | Ağ katmanı: UDP/TCP, STUN, hole punching, TURN relay, sinyal istemcisi |
 | `crates/hop-cli` | Masaüstü komut satırı istemcisi (`hop`) |
-| `crates/hop-server` | Rendezvous / sinyal sunucusu |
+| `crates/hop-proto` | Sunucu ↔ istemci ortak protokolü: JSON mesajları, TLS parmak izi sabitleme, WSS bağlantısı |
+| `crates/hop-server` | Rendezvous / sinyal sunucusu (`hop-server init / run / invite / fingerprint`) |
 | `crates/hop-bench` | v1 ↔ v2 ölçüm aracı (`bench/` betikleriyle) |
 
 ## Kurulum
@@ -82,6 +83,18 @@ Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
 **Acil durum denemesi:** Bir port engellendiğinde iki taraf koordineli olarak yedek (acil) porta geçer. Root gerektirmeden denemek için bir tarafta `HOP_DEBUG_BLOCK_STEPS=3,4 ./target/release/hop listen` çalıştırın: 3. ve 4. adımların ana yoluna gelen paketler düşürülür, logda `⚠ acil durum` satırları görünür ve mesajlar kaybolmaz.
 
 Sohbette `/status` anlık port/adım/ağ bilgisini gösterir. `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` ayarları iki tarafta birlikte değiştirir (karşı taraf kabul eder, 3 adım sonra yürürlüğe girer). `/help` tüm komutları listeler, `/quit` çıkış yapar. Oturum anahtarları 30 dakikada bir kesintisiz yenilenir (`--rekey-interval <sn>` ile değiştirilebilir). `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
+
+## Sunucu (Faz 2, yapım aşamasında)
+
+```bash
+cargo build --release -p hop-server
+hop-server init --dir /var/lib/hop          # sertifika + veritabanı; parmak izini yazdırır
+hop-server run  --dir /var/lib/hop --listen 0.0.0.0:443
+hop-server invite create --dir /var/lib/hop # tek kullanımlık davet kodu (72 saat)
+hop-server invite list   --dir /var/lib/hop
+```
+
+İstemciler sunucuya `sha256:…` parmak iziyle bağlanır (sertifika otoritesi yok). `init` mevcut sertifikanın üzerine yazmaz; parmak izi değişirse istemciler bağlanamaz. İstemci komutları (`hop server`, `hop register` …) 2.9'da gelecek.
 
 ## Durum
 

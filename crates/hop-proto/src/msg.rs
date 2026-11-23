@@ -1,0 +1,148 @@
+//! Mesaj tipleri (`docs/FAZ2-PLAN.md` §6).
+//!
+//! Her mesaj bir JSON nesnesidir: `t` alanı tipi, isteğe bağlı `id` alanı istek/cevap
+//! eşleştirmesini taşır. İkili alanlar base64url (dolgusuz) metindir.
+//!
+//! ```json
+//! {"t":"hello","id":1,"identity":"…"}
+//! {"t":"challenge","id":1,"nonce":"…"}
+//! ```
+
+use data_encoding::BASE64URL_NOPAD;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// base64url (dolgusuz) olarak taşınan ikili veri.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct B64(pub Vec<u8>);
+
+impl Serialize for B64 {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&BASE64URL_NOPAD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for B64 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        BASE64URL_NOPAD
+            .decode(s.as_bytes())
+            .map(B64)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `id` ile sarılmış mesaj.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(flatten)]
+    pub body: T,
+}
+
+impl<T> Envelope<T> {
+    pub fn new(id: Option<u64>, body: T) -> Self {
+        Self { id, body }
+    }
+}
+
+/// İstemciden sunucuya.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientMsg {
+    /// Kimlik: `PublicIdentity` (136 bayt). Sertifika sunucuda doğrulanır.
+    Hello {
+        identity: B64,
+    },
+    /// `Ed25519(auth::auth_message(sunucu_parmak_izi, nonce))`.
+    Auth {
+        sig: B64,
+    },
+    /// Hesap aç. Kapalı sunucuda davet kodu zorunlu.
+    Register {
+        invite: Option<String>,
+    },
+    Ping,
+}
+
+/// Sunucudan istemciye.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Challenge {
+        nonce: B64,
+    },
+    Welcome {
+        peer_id: String,
+        registered: bool,
+        nickname: Option<String>,
+    },
+    Registered {
+        peer_id: String,
+    },
+    Pong,
+    Error {
+        code: ErrorCode,
+        msg: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Mesaj ayrıştırılamadı ya da bu durumda geçersiz.
+    BadRequest,
+    /// Kimlik doğrulama başarısız ya da henüz yapılmadı.
+    Unauthorized,
+    /// Bu işlem için hesap gerekli.
+    NotRegistered,
+    AlreadyRegistered,
+    /// Davet kodu geçersiz, kullanılmış ya da süresi dolmuş.
+    InvalidInvite,
+    RateLimited,
+    Internal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_shape() {
+        let m = Envelope::new(
+            Some(7),
+            ClientMsg::Hello {
+                identity: B64(vec![1, 2, 3]),
+            },
+        );
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(s, r#"{"id":7,"t":"hello","identity":"AQID"}"#);
+        let back: Envelope<ClientMsg> = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, m);
+
+        let ping: Envelope<ClientMsg> = serde_json::from_str(r#"{"t":"ping"}"#).unwrap();
+        assert_eq!(ping, Envelope::new(None, ClientMsg::Ping));
+
+        let e = Envelope::new(
+            None,
+            ServerMsg::Error {
+                code: ErrorCode::InvalidInvite,
+                msg: "x".into(),
+            },
+        );
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"t":"error","code":"invalid_invite","msg":"x"}"#
+        );
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(serde_json::from_str::<Envelope<ClientMsg>>(r#"{"t":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<Envelope<ClientMsg>>(r#"{"t":"hello"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Envelope<ClientMsg>>(r#"{"t":"hello","identity":"!!"}"#)
+                .is_err()
+        );
+    }
+}

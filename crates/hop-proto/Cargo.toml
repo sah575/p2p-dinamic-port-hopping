@@ -1,0 +1,23 @@
+[package]
+name = "hop-proto"
+description = "Sunucu ↔ istemci protokolü: mesaj tipleri, kimlik doğrulama, TLS sabitleme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hop-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+data-encoding = "2.11.1"
+sha2.workspace = true
+ed25519-dalek = "2.1.1"
+thiserror = "2.0.20"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio = { version = "1.53.3", features = ["net", "time"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+
+[lints]
+workspace = true
