@@ -44,6 +44,7 @@ Filtreleme davranışı ölçülmez: iki taraf aynı anda gönderdiğinde en kat
 - RFC 8489 Binding isteği/cevabı, `XOR-MAPPED-ADDRESS`, `FINGERPRINT`; uzun süreli kimlik doğrulama
   (`MESSAGE-INTEGRITY`, MD5(kullanıcı:realm:şifre)) TURN için ortak.
 - **Test vektörleri: RFC 5769** (resmî STUN örnek mesajları) + coturn'e karşı canlı test.
+- **Yapıldı (3.1):** `hop_core::stun` (RFC 5769'un dört vektörü; uzun süreli kimlik örneği bayt bayt yeniden üretiliyor), `hop_net::stun::binding` (250 ms'den katlanan yeniden gönderme, yanlış kaynak/işlem kimliği yok sayılır), `stun` fuzz hedefi (1 dk, 21,5 milyon girdi). **İlk ölçüm:** ev modemi port koruyor (Mac `64455 → 64455`, Kali `37081 → 37081`, coturn'e ~15–20 ms).
 - `hop-net`: aynı UDP soketinden STUN/TURN ve hop paketleri geçer. **Ayrıştırma kuralı:**
   - hop paketinin ilk baytı `01xxxxxx` (`0x40–0x7F`, §8.1), STUN mesajınınki `00xxxxxx` (`0x00–0x3F`)
     + magic cookie `0x2112A442`; ikisi karışmaz.
@@ -154,7 +155,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 
 | # | İş | Issue | Bağımlılık | Kaba süre |
 |---|---|---|---|---|
-| 3.1 | STUN kodlayıcı (sans-io) + RFC 5769 vektörleri + hop-net istemcisi | #27 | — | 1 gün |
+| 3.1 ✅ | STUN kodlayıcı (sans-io) + RFC 5769 vektörleri + hop-net istemcisi | #27 | — | 1 gün |
 | 3.2 | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
 | 3.3 | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
 | 3.4 | Oturumda adım başı adaylar: dolu `HOP_ANNOUNCE`, yol başına karşı adres, PROBE doğrulama, prflx | #28 | 3.1, 3.3 | 3 gün |
@@ -178,9 +179,9 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | STUN/hop paketlerinin aynı sokette karışması | Yanlış ayrıştırma | Ayırt etme kuralı 3.1'de testle sabitlenir |
 | NAT benzetimi gerçeği tam yansıtmaz | Sahada sürpriz | netns matrisi (#31) ve gerçek WAN testi (#32) ile kapatılır |
 
-## 9. Bu fazda netleşmesi gereken kararlar (#36)
+## 9. Kararlar (#36)
 
-Faz 2'de ertelenen kararlardan üçü Faz 3'ü doğrudan etkiliyor. Öneriler:
+Faz 2'de ertelenen kararlardan üçü Faz 3'ü doğrudan etkiliyordu. **K1–K3 aşağıdaki önerilerle kabul edildi (2026-11-24).**
 
 | Karar | Öneri | Neden |
 |---|---|---|

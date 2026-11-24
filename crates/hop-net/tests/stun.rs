@@ -1,0 +1,135 @@
+//! STUN istemcisi: yerel sahte sunucuya ve (elle) gerçek coturn'e karşı.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hop_core::stun::{attr, Class, Message};
+use hop_net::stun::binding;
+use tokio::net::UdpSocket;
+
+/// Binding isteklerine kaynak adresiyle cevap veren sahte sunucu. İlk `drop` isteği yanıtsız
+/// bırakır; önce bir çöp paket ve yanlış işlem kimlikli bir cevap da yollar (yok sayılmalı).
+async fn fake_server(drop: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            let Ok(req) = Message::decode(&buf[..n]) else {
+                continue;
+            };
+            if s.fetch_add(1, Ordering::SeqCst) < drop {
+                continue;
+            }
+            sock.send_to(&[0x41; 40], from).await.unwrap();
+            let mut wrong = Message::new(Class::Success, req.method, [9; 12]);
+            wrong.add_xor_address(attr::XOR_MAPPED_ADDRESS, "1.2.3.4:5".parse().unwrap());
+            sock.send_to(&wrong.encode(None, true), from).await.unwrap();
+            let mut resp = Message::new(Class::Success, req.method, req.txid);
+            resp.add_xor_address(attr::XOR_MAPPED_ADDRESS, from);
+            sock.send_to(&resp.encode(None, true), from).await.unwrap();
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn learns_own_address() {
+    let (server, _) = fake_server(0).await;
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mapped = binding(&sock, server, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(mapped, sock.local_addr().unwrap());
+}
+
+#[tokio::test]
+async fn retransmits_on_loss() {
+    let (server, seen) = fake_server(2).await;
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mapped = binding(&sock, server, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(mapped, sock.local_addr().unwrap());
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        3,
+        "iki kayıptan sonra üçüncü deneme"
+    );
+}
+
+#[tokio::test]
+async fn times_out_without_server() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let t = std::time::Instant::now();
+    let err = binding(
+        &sock,
+        silent.local_addr().unwrap(),
+        Duration::from_millis(400),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        t.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn error_response_is_reported() {
+    let sock_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = sock_srv.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        let (n, from) = sock_srv.recv_from(&mut buf).await.unwrap();
+        let req = Message::decode(&buf[..n]).unwrap();
+        let mut resp = Message::new(Class::Error, req.method, req.txid);
+        let mut v = vec![0, 0, 4, 20];
+        v.extend_from_slice(b"Unknown Attribute");
+        resp.add(attr::ERROR_CODE, v);
+        sock_srv
+            .send_to(&resp.encode(None, true), from)
+            .await
+            .unwrap();
+    });
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let err = binding(&sock, server, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("420"), "{err}");
+}
+
+/// Gerçek coturn'e karşı (elle): `HOP_STUN=188.132.198.43:3478 cargo test -p hop-net --test stun live -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_server() {
+    let server: SocketAddr = std::env::var("HOP_STUN")
+        .expect("HOP_STUN")
+        .parse()
+        .unwrap();
+    let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let local = sock.local_addr().unwrap();
+    let t = std::time::Instant::now();
+    let mapped = binding(&sock, server, Duration::from_secs(3))
+        .await
+        .unwrap();
+    println!(
+        "yerel port {} → dış adres {mapped} ({:?}); port korunmuş: {}",
+        local.port(),
+        t.elapsed(),
+        mapped.port() == local.port()
+    );
+    // Aynı soketten ikinci istek: dış adres aynı kalmalı (aynı hedef).
+    let again = binding(&sock, server, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(again, mapped);
+}

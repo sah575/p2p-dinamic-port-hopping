@@ -19,6 +19,7 @@ da zamanlayıcı ihlali bulunmadı. `fuzz/artifacts/` boş.
 | `tcp_deframer` | 1 dk | 12.2 milyon | 98 | |
 | `arq` | 6.5 dk | ~2.5 milyon | 685 | 1 dk'da doyuma ulaştı; uzun tur yeni yol bulmadı |
 | `session` | 15 dk | ~2.5 milyon | 2022 | İlk 3 dk'da 1906, uzun turda 2022'ye çıktı |
+| `stun` | 1 dk | 21.5 milyon | 382 | Faz 3.1 (2026-11-24): çözme + yeniden kodlayınca aynı öznitelikler |
 
 - Kısa hedeflerin sayıları libFuzzer'ın kendi istatistiğidir.
 - `arq` ve `session` için toplam girdi, saniyedeki çalıştırma hızından tahmindir (≈). Uzun turun istatistiği, çalıştırma betiğindeki bir okuma hatası nedeniyle kaydedilemedi; betik düzeltildi. Hata tespiti etkilenmedi: libFuzzer her çökmede `artifacts/` altına girdi yazar ve orası boştur.

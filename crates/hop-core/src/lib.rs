@@ -18,6 +18,7 @@ pub mod packet;
 pub mod probe;
 pub mod schedule;
 pub mod session;
+pub mod stun;
 mod wire;
 
 pub use wire::DecodeError;
