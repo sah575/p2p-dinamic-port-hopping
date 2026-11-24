@@ -102,6 +102,13 @@ LAN ve IPv6'da davranış değişmez: aday = hesaplanan port, PROBE hemen doğru
 
 ### 3.4 İlk bağlantı (2.7'deki rendezvous'un genişletilmesi)
 
+**Yapıldı (3.5):**
+- Oturum kurulumunda PROBE soketinin STUN (srflx) adresi de aday (`WanOptions::stun`). Bu olmadan NAT arkasındaki IPv4 için yalnızca özel IP duyuruluyordu ve iki ev arasında bile (IPv6 yoksa) kurulum başarısız oluyordu.
+- **Sinyal bağı (`SignalLink`)**: oturum boyunca sunucu üzerinden açık kalan, oturum sırrından ayrı türetilen anahtarla (`HKDF(S, "hop/v2 signal link")`, `hop_core::probe::LinkKey`) şifreli kanal; her mesajda rastgele nonce (sıra bozulsa da açılır), gönderen AAD'de (yansıtma reddi). Kontrol mesajı taşır; şimdilik `CANDIDATES`, 3.8'de `EMERGENCY`.
+- Adım 0'ın yerel adayları bağ üzerinden gider (henüz çalışan yol yok); bağdan gelen adaylar sürücüye `Command::PeerCandidates` ile verilir.
+- CLI: sunucuya bağlanınca NAT türü ölçülür (süreçte 10 dk önbellek); STUN adresi kuruluma, cone NAT'ta `DriverOptions { stun }` sürücüye verilir.
+- Gerçek NAT ↔ NAT denemesi ikinci bir NAT arkası cihaz gerektiriyor (3.10, #32).
+
 `CANDS` mesajına srflx (STUN) ve gerekirse relay adayı eklenir. Öncelik: IPv6 > LAN > srflx/prflx >
 relay. Doğrudan yol `probe_timeout` içinde doğrulanmazsa relay'e düşülür (bugünkü "yol bulunamadı"
 hatası yerine).
@@ -188,7 +195,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.2 ✅ | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
 | 3.3 ✅ | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
 | 3.4 ✅ | Oturumda adım başı adaylar (`CANDIDATES`), yol başına karşı adres, PROBE doğrulama, prflx; sürücüde adım başı STUN | #28 | 3.1, 3.3 | 3 gün |
-| 3.5 | İlk bağlantıda srflx adayları ve hole punching (rendezvous) | #28 | 3.2, 3.4 | 1 gün |
+| 3.5 ✅ | İlk bağlantıda srflx adayları ve hole punching (rendezvous), sinyal bağı | #28 | 3.2, 3.4 | 1 gün |
 | 3.6 | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
 | 3.7 | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
 | 3.8 | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |

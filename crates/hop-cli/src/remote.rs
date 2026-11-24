@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use hop_core::identity::{safety_number, Identity, PublicIdentity};
+use hop_net::driver::DriverOptions;
 use hop_net::lan::Connected;
-use hop_net::rendezvous::{Incoming, Rendezvous, WanError, WanOptions};
+use hop_net::nat::NatCache;
+use hop_net::rendezvous::{Incoming, Rendezvous, SignalLink, WanError, WanOptions};
 use hop_net::signaling::{
     verify_peer, Event as SigEvent, RequestResult, SignalClient, SignalConfig, StopReason,
 };
@@ -441,7 +443,7 @@ fn spawn_pump(
 
 /// `HOP_CANDIDATES=ip,ip` ile aday adresler elle verilebilir (birden fazla ağ arayüzü,
 /// test); verilmezse yönlendirme tablosundan seçilir.
-fn wan_options() -> Result<WanOptions> {
+fn wan_options(plan: &NatPlan) -> Result<WanOptions> {
     let candidate_ips = match std::env::var("HOP_CANDIDATES") {
         Ok(v) if !v.trim().is_empty() => Some(
             v.split(',')
@@ -453,8 +455,103 @@ fn wan_options() -> Result<WanOptions> {
     };
     Ok(WanOptions {
         candidate_ips,
+        stun: plan.stun,
         ..WanOptions::default()
     })
+}
+
+/// Bu ağın NAT'ına göre bağlantı planı (Faz 3.5, K3).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NatPlan {
+    /// Sunucunun bildirdiği STUN adresi: oturum kurulumunda PROBE soketinin dış adresi
+    /// aday olur (NAT arkasında IPv4 için şart).
+    pub stun: Option<std::net::SocketAddr>,
+    /// Adım başı STUN gerekli mi (cone NAT; port koruyanda ve NAT yokken gereksiz).
+    pub per_step: bool,
+}
+
+impl NatPlan {
+    pub fn driver(&self) -> DriverOptions {
+        DriverOptions {
+            stun: if self.per_step { self.stun } else { None },
+        }
+    }
+}
+
+static NAT_CACHE: std::sync::OnceLock<NatCache> = std::sync::OnceLock::new();
+
+/// Sunucunun STUN adresleriyle NAT türünü ölçer (süreç içinde 10 dk önbellek).
+async fn nat_plan(sig: &SignalClient) -> NatPlan {
+    let stun = match sig.state() {
+        hop_net::signaling::ConnState::Connected { stun, .. } => stun,
+        _ => Vec::new(),
+    };
+    let Some(first) = stun.first().copied() else {
+        return NatPlan::default();
+    };
+    let cache = NAT_CACHE.get_or_init(|| NatCache::new(Duration::from_secs(600)));
+    match cache.get(&stun, Duration::from_millis(1500)).await {
+        Ok(r) => {
+            tracing::debug!(behavior = ?r.behavior, mapped = ?r.mapped, "NAT türü");
+            NatPlan {
+                stun: Some(first),
+                per_step: r.behavior.needs_per_step_stun(),
+            }
+        }
+        Err(e) => {
+            tracing::debug!("NAT ölçülemedi: {e}");
+            NatPlan {
+                stun: Some(first),
+                per_step: false,
+            }
+        }
+    }
+}
+
+/// Sunucu üzerinden kurulan oturumun ek parçaları: sinyal bağı ve sürücü seçenekleri.
+pub struct Wan {
+    pub link: SignalLink,
+    pub opts: DriverOptions,
+}
+
+/// Sinyal bağı ↔ sürücü köprüsü: bağdan gelen adaylar sürücüye, sürücünün (adım 0 gibi
+/// çalışan yol yokken gereken) yerel adayları bağa. Oturum bitince kendiliğinden kapanır.
+pub fn spawn_link_bridge(
+    mut link: SignalLink,
+    cmds: mpsc::Sender<hop_net::driver::Command>,
+) -> mpsc::UnboundedSender<(u64, Vec<hop_core::control::Candidate>)> {
+    use hop_core::control::ControlMsg;
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Vec<hop_core::control::Candidate>)>();
+    tokio::spawn(async move {
+        enum Act {
+            In(Option<ControlMsg>),
+            Out(Option<(u64, Vec<hop_core::control::Candidate>)>),
+        }
+        loop {
+            let act = tokio::select! {
+                m = link.recv() => Act::In(m),
+                o = rx.recv() => Act::Out(o),
+            };
+            match act {
+                Act::In(Some(ControlMsg::Candidates { step, candidates })) => {
+                    tracing::debug!(step, ?candidates, "bağdan karşı aday");
+                    let cmd = hop_net::driver::Command::PeerCandidates { step, candidates };
+                    if cmds.send(cmd).await.is_err() {
+                        break;
+                    }
+                }
+                Act::In(Some(_)) => {}
+                Act::Out(Some((step, candidates))) => {
+                    let msg = ControlMsg::Candidates { step, candidates };
+                    if let Err(e) = link.send(&msg).await {
+                        tracing::debug!("bağdan gönderilemedi: {e}");
+                    }
+                }
+                Act::In(None) | Act::Out(None) => break,
+            }
+        }
+    });
+    tx
 }
 
 fn wan_hello(args_hello: hop_core::handshake::LocalHello) -> hop_core::handshake::LocalHello {
@@ -485,15 +582,28 @@ async fn establish(
     contact: &Contact,
     hello: hop_core::handshake::LocalHello,
     clock: &MonoClock,
-) -> Result<Connected> {
+    plan: &NatPlan,
+) -> Result<(Connected, Wan)> {
     let peer = contact.peer_id().to_string();
     let yield_to_peer = me > peer.as_str();
     let connect = rv.connect(&contact.identity, hello, clock);
     tokio::pin!(connect);
+    let wrap = |r: std::result::Result<(Connected, SignalLink), WanError>| {
+        r.map(|(c, link)| {
+            (
+                c,
+                Wan {
+                    link,
+                    opts: plan.driver(),
+                },
+            )
+        })
+        .with_context(|| format!("{} ile oturum kurulamadı", contact.name))
+    };
     loop {
         tokio::select! {
             r = &mut connect => {
-                return r.with_context(|| format!("{} ile oturum kurulamadı", contact.name));
+                return wrap(r);
             }
             inc = incoming.recv(), if yield_to_peer => {
                 let Some(inc) = inc else { continue };
@@ -503,10 +613,7 @@ async fn establish(
                     continue;
                 }
                 let known = [contact.identity.clone()];
-                return rv
-                    .accept(inc, &known, hello, clock)
-                    .await
-                    .with_context(|| format!("{} ile oturum kurulamadı", contact.name));
+                return wrap(rv.accept(inc, &known, hello, clock).await);
             }
         }
     }
@@ -534,7 +641,9 @@ pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
             println!("⚠ {e}");
         }
     }
-    let (rv, mut incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
+    let plan = nat_plan(&r.sig).await;
+    let (rv, mut incoming) =
+        Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options(&plan)?);
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
     let (online_tx, mut online_rx) = mpsc::unbounded_channel::<String>();
     spawn_pump(
@@ -570,13 +679,14 @@ pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
                 let known: Vec<PublicIdentity> = contacts.iter().map(|c| c.identity.clone()).collect();
                 let from = inc.from.clone();
                 match rv.accept(inc, &known, hello, &clock).await {
-                    Ok(c) => {
+                    Ok((c, link)) => {
+                        let wan = Wan { link, opts: plan.driver() };
                         let name = contacts
                             .iter()
                             .find(|k| k.peer_id() == c.established.remote_peer_id)
                             .map(|k| k.name.clone())
                             .unwrap_or_default();
-                        crate::run_chat(c, name.clone(), clock, args, &mailbox, crate::ChatMode::Interactive { close_on_eof: false }).await?;
+                        crate::run_chat(c, name.clone(), clock, args, &mailbox, crate::ChatMode::Interactive { close_on_eof: false }, Some(wan)).await?;
                         println!("… beklemeye devam ({name} ile oturum bitti)");
                     }
                     Err(WanError::UnknownPeer(id)) => println!("✗ kişi listesinde olmayan {id} reddedildi"),
@@ -597,14 +707,14 @@ pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
                     });
                     continue;
                 }
-                deliver(store, &rv, &mut incoming, &me, &pid, hello, &clock, args, &mailbox).await;
+                deliver(store, &rv, &mut incoming, &me, &pid, hello, &clock, args, &mailbox, &plan).await;
             }
             pid = later_rx.recv() => {
                 let Some(pid) = pid else { continue };
                 if mailbox.undelivered(&pid)?.is_empty() {
                     continue; // bu arada karşıdan gelen oturumda teslim edildi
                 }
-                deliver(store, &rv, &mut incoming, &me, &pid, hello, &clock, args, &mailbox).await;
+                deliver(store, &rv, &mut incoming, &me, &pid, hello, &clock, args, &mailbox, &plan).await;
             }
             r = stop_rx.recv() => {
                 bail!("sunucu oturumu durdu: {}", r.map(|r| stop_text(&r)).unwrap_or_default());
@@ -629,6 +739,7 @@ async fn deliver(
     clock: &MonoClock,
     args: crate::SessionArgs,
     mailbox: &Mailbox,
+    plan: &NatPlan,
 ) {
     let contact = match contact_by_peer(store, pid) {
         Ok(Some(c)) => c,
@@ -640,7 +751,7 @@ async fn deliver(
         contact.name
     );
     let result = async {
-        let c = establish(rv, incoming, me, &contact, hello, clock).await?;
+        let (c, wan) = establish(rv, incoming, me, &contact, hello, clock, plan).await?;
         crate::run_chat(
             c,
             contact.name.clone(),
@@ -648,6 +759,7 @@ async fn deliver(
             args,
             mailbox,
             crate::ChatMode::Deliver,
+            Some(wan),
         )
         .await
     }
@@ -700,7 +812,9 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
         return Ok(());
     }
     let me = r.identity.peer_id().to_string();
-    let (rv, mut incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
+    let plan = nat_plan(&r.sig).await;
+    let (rv, mut incoming) =
+        Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options(&plan)?);
     let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
     spawn_pump(
         store.dir().to_path_buf(),
@@ -712,8 +826,8 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
     let clock = MonoClock::new();
     let args = crate::SessionArgs::default();
     let hello = wan_hello(args.hello()?);
-    let c = match establish(&rv, &mut incoming, &me, &contact, hello, &clock).await {
-        Ok(c) => c,
+    let (c, wan) = match establish(&rv, &mut incoming, &me, &contact, hello, &clock, &plan).await {
+        Ok(x) => x,
         Err(e) => {
             println!("Bağlantı kurulamadı ({e:#}).");
             queued();
@@ -727,6 +841,7 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
         args,
         &mailbox,
         crate::ChatMode::Deliver,
+        Some(wan),
     )
     .await?;
     if mailbox.undelivered(&peer)?.is_empty() {
@@ -743,10 +858,12 @@ pub async fn dial(
     contact: &Contact,
     hello: hop_core::handshake::LocalHello,
     clock: &MonoClock,
-) -> Result<Connected> {
+) -> Result<(Connected, Wan)> {
     let r = connect(store).await?;
     let me = r.identity.peer_id().to_string();
-    let (rv, mut incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
+    let plan = nat_plan(&r.sig).await;
+    let (rv, mut incoming) =
+        Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options(&plan)?);
     let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
     spawn_pump(
         store.dir().to_path_buf(),
@@ -783,7 +900,16 @@ pub async fn dial(
         "{} ile sunucu üzerinden bağlantı kuruluyor...",
         contact.name
     );
-    let c = establish(&rv, &mut incoming, &me, contact, wan_hello(hello), clock).await?;
+    let (c, wan) = establish(
+        &rv,
+        &mut incoming,
+        &me,
+        contact,
+        wan_hello(hello),
+        clock,
+        &plan,
+    )
+    .await?;
     println!("  yol: {} (doğrudan)", c.peer_ip);
-    Ok(c)
+    Ok((c, wan))
 }

@@ -110,6 +110,69 @@ impl ProbeKey {
     }
 }
 
+/// Oturum boyunca açık kalan sinyal bağı (sunucu üzerinden) için anahtar — Faz 3.5.
+///
+/// El sıkışmadaki Noise transport kanalı sıralı nonce kullanır ve oturum kurulunca bırakılır;
+/// bu bağ oturum sırrından ayrı türetilen anahtarla (`HKDF-Expand(S, "hop/v2 signal link")`)
+/// ve her mesajda rastgele nonce ile çalışır: sıra bozulsa da açılır, durum tutmaz. Gönderen
+/// `PeerIndex` AAD'dedir; kendi mesajımız bize yansıtılırsa açılmaz. Sunucu içeriği göremez.
+///
+/// ```text
+/// nonce[12] ‖ AEAD(k, nonce, aad = "hop/v2 link" ‖ gönderen u8, düz metin)
+/// ```
+pub struct LinkKey(Zeroizing<[u8; 32]>);
+
+const LINK_AAD: &[u8] = b"hop/v2 link";
+
+impl LinkKey {
+    pub fn new(secret: &SessionSecret) -> Self {
+        Self(secret.expand_label(b"hop/v2 signal link"))
+    }
+
+    fn cipher(&self) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(Key::from_slice(self.0.as_ref()))
+    }
+
+    fn aad(sender: PeerIndex) -> Vec<u8> {
+        let mut a = LINK_AAD.to_vec();
+        a.push(sender.as_u8());
+        a
+    }
+
+    /// `nonce` her mesaj için rastgele olmalı.
+    pub fn seal(&self, sender: PeerIndex, plaintext: &[u8], nonce: [u8; 12]) -> Vec<u8> {
+        let ct = self
+            .cipher()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &Self::aad(sender),
+                },
+            )
+            .expect("ChaCha20-Poly1305 şifreleme başarısız olmaz");
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    /// Karşı taraftan (`local` değil) gelen mesajı açar.
+    pub fn open(&self, local: PeerIndex, data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() < 12 + 16 {
+            return None;
+        }
+        self.cipher()
+            .decrypt(
+                Nonce::from_slice(&data[..12]),
+                Payload {
+                    msg: &data[12..],
+                    aad: &Self::aad(local.other()),
+                },
+            )
+            .ok()
+    }
+}
+
 /// Aday türü (§8.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateKind {
@@ -233,6 +296,27 @@ mod tests {
         assert_eq!(k.open(&p[..p.len() - 1], PeerIndex::B), None);
         let a = k.seal(ProbeKind::Ack, PeerIndex::B, [9; 8], [4; 12]);
         assert_eq!(k.open(&a, PeerIndex::A), Some((ProbeKind::Ack, [9; 8])));
+    }
+
+    #[test]
+    fn link_roundtrip_and_rejections() {
+        let s = SessionSecret::from_bytes([1; 32]);
+        let k = LinkKey::new(&s);
+        let m = k.seal(PeerIndex::A, b"aday listesi", [5; 12]);
+        assert_eq!(k.open(PeerIndex::B, &m).unwrap(), b"aday listesi");
+        assert!(
+            k.open(PeerIndex::A, &m).is_none(),
+            "kendi mesajımız yansıtıldı"
+        );
+        assert!(LinkKey::new(&SessionSecret::from_bytes([2; 32]))
+            .open(PeerIndex::B, &m)
+            .is_none());
+        let mut bad = m.clone();
+        bad[15] ^= 1;
+        assert!(k.open(PeerIndex::B, &bad).is_none());
+        assert!(k.open(PeerIndex::B, &m[..20]).is_none());
+        // Bağ anahtarı PROBE anahtarından farklı.
+        assert_ne!(k.0.as_ref(), ProbeKey::new(&s).0.as_ref());
     }
 
     #[test]

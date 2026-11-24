@@ -42,6 +42,11 @@ pub enum Command {
         ConfigChanges,
         oneshot::Sender<Result<(u32, u64), ProposeError>>,
     ),
+    /// Karşının bir adım için adayları (ör. sinyal bağından, adım 0).
+    PeerCandidates {
+        step: u64,
+        candidates: Vec<Candidate>,
+    },
     Close,
 }
 
@@ -397,6 +402,9 @@ async fn run(
                 }
                 Some(Command::ProposeConfig(changes, reply)) => {
                     let _ = reply.send(session.propose_config(changes, clock.now_ms()));
+                }
+                Some(Command::PeerCandidates { step, candidates }) => {
+                    session.add_peer_candidates(step, &candidates, clock.now_ms());
                 }
                 Some(Command::Close) => session.close(clock.now_ms()),
                 None => {

@@ -56,6 +56,15 @@ struct Peer {
 
 /// Bağlanır, kaydolur ve sinyal olaylarını rendezvous'a yönlendiren görevi başlatır.
 async fn peer(addr: &str, pin: [u8; 32], ips: Vec<IpAddr>) -> Peer {
+    peer_with_stun(addr, pin, ips, None).await
+}
+
+async fn peer_with_stun(
+    addr: &str,
+    pin: [u8; 32],
+    ips: Vec<IpAddr>,
+    stun: Option<std::net::SocketAddr>,
+) -> Peer {
     let id = Arc::new(Identity::generate(1));
     let (sig, ev) = SignalClient::start(SignalConfig::new(addr, pin), id.clone());
     sig.wait_connected(T).await.unwrap();
@@ -66,6 +75,7 @@ async fn peer(addr: &str, pin: [u8; 32], ips: Vec<IpAddr>) -> Peer {
         WanOptions {
             candidate_ips: Some(ips),
             probe_timeout: Duration::from_millis(1500),
+            stun,
             ..WanOptions::default()
         },
     );
@@ -160,9 +170,15 @@ async fn dial(
     let inc = &mut b.incoming;
     let accept = async {
         let i = timeout(T, inc.recv()).await.unwrap().unwrap();
-        rv_b.accept(i, &contacts_of_b, hello(), &clock).await
+        rv_b.accept(i, &contacts_of_b, hello(), &clock)
+            .await
+            .map(|(c, _)| c)
     };
-    let connect = a.rv.connect(b.id.public(), hello(), &clock);
+    let connect = async {
+        a.rv.connect(b.id.public(), hello(), &clock)
+            .await
+            .map(|(c, _)| c)
+    };
     tokio::join!(connect, accept)
 }
 
@@ -335,7 +351,7 @@ async fn two_machines() {
         .await
         .expect("karşı taraf çevrimiçi olmadı");
         let t = std::time::Instant::now();
-        let c = rv.connect(other.public(), hello(), &clock).await.unwrap();
+        let (c, _link) = rv.connect(other.public(), hello(), &clock).await.unwrap();
         println!("oturum kuruldu {:?}, karşı IP {}", t.elapsed(), c.peer_ip);
         let mut h = start(c, clock);
         for (i, wait) in [(1, 0u64), (2, 4_500), (3, 4_500)] {
@@ -352,7 +368,7 @@ async fn two_machines() {
             .await
             .expect("bağlantı isteği gelmedi")
             .unwrap();
-        let c = rv
+        let (c, _link) = rv
             .accept(inc, &[other.public().clone()], hello(), &clock)
             .await
             .unwrap();
@@ -367,4 +383,65 @@ async fn two_machines() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         println!("3 mesaja cevap verildi");
     }
+}
+
+/// Faz 3.5: PROBE soketinin dış adresi aday olur (STUN) ve oturum boyunca açık kalan sinyal
+/// bağı kontrol mesajlarını şifreli taşır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn srflx_candidates_and_signal_link() {
+    use hop_core::control::{Candidate, CandidateKind, ControlMsg};
+    use hop_core::stun::{attr, Class, Message};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Gözlenen kaynakla cevap veren STUN sunucusu.
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stun = sock.local_addr().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let c = asked.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            let Ok(req) = Message::decode(&buf[..n]) else {
+                continue;
+            };
+            c.fetch_add(1, Ordering::SeqCst);
+            let mut resp = Message::new(Class::Success, req.method, req.txid);
+            resp.add_xor_address(attr::XOR_MAPPED_ADDRESS, from);
+            sock.send_to(&resp.encode(None, true), from).await.unwrap();
+        }
+    });
+
+    let (addr, pin) = start_server().await;
+    let lo: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+    let a = peer_with_stun(&addr, pin, lo.clone(), Some(stun)).await;
+    let mut b = peer_with_stun(&addr, pin, lo, Some(stun)).await;
+    befriend(&a, &b).await;
+    let clock = MonoClock::new();
+    let rv_b = b.rv.clone();
+    let known = vec![a.id.public().clone()];
+    let accept = async {
+        let inc = timeout(T, b.incoming.recv()).await.unwrap().unwrap();
+        rv_b.accept(inc, &known, hello(), &clock).await
+    };
+    let (ra, rb) = tokio::join!(a.rv.connect(b.id.public(), hello(), &clock), accept);
+    let ((ca, mut la), (cb, mut lb)) = (ra.unwrap(), rb.unwrap());
+    assert_eq!(ca.peer_ip, cb.peer_ip);
+    assert!(
+        asked.load(Ordering::SeqCst) >= 2,
+        "iki taraf da STUN'a sormalı"
+    );
+
+    // Bağ: A'dan B'ye ve geri, sunucu üzerinden (içerik şifreli).
+    let msg = ControlMsg::Candidates {
+        step: 0,
+        candidates: vec![Candidate {
+            kind: CandidateKind::ServerReflexive,
+            addr: "203.0.113.5:4000".parse().unwrap(),
+        }],
+    };
+    la.send(&msg).await.unwrap();
+    assert_eq!(timeout(T, lb.recv()).await.unwrap().unwrap(), msg);
+    lb.send(&msg).await.unwrap();
+    assert_eq!(timeout(T, la.recv()).await.unwrap().unwrap(), msg);
 }

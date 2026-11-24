@@ -417,7 +417,7 @@ async fn main() -> Result<()> {
                 .contact(&name)?
                 .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
             let clock = MonoClock::new();
-            let c = remote::dial(&store, &contact, session.hello()?, &clock).await?;
+            let (c, wan) = remote::dial(&store, &contact, session.hello()?, &clock).await?;
             let mailbox = Mailbox::new(store.dir());
             run_chat(
                 c,
@@ -426,6 +426,7 @@ async fn main() -> Result<()> {
                 session,
                 &mailbox,
                 ChatMode::Interactive { close_on_eof: true },
+                Some(wan),
             )
             .await?;
         }
@@ -669,6 +670,7 @@ async fn listen(store: &Store, bind: SocketAddr, args: SessionArgs) -> Result<()
                     args,
                     &mailbox,
                     ChatMode::Interactive { close_on_eof: true },
+                    None,
                 )
                 .await
                 .map(|_| ());
@@ -702,6 +704,7 @@ async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Re
         args,
         &mailbox,
         ChatMode::Interactive { close_on_eof: true },
+        None,
     )
     .await
     .map(|_| ())
@@ -724,6 +727,7 @@ pub(crate) async fn run_chat(
     args: SessionArgs,
     mailbox: &Mailbox,
     mode: ChatMode,
+    wan: Option<remote::Wan>,
 ) -> Result<()> {
     let e = c.established;
     if e.params.mode == Mode::Tcp && !e.remote_caps.tcp_direct {
@@ -752,8 +756,13 @@ pub(crate) async fn run_chat(
     );
     session.set_tcp_allowed(e.remote_caps.tcp_direct);
     session.set_rekey_interval(args.rekey_interval.saturating_mul(1000));
-    let mut handle = driver::spawn(session, c.peer_ip, clock);
-    chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode).await
+    let (opts, link) = match wan {
+        Some(w) => (w.opts, Some(w.link)),
+        None => (driver::DriverOptions::default(), None),
+    };
+    let mut handle = driver::spawn_with(session, c.peer_ip, clock, opts);
+    let link_tx = link.map(|l| remote::spawn_link_bridge(l, handle.commands.clone()));
+    chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode, link_tx).await
 }
 
 fn print_help() {
@@ -827,6 +836,7 @@ async fn chat_loop(
     peer_id: &str,
     mailbox: &Mailbox,
     mode: ChatMode,
+    link_tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, Vec<hop_core::control::Candidate>)>>,
 ) -> Result<()> {
     // Oturum başında bu kişi için bekleyen (makbuzu gelmemiş) mesajları gönder.
     let pending = mailbox.undelivered(peer_id)?;
@@ -995,9 +1005,15 @@ async fn chat_loop(
                 Some(Event::Rekeyed { step, epoch }) => tracing::info!(
                     "🔑 oturum anahtarları yenilendi (adım {step}'ten itibaren, #{epoch})"
                 ),
-                Some(Event::LocalCandidates { step, candidates }) => tracing::debug!(
-                    "adım {step} yerel adayları: {candidates:?}"
-                ),
+                Some(Event::LocalCandidates { step, candidates }) => {
+                    tracing::debug!("adım {step} yerel adayları: {candidates:?}");
+                    // Adım 0'da henüz çalışan yol yok: adaylar sunucu üzerinden (sinyal bağı).
+                    if step == 0 {
+                        if let Some(tx) = &link_tx {
+                            let _ = tx.send((step, candidates));
+                        }
+                    }
+                }
                 Some(Event::Config(ev)) => match ev {
                     ConfigEvent::Accepted { effective_step, .. } => println!("  ✓ {peer} öneriyi kabul etti; adım {effective_step}'te geçerli"),
                     ConfigEvent::Rejected { reason, .. } => println!("  ✗ öneri uygulanmadı: {}", reject_text(reason)),

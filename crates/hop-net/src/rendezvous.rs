@@ -26,9 +26,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hop_core::control::ControlMsg;
 use hop_core::handshake::{Handshake, HandshakeError, LocalHello, Pattern};
 use hop_core::identity::{Identity, PublicIdentity};
-use hop_core::probe::{decode_candidates, encode_candidates, Candidate, ProbeKey};
+use hop_core::probe::{
+    decode_candidates, encode_candidates, Candidate, CandidateKind, LinkKey, ProbeKey,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -47,6 +50,8 @@ mod ty {
     pub const CANDS: u8 = 3;
     pub const SELECT: u8 = 4;
     pub const ABORT: u8 = 5;
+    /// Oturum boyunca: bağ anahtarıyla şifreli kontrol mesajı (Faz 3.5).
+    pub const LINK: u8 = 6;
 }
 
 #[derive(Debug, Clone)]
@@ -57,12 +62,16 @@ pub struct WanOptions {
     pub message_timeout: Duration,
     /// PROBE ile yol bulma süresi.
     pub probe_timeout: Duration,
+    /// STUN sunucusu: verilirse PROBE soketinin dış adresi de aday olur (NAT arkasında
+    /// IPv4 için gerekli; yerel adres dışarıdan erişilemez). Faz 3.5.
+    pub stun: Option<SocketAddr>,
 }
 
 impl Default for WanOptions {
     fn default() -> Self {
         Self {
             candidate_ips: None,
+            stun: None,
             message_timeout: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(5),
         }
@@ -258,12 +267,27 @@ impl Rendezvous {
         }
     }
 
-    fn local_candidates(&self, socks: &ProbeSockets) -> Result<Vec<Candidate>, WanError> {
+    async fn local_candidates(&self, socks: &ProbeSockets) -> Result<Vec<Candidate>, WanError> {
         let ips = match &self.inner.opts.candidate_ips {
             Some(ips) => ips.clone(),
             None => local_ips(),
         };
-        let c = socks.candidates(&ips);
+        let mut c = socks.candidates(&ips);
+        // NAT arkasında yerel IPv4 dışarıdan erişilemez: dış (STUN) adres de aday.
+        if let (Some(stun), Some(sock)) = (self.inner.opts.stun, socks.v4()) {
+            match crate::stun::binding(sock, stun, Duration::from_millis(1500)).await {
+                Ok(mapped) if !c.iter().any(|x| x.addr == mapped) => {
+                    c.push(Candidate {
+                        kind: CandidateKind::ServerReflexive,
+                        addr: mapped,
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!("PROBE soketi için STUN: {e}"),
+            }
+        }
+        c.sort_by_key(Candidate::priority);
+        c.truncate(hop_core::probe::MAX_CANDIDATES);
         if c.is_empty() {
             return Err(WanError::NoCandidates);
         }
@@ -276,18 +300,43 @@ impl Rendezvous {
         remote: &PublicIdentity,
         hello: LocalHello,
         clock: &MonoClock,
-    ) -> Result<Connected, WanError> {
+    ) -> Result<(Connected, SignalLink), WanError> {
         let peer = remote.peer_id().to_string();
-        let (sid, mut rx, _guard) = self.open_route(&peer);
+        let (sid, mut rx, guard) = self.open_route(&peer);
         let result = self
             .connect_inner(&peer, sid, &mut rx, remote, hello, clock)
             .await;
-        if let Err(e) = &result {
-            if !matches!(e, WanError::Aborted(_) | WanError::Signal(_)) {
-                self.abort(&peer, &sid, &e.to_string()).await;
+        match result {
+            Ok(c) => {
+                let link = self.link(&c, peer, sid, rx, guard);
+                Ok((c, link))
+            }
+            Err(e) => {
+                if !matches!(e, WanError::Aborted(_) | WanError::Signal(_)) {
+                    self.abort(&peer, &sid, &e.to_string()).await;
+                }
+                Err(e)
             }
         }
-        result
+    }
+
+    fn link(
+        &self,
+        c: &Connected,
+        peer: String,
+        sid: [u8; 8],
+        rx: mpsc::UnboundedReceiver<Msg>,
+        guard: RouteGuard,
+    ) -> SignalLink {
+        SignalLink {
+            rv: self.clone(),
+            peer,
+            sid,
+            rx,
+            _guard: guard,
+            key: LinkKey::new(&c.established.secret),
+            local: c.established.local_index,
+        }
     }
 
     async fn connect_inner(
@@ -300,7 +349,7 @@ impl Rendezvous {
         clock: &MonoClock,
     ) -> Result<Connected, WanError> {
         let socks = ProbeSockets::bind().await?;
-        let mine = self.local_candidates(&socks)?;
+        let mine = self.local_candidates(&socks).await?;
 
         let mut hs = Handshake::initiate_ik(&self.inner.identity, remote, hello)?;
         self.send(peer, ty::HS0, &sid, &hs.write_message(clock.now_ms())?)
@@ -370,15 +419,22 @@ impl Rendezvous {
         contacts: &[PublicIdentity],
         hello: LocalHello,
         clock: &MonoClock,
-    ) -> Result<Connected, WanError> {
+    ) -> Result<(Connected, SignalLink), WanError> {
         let (from, sid) = (inc.from.clone(), inc.sid);
         let result = self.accept_inner(&mut inc, contacts, hello, clock).await;
-        if let Err(e) = &result {
-            if !matches!(e, WanError::Aborted(_) | WanError::Signal(_)) {
-                self.abort(&from, &sid, &e.to_string()).await;
+        match result {
+            Ok(c) => {
+                let Incoming { rx, _guard, .. } = inc;
+                let link = self.link(&c, from, sid, rx, _guard);
+                Ok((c, link))
+            }
+            Err(e) => {
+                if !matches!(e, WanError::Aborted(_) | WanError::Signal(_)) {
+                    self.abort(&from, &sid, &e.to_string()).await;
+                }
+                Err(e)
             }
         }
-        result
     }
 
     async fn accept_inner(
@@ -405,7 +461,7 @@ impl Rendezvous {
         self.send(&inc.from, ty::HS1, &inc.sid, &msg1).await?;
 
         let socks = ProbeSockets::bind().await?;
-        let mine = self.local_candidates(&socks)?;
+        let mine = self.local_candidates(&socks).await?;
         let ct = est.signaling.encrypt(&encode_candidates(&mine))?;
         self.send(&inc.from, ty::CANDS, &inc.sid, &ct).await?;
         let theirs = decode_candidates(
@@ -474,4 +530,51 @@ fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).expect("işletim sisteminin rastgele sayı üreteci");
     b
+}
+
+/// Oturum boyunca sunucu üzerinden açık kalan şifreli bağ (Faz 3.5). Doğrudan yol yokken
+/// (adım 0, acil durum) kontrol mesajlarını (`CANDIDATES`, ileride `EMERGENCY`) taşır.
+/// İçerik [`LinkKey`] ile şifrelidir; sunucu göremez. Bırakılınca yönlendirme kaydı silinir.
+pub struct SignalLink {
+    rv: Rendezvous,
+    peer: String,
+    sid: [u8; 8],
+    rx: mpsc::UnboundedReceiver<Msg>,
+    _guard: RouteGuard,
+    key: LinkKey,
+    local: hop_core::schedule::PeerIndex,
+}
+
+impl std::fmt::Debug for SignalLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignalLink")
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+impl SignalLink {
+    /// Kontrol mesajını sunucu üzerinden gönderir.
+    pub async fn send(&self, msg: &ControlMsg) -> Result<(), WanError> {
+        let plain = msg.encode().map_err(|_| WanError::Malformed)?;
+        let sealed = self.key.seal(self.local, &plain, random());
+        self.rv.send(&self.peer, ty::LINK, &self.sid, &sealed).await
+    }
+
+    /// Sıradaki kontrol mesajı. Doğrulanamayan ya da bozuk mesajlar atlanır; bağ
+    /// kapanınca (rendezvous düştü) `None`.
+    pub async fn recv(&mut self) -> Option<ControlMsg> {
+        loop {
+            let (t, body) = self.rx.recv().await?;
+            if t != ty::LINK {
+                continue; // geç gelen el sıkışma mesajları, ABORT
+            }
+            let Some(plain) = self.key.open(self.local, &body) else {
+                continue;
+            };
+            if let Ok(m) = ControlMsg::decode(&plain) {
+                return Some(m);
+            }
+        }
+    }
 }

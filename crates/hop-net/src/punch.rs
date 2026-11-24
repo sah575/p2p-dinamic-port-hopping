@@ -59,6 +59,11 @@ impl ProbeSockets {
         out
     }
 
+    /// IPv4 soketi (STUN ile dış adres öğrenmek için).
+    pub fn v4(&self) -> Option<&UdpSocket> {
+        self.v4.as_ref()
+    }
+
     fn for_addr(&self, addr: &SocketAddr) -> Option<&UdpSocket> {
         match addr {
             SocketAddr::V4(_) => self.v4.as_ref(),
