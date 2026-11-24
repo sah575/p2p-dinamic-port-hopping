@@ -222,9 +222,32 @@ async fn main() -> Result<()> {
             );
             tokio::select! {
                 _ = serve(listener, server) => {}
-                _ = tokio::signal::ctrl_c() => tracing::info!("kapatılıyor"),
+                _ = shutdown_signal() => tracing::info!("kapatılıyor"),
             }
         }
     }
     Ok(())
+}
+
+/// Ctrl+C ya da (Unix'te) systemd'nin gönderdiği SIGTERM.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

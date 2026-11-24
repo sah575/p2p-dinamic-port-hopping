@@ -519,7 +519,7 @@ impl Actor {
             loop {
                 match ws.next().await {
                     None => return Err(End::Lost("sunucu bağlantıyı kapattı".into())),
-                    Some(Err(e)) => return Err(End::Lost(e.to_string())),
+                    Some(Err(e)) => return Err(End::Lost(ws_error(&e))),
                     Some(Ok(Message::Text(t))) => {
                         return serde_json::from_str::<Envelope<ServerMsg>>(&t)
                             .map(|e| e.body)
@@ -602,7 +602,7 @@ impl Actor {
                 msg = ws.next() => {
                     let text = match msg {
                         None => break End::Lost("sunucu bağlantıyı kapattı".into()),
-                        Some(Err(e)) => break End::Lost(e.to_string()),
+                        Some(Err(e)) => break End::Lost(ws_error(&e)),
                         Some(Ok(Message::Text(t))) => t,
                         Some(Ok(Message::Close(_))) => break End::Lost("sunucu bağlantıyı kapattı".into()),
                         Some(Ok(_)) => continue,
@@ -680,7 +680,32 @@ async fn send(ws: &mut ClientStream, id: Option<u64>, msg: &ClientMsg) -> Result
     let text = serde_json::to_string(&Envelope::new(id, msg)).expect("serileştirme");
     ws.send(Message::Text(text))
         .await
-        .map_err(|e| End::Lost(e.to_string()))
+        .map_err(|e| End::Lost(ws_error(&e)))
+}
+
+/// WebSocket hatasını kullanıcıya anlaşılır metne çevirir. Sunucu yeniden başlatıldığında
+/// bağlantı TLS kapanışı yapılmadan kesilir; rustls'in iç hata metni yerine bunu söyleriz.
+fn ws_error(e: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+    use tokio_tungstenite::tungstenite::Error as E;
+    match e {
+        E::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            "sunucu bağlantıyı beklenmedik şekilde kapattı".into()
+        }
+        E::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            "bağlantı koptu".into()
+        }
+        E::ConnectionClosed | E::AlreadyClosed => "sunucu bağlantıyı kapattı".into(),
+        E::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            "sunucu bağlantıyı beklenmedik şekilde kapattı".into()
+        }
+        other => other.to_string(),
+    }
 }
 
 /// Eşzamanlı yeniden bağlanmaları dağıtmak için süreyi %50–100 arasına rastgele çeker.
