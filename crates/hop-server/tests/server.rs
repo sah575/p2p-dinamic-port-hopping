@@ -107,6 +107,7 @@ async fn auth_register_with_invite_and_reconnect() {
         peer_id,
         registered,
         nickname,
+        stun,
     } = welcome
     else {
         panic!("welcome bekleniyordu: {welcome:?}");
@@ -114,6 +115,7 @@ async fn auth_register_with_invite_and_reconnect() {
     assert_eq!(peer_id, alice.peer_id().to_string());
     assert!(!registered);
     assert_eq!(nickname, None);
+    assert!(stun.is_empty(), "STUN ayarlanmadıysa bildirilmez");
 
     // Kapalı sunucu: davetsiz kayıt yok, yanlış kod yok.
     send(

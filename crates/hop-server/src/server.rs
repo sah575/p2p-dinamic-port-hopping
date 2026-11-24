@@ -51,6 +51,8 @@ pub struct Options {
     pub friend_requests_per_hour: f64,
     /// TURN (coturn) ayarlıysa kimlik bilgisi verilir.
     pub turn: Option<TurnConfig>,
+    /// İstemcilere `welcome` ile bildirilen STUN adresleri (NAT tespiti).
+    pub stun_addrs: Vec<SocketAddr>,
 }
 
 impl Default for Options {
@@ -64,6 +66,7 @@ impl Default for Options {
             lookups_per_min: 30.0,
             friend_requests_per_hour: 20.0,
             turn: None,
+            stun_addrs: Vec::new(),
         }
     }
 }
@@ -389,6 +392,13 @@ impl Conn {
                         peer_id,
                         registered: account.is_some(),
                         nickname: account.and_then(|a| a.nickname),
+                        stun: self
+                            .server
+                            .opts
+                            .stun_addrs
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect(),
                     }],
                     Next::Continue,
                 )

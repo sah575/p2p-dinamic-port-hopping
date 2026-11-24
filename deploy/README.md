@@ -30,7 +30,8 @@ ssh root@SUNUCU 'cd /root/hop-deploy && grep hop-server SHA256SUMS | sha256sum -
 - coturn sırrını (`/etc/hop/turn.secret`) `hop` kullanıcısına kopyalar
 - `hop-server.service` (443/tcp, kapalı kayıt, `--turn-url turn:<IP>:3478?transport=udp`)
   ve günlük `hop-backup.timer` (03:30, 7 yedek)
-- UFW: 443/tcp
+- ikinci STUN portu `3480/udp` (NAT tespiti; coturn 3478 ile birlikte istemcilere `welcome` ile bildirilir)
+- UFW: 443/tcp, 3480/udp
 
 ## Günlük işler
 

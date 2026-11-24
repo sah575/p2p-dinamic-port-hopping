@@ -14,6 +14,7 @@
 //! [`SignalClient::shutdown`] / tüm tutamaçlar bırakıldı.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +63,8 @@ pub enum ConnState {
         peer_id: String,
         registered: bool,
         nickname: Option<String>,
+        /// Sunucunun bildirdiği STUN adresleri (çözülemeyenler atlanır).
+        stun: Vec<SocketAddr>,
     },
     /// Bağlantı yok; `retry_in` sonra yeniden denenecek.
     Waiting {
@@ -542,6 +545,7 @@ impl Actor {
             peer_id,
             registered,
             nickname,
+            stun,
         } = welcome
         else {
             unreachable!()
@@ -551,6 +555,7 @@ impl Actor {
             peer_id,
             registered,
             nickname: nickname.clone(),
+            stun: stun.iter().filter_map(|a| a.parse().ok()).collect(),
         });
         let _ = self.events.send(Event::Connected {
             registered,

@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! hop-server init   --dir /var/lib/hop      # sertifika + veritabanı, parmak izini yazdırır
-//! hop-server run    --dir /var/lib/hop --listen 0.0.0.0:443
+//! hop-server run    --dir /var/lib/hop --listen 0.0.0.0:443 \
+//!     [--turn-url turn:IP:3478?transport=udp] [--stun-listen 0.0.0.0:3480 --stun-addr IP:3478,IP:3480]
 //! hop-server invite create --dir /var/lib/hop [--ttl-hours 72]
 //! hop-server invite list   --dir /var/lib/hop
 //! hop-server fingerprint   --dir /var/lib/hop
@@ -59,6 +60,13 @@ enum Cmd {
         /// TURN kimlik bilgisinin geçerlilik süresi (dakika)
         #[arg(long, default_value_t = 10)]
         turn_ttl_min: u64,
+        /// İkinci portta STUN Binding cevaplayıcı (NAT tespiti), ör. `0.0.0.0:3480`
+        #[arg(long)]
+        stun_listen: Option<SocketAddr>,
+        /// İstemcilere bildirilecek STUN adresleri (virgülle), ör.
+        /// `188.132.198.43:3478,188.132.198.43:3480`
+        #[arg(long = "stun-addr", value_delimiter = ',')]
+        stun_addrs: Vec<SocketAddr>,
     },
     /// coturn `static-auth-secret` değerini yazdırır (yoksa üretir)
     TurnSecret {
@@ -186,6 +194,8 @@ async fn main() -> Result<()> {
             open_registration,
             turn_urls,
             turn_ttl_min,
+            stun_listen,
+            stun_addrs,
         } => {
             let d = ServerDir::new(dir);
             let turn = if turn_urls.is_empty() {
@@ -207,6 +217,7 @@ async fn main() -> Result<()> {
                 Options {
                     open_registration,
                     turn,
+                    stun_addrs,
                     ..Options::default()
                 },
             ));
@@ -220,6 +231,13 @@ async fn main() -> Result<()> {
                 turn = turn_enabled,
                 "hop-server çalışıyor"
             );
+            if let Some(addr) = stun_listen {
+                let sock = tokio::net::UdpSocket::bind(addr)
+                    .await
+                    .with_context(|| format!("STUN {addr} dinlenemedi"))?;
+                tracing::info!(%addr, "STUN cevaplayıcı çalışıyor");
+                tokio::spawn(hop_server::stun::serve(sock));
+            }
             tokio::select! {
                 _ = serve(listener, server) => {}
                 _ = shutdown_signal() => tracing::info!("kapatılıyor"),

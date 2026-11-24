@@ -7,4 +7,5 @@ pub mod certs;
 pub mod db;
 pub mod online;
 pub mod server;
+pub mod stun;
 pub mod turn;

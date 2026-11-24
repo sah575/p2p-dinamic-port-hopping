@@ -10,7 +10,7 @@ Type=simple
 User=hop
 Group=hop
 EnvironmentFile=-/etc/hop/hop-server.env
-ExecStart=/usr/local/bin/hop-server run --dir /var/lib/hop --listen ${HOP_LISTEN} --turn-url ${HOP_TURN_URL}
+ExecStart=/usr/local/bin/hop-server run --dir /var/lib/hop --listen ${HOP_LISTEN} --turn-url ${HOP_TURN_URL} --stun-listen ${HOP_STUN_LISTEN} --stun-addr ${HOP_STUN_ADDRS}
 Restart=on-failure
 RestartSec=2
 

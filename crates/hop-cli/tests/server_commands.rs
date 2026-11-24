@@ -429,3 +429,47 @@ async fn live_chat_messages_get_receipts_and_history() {
         std::fs::remove_dir_all(h).unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nat_diagnostic_uses_server_stun() {
+    // İki STUN cevaplayıcı (hop-server'ınki), sunucu bunları `welcome` ile bildirir.
+    let mut stun = Vec::new();
+    for _ in 0..2 {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stun.push(sock.local_addr().unwrap());
+        tokio::spawn(hop_server::stun::serve(sock));
+    }
+    let ck = rcgen::generate_simple_self_signed(vec![tls::SERVER_NAME.to_string()]).unwrap();
+    let pin = tls::fingerprint(ck.cert.der());
+    let server = Arc::new(Server::new(
+        Db::open_in_memory().unwrap(),
+        pin,
+        TlsAcceptor::from(
+            tls::server_config(
+                ck.cert.pem().as_bytes(),
+                ck.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap(),
+        ),
+        Options {
+            stun_addrs: stun.clone(),
+            ..Options::default()
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(listener, server));
+
+    let h = home("nat");
+    ok(&h, &["init", "--key-store", "file"]).await;
+    ok(
+        &h,
+        &["server", "set", &addr, "--pin", &tls::format_pin(&pin)],
+    )
+    .await;
+    let out = ok(&h, &["nat"]).await;
+    // Yerel ağda (127.0.0.1) dış adres = yerel adres.
+    assert!(out.contains("NAT yok"), "{out}");
+    assert_eq!(out.matches("dış adres").count(), 2, "{out}");
+    std::fs::remove_dir_all(h).unwrap();
+}

@@ -152,6 +152,8 @@ enum Cmd {
     Reject { who: String },
     /// Arkadaş listesi ve çevrimiçi durumu
     Friends,
+    /// Tanılama: bu ağın NAT türünü ölçer (doğrudan bağlantı şansı)
+    Nat,
     /// Tanılama: sunucudan kısa ömürlü TURN kimlik bilgisi alır
     Turn {
         #[arg(long)]
@@ -451,6 +453,7 @@ async fn main() -> Result<()> {
         Cmd::Reject { who } => remote::respond(&store, &who, false).await?,
         Cmd::Friends => remote::friends(&store).await?,
         Cmd::Turn { show_password } => remote::turn(&store, show_password).await?,
+        Cmd::Nat => remote::nat(&store).await?,
         Cmd::Online { session } => remote::online(&store, session).await?,
         Cmd::Send { name, text } => remote::send(&store, &name, &text.join(" ")).await?,
         Cmd::Outbox => print_outbox(&store)?,

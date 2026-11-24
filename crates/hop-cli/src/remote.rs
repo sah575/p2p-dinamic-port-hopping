@@ -289,6 +289,40 @@ pub async fn respond(store: &Store, who: &str, accept: bool) -> Result<()> {
     out
 }
 
+/// Tanılama: bu ağın NAT davranışını sunucunun STUN adresleriyle ölçer.
+pub async fn nat(store: &Store) -> Result<()> {
+    let r = connect(store).await?;
+    let stun = match r.sig.state() {
+        hop_net::signaling::ConnState::Connected { stun, .. } => stun,
+        _ => Vec::new(),
+    };
+    r.close().await;
+    if stun.is_empty() {
+        bail!("sunucu STUN adresi bildirmiyor (eski sunucu ya da `--stun-addr` ayarlanmamış)");
+    }
+    let rep = hop_net::nat::detect(&stun, Duration::from_secs(2)).await?;
+    println!("yerel adres:  {}", rep.local);
+    for s in &stun {
+        match rep.mapped.iter().find(|(srv, _)| srv == s) {
+            Some((_, m)) => println!("  {s:<22} → dış adres {m}"),
+            None => println!("  {s:<22} → cevap yok"),
+        }
+    }
+    println!("sonuç:        {}", rep.behavior.describe());
+    use hop_net::nat::NatBehavior as B;
+    let strategy = match rep.behavior {
+        B::NoNat | B::PortPreserving => "doğrudan bağlantı kolay; adım başı STUN gerekmez",
+        B::EndpointIndependent => "doğrudan bağlantı mümkün (her adımda STUN + delme)",
+        B::EndpointDependent => {
+            "doğrudan bağlantı ancak karşı taraf daha serbest bir NAT'taysa; yoksa relay"
+        }
+        B::Unknown => "kesin değil; doğrudan yol denenir, olmazsa relay",
+        B::Blocked => "UDP engelli görünüyor; relay de çalışmayabilir",
+    };
+    println!("strateji:     {strategy}");
+    Ok(())
+}
+
 /// Tanılama: sunucudan kısa ömürlü TURN kimlik bilgisi alır.
 pub async fn turn(store: &Store, show_password: bool) -> Result<()> {
     let r = connect(store).await?;

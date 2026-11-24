@@ -112,6 +112,10 @@ pub enum ServerMsg {
         peer_id: String,
         registered: bool,
         nickname: Option<String>,
+        /// Sunucunun önerdiği STUN adresleri (`ip:port`), NAT tespiti için. Aynı IP'de iki
+        /// farklı port olmalı (coturn + hop-server). Eski sunucularda boş.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stun: Vec<String>,
     },
     Registered {
         peer_id: String,

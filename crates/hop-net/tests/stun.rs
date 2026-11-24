@@ -133,3 +133,72 @@ async fn live_server() {
         .unwrap();
     assert_eq!(again, mapped);
 }
+
+/// İki sahte sunucu; ikincisi dış portu +1 bildirir (simetrik NAT benzetimi).
+async fn mapping_server(port_shift: u16) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, mut from) = sock.recv_from(&mut buf).await.unwrap();
+            let Ok(req) = Message::decode(&buf[..n]) else {
+                continue;
+            };
+            let to = from;
+            from.set_port(from.port() + port_shift);
+            let mut resp = Message::new(Class::Success, req.method, req.txid);
+            resp.add_xor_address(attr::XOR_MAPPED_ADDRESS, from);
+            sock.send_to(&resp.encode(None, true), to).await.unwrap();
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn nat_detection_against_fake_servers() {
+    use hop_net::nat::{detect, NatBehavior};
+    let t = Duration::from_millis(500);
+    // NAT yok: iki sunucu da yerel adresi görür.
+    let (s1, s2) = (mapping_server(0).await, mapping_server(0).await);
+    let r = detect(&[s1, s2], t).await.unwrap();
+    assert_eq!(r.behavior, NatBehavior::NoNat);
+    assert_eq!(r.mapped.len(), 2);
+    // Hedefe göre değişen dış port: simetrik.
+    let s3 = mapping_server(1).await;
+    assert_eq!(
+        detect(&[s1, s3], t).await.unwrap().behavior,
+        NatBehavior::EndpointDependent
+    );
+    // Biri cevap vermiyor: yerel adres göründüğü için yine NAT yok; ikisi de yoksa engelli.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead = silent.local_addr().unwrap();
+    assert_eq!(
+        detect(&[s1, dead], t).await.unwrap().behavior,
+        NatBehavior::NoNat
+    );
+    assert_eq!(
+        detect(&[dead], t).await.unwrap().behavior,
+        NatBehavior::Blocked
+    );
+}
+
+/// Gerçek sunucuya karşı: `HOP_STUN=IP:3478,IP:3480 cargo test -p hop-net --test stun live_nat -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_nat() {
+    let servers: Vec<SocketAddr> = std::env::var("HOP_STUN")
+        .expect("HOP_STUN")
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let r = hop_net::nat::detect(&servers, Duration::from_secs(2))
+        .await
+        .unwrap();
+    println!(
+        "yerel {} · {:?} · {}",
+        r.local,
+        r.mapped,
+        r.behavior.describe()
+    );
+}

@@ -7,7 +7,7 @@
 # - TLS sertifikası ilk kurulumda üretilir; sonra ASLA yeniden üretilmez (istemciler
 #   parmak izini sabitler)
 # - TURN sırrı coturn ile paylaşılır: /etc/hop/turn.secret → /var/lib/hop/turn.secret
-# - UFW: 443/tcp
+# - UFW: 443/tcp, 3480/udp (NAT tespiti için ikinci STUN portu)
 set -euo pipefail
 
 BIN=${1:?hop-server ikilisinin yolu}
@@ -39,6 +39,8 @@ install -d -m 0755 /etc/hop
 cat > /etc/hop/hop-server.env <<EOF
 HOP_LISTEN=0.0.0.0:443
 HOP_TURN_URL=turn:${PUBLIC_IP}:3478?transport=udp
+HOP_STUN_LISTEN=0.0.0.0:3480
+HOP_STUN_ADDRS=${PUBLIC_IP}:3478,${PUBLIC_IP}:3480
 EOF
 chmod 0644 /etc/hop/hop-server.env
 chmod 0755 /etc/hop
@@ -54,6 +56,7 @@ systemctl restart hop-server
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
   ufw allow 443/tcp comment 'hop-server WSS' >/dev/null
+  ufw allow 3480/udp comment 'hop-server STUN (NAT tespiti)' >/dev/null
 fi
 
 sleep 1

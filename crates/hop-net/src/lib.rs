@@ -9,6 +9,7 @@
 
 pub mod driver;
 pub mod lan;
+pub mod nat;
 pub mod punch;
 pub mod rendezvous;
 pub mod signaling;
