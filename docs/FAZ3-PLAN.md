@@ -61,6 +61,7 @@ Tek IP'li sunucuda (ikinci IP alınmadı) en önemli soru "simetrik mi?" sorusud
 - İstemci aynı soketten coturn `3478`'e ve hop-server `3480`'e sorar; iki dış port farklıysa
   **port/adres bağımlı (simetrik)** eşleme. Aynıysa ve dış port = yerel port ise **port koruyan**.
 - Sonuç ağ başına (yerel IP + ağ geçidi) önbelleğe alınır; ağ değişince yeniden ölçülür.
+- **Yapıldı (3.2):** `hop_server::stun` (yalnızca Binding, IP başına 5/sn oran sınırı), `welcome` STUN adreslerini taşır, `hop_net::nat` (sınıflandırma + önbellek), `hop nat` tanılama komutu. VDS'de `3480/udp` açık (`HOP_STUN_LISTEN`, `HOP_STUN_ADDRS`). **Ölçüm (ev ağı):** Mac ve Kali'de iki porta da aynı dış adres, dış port = yerel port → port koruyan, uç noktadan bağımsız NAT.
 - Kullanım: simetrikse adım başı STUN boşuna yapılmaz, relay adayı baştan hazırlanır; port koruyansa
   adım başı STUN atlanır (gizlilik, §5).
 
@@ -119,7 +120,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 
 ## 4. Sunucu tarafı değişiklikler (VDS — her biri ayrıca onaya sunulacak)
 
-- hop-server: `3480/udp` STUN Binding cevaplayıcı (+ UFW kuralı).
+- hop-server: `3480/udp` STUN Binding cevaplayıcı (+ UFW kuralı) — **yapıldı (3.2)**.
 - coturn: gerekirse `user-quota` 4 → 6.
 - Değişiklik yok: hop-server protokolü (sinyal blob'ları zaten opak).
 
@@ -156,7 +157,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | # | İş | Issue | Bağımlılık | Kaba süre |
 |---|---|---|---|---|
 | 3.1 ✅ | STUN kodlayıcı (sans-io) + RFC 5769 vektörleri + hop-net istemcisi | #27 | — | 1 gün |
-| 3.2 | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
+| 3.2 ✅ | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
 | 3.3 | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
 | 3.4 | Oturumda adım başı adaylar: dolu `HOP_ANNOUNCE`, yol başına karşı adres, PROBE doğrulama, prflx | #28 | 3.1, 3.3 | 3 gün |
 | 3.5 | İlk bağlantıda srflx adayları ve hole punching (rendezvous) | #28 | 3.2, 3.4 | 1 gün |
