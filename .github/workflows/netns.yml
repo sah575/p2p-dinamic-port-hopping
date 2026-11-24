@@ -1,0 +1,30 @@
+name: NAT matrisi
+
+# Gerçek NAT matrisi (Faz 3.9): Linux network namespace + iptables NAT + netem, gerçek
+# hop-server + coturn + iki hop istemcisi. Ayrıntı: tests/netns/nat-matrix.sh
+on:
+  push:
+    branches: [main, "netns/**"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nat-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Araçlar
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq coturn conntrack iptables iproute2
+          # Paketin kurduğu servis kendi portlarını tutmasın; testte ns içinde ayrıca çalışır.
+          sudo systemctl stop coturn || true
+      - name: Derle
+        run: cargo build --release -p hop-cli -p hop-server
+      - name: Matris
+        run: sudo tests/netns/nat-matrix.sh target/release
