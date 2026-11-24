@@ -2727,4 +2727,219 @@ mod tests {
         assert_eq!(n.b.status(n.now).peer_addr, before.peer_addr);
         assert!(!n.b.is_closed());
     }
+
+    // ---- NAT arkasında oturum (3.3 benzetimi; 3.4'ün temel çizgisi) ----
+
+    use crate::netsim::{HostId, NatConfig, World};
+
+    /// İki oturumu bellekteki dünya (NAT'lar dahil) üzerinden çalıştırır.
+    struct NatNet {
+        w: World,
+        a: Session,
+        b: Session,
+        ha: HostId,
+        hb: HostId,
+        a_socks: Vec<(PathId, u16)>,
+        b_socks: Vec<(PathId, u16)>,
+        a_msgs: Vec<Vec<u8>>,
+        b_msgs: Vec<Vec<u8>>,
+        now: u64,
+        closed: Vec<(bool, CloseReason)>,
+        emergencies: usize,
+    }
+
+    /// Bir host: `None` açık (genel IP), `Some(cfg)` NAT arkasında.
+    type Side = Option<fn(IpAddr) -> NatConfig>;
+
+    impl NatNet {
+        fn new(side_a: Side, side_b: Side) -> Self {
+            let mut w = World::new(15);
+            let (pub_a, pub_b) = (
+                IpAddr::V4(Ipv4Addr::new(95, 10, 172, 157)),
+                IpAddr::V4(Ipv4Addr::new(78, 160, 1, 2)),
+            );
+            let ha = match side_a {
+                Some(nat) => w.host_behind(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)), nat(pub_a)),
+                None => w.public_host(pub_a),
+            };
+            let hb = match side_b {
+                Some(nat) => w.host_behind(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), nat(pub_b)),
+                None => w.public_host(pub_b),
+            };
+            let secret = SessionSecret::from_bytes([42; 32]);
+            // Bugünkü davranış: karşının IP'si bilinir (sunucudan), port adımdan hesaplanır.
+            let a = Session::new(&secret, PeerIndex::A, params(), w.public_ip(hb), 500, 0);
+            let b = Session::new(&secret, PeerIndex::B, params(), w.public_ip(ha), 500, 0);
+            let mut n = Self {
+                w,
+                a,
+                b,
+                ha,
+                hb,
+                a_socks: Vec::new(),
+                b_socks: Vec::new(),
+                a_msgs: Vec::new(),
+                b_msgs: Vec::new(),
+                now: 0,
+                closed: Vec::new(),
+                emergencies: 0,
+            };
+            n.pump();
+            n
+        }
+
+        fn pump(&mut self) {
+            for is_a in [true, false] {
+                loop {
+                    let s = if is_a { &mut self.a } else { &mut self.b };
+                    let Some(out) = s.poll_output() else { break };
+                    let socks = if is_a {
+                        &mut self.a_socks
+                    } else {
+                        &mut self.b_socks
+                    };
+                    match out {
+                        Output::Bind {
+                            path, candidates, ..
+                        } => {
+                            socks.push((path, candidates[0]));
+                            let s = if is_a { &mut self.a } else { &mut self.b };
+                            s.on_bound(path, candidates[0]);
+                        }
+                        Output::CloseSocket { step } => socks.retain(|(p, _)| p.step != step),
+                        Output::Transmit { path, to, packet } => {
+                            if let Some((_, port)) = socks.iter().find(|(p, _)| *p == path) {
+                                let host = if is_a { self.ha } else { self.hb };
+                                self.w.send(host, *port, to, packet, self.now);
+                            }
+                        }
+                        Output::Message { data, .. } => {
+                            if is_a {
+                                self.a_msgs.push(data)
+                            } else {
+                                self.b_msgs.push(data)
+                            }
+                        }
+                        Output::Closed(r) => self.closed.push((is_a, r)),
+                        Output::Emergency { .. } => self.emergencies += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn run_until(&mut self, end: u64) {
+            while self.now < end {
+                self.now += 5;
+                let now = self.now;
+                for d in self.w.poll(now) {
+                    let to_a = d.host == self.ha;
+                    let socks = if to_a { &self.a_socks } else { &self.b_socks };
+                    if let Some((path, _)) = socks.iter().find(|(_, p)| *p == d.local.port()) {
+                        let path = *path;
+                        let s = if to_a { &mut self.a } else { &mut self.b };
+                        s.handle_packet(path, d.from, &d.data, now);
+                    }
+                }
+                for s in [&mut self.a, &mut self.b] {
+                    if s.poll_timeout().is_some_and(|t| t <= now) {
+                        s.handle_timeout(now);
+                    }
+                }
+                self.pump();
+            }
+        }
+
+        /// Her 2 sn'de (her adımda) bir mesaj göndererek kaç tanesinin vardığını sayar.
+        fn chat(&mut self, steps: u64) -> (usize, usize) {
+            self.run_until(600);
+            for i in 0..steps {
+                let t = self.now;
+                let _ = self
+                    .a
+                    .send_message(CHANNEL_CHAT, format!("a{i}").as_bytes(), t);
+                let _ = self
+                    .b
+                    .send_message(CHANNEL_CHAT, format!("b{i}").as_bytes(), t);
+                self.pump();
+                self.run_until(t + 2_000);
+            }
+            self.run_until(self.now + 3_000);
+            (self.b_msgs.len(), self.a_msgs.len())
+        }
+    }
+
+    /// Bugünkü (Faz 3.4 öncesi) davranışın kaydı: karşının adresi = bilinen IP + adımdan
+    /// hesaplanan port; doğrulanmış paketin kaynağı karşı adres olarak öğrenilir (prflx).
+    /// Sonuç: **bir taraf port koruyorsa** çalışır (doğru porta ulaşan taraf, öbürünün gerçek
+    /// adresini cevaptan öğrenir); iki tarafta da port korunmuyorsa hiçbir paket geçmez.
+    ///
+    /// Beklenen değişim: 3.4 (adım başı STUN adayı + PROBE) → cone↔cone ve cone↔simetrik
+    /// çalışır; 3.7 (relay) → simetrik↔simetrik çalışır. O işlerde bu tablo güncellenir.
+    #[test]
+    fn baseline_matrix_today() {
+        let cases: [(&str, Side, Side, bool); 8] = [
+            ("açık ↔ açık", None, None, true),
+            (
+                "ev ↔ ev",
+                Some(NatConfig::home),
+                Some(NatConfig::home),
+                true,
+            ),
+            ("ev ↔ açık", Some(NatConfig::home), None, true),
+            (
+                "cone ↔ ev",
+                Some(NatConfig::cone),
+                Some(NatConfig::home),
+                true,
+            ),
+            (
+                "simetrik ↔ ev",
+                Some(NatConfig::symmetric),
+                Some(NatConfig::home),
+                true,
+            ),
+            (
+                "cone ↔ cone",
+                Some(NatConfig::cone),
+                Some(NatConfig::cone),
+                false,
+            ),
+            (
+                "cone ↔ simetrik",
+                Some(NatConfig::cone),
+                Some(NatConfig::symmetric),
+                false,
+            ),
+            (
+                "simetrik ↔ simetrik",
+                Some(NatConfig::symmetric),
+                Some(NatConfig::symmetric),
+                false,
+            ),
+        ];
+        for (name, a, b, works) in cases {
+            let mut n = NatNet::new(a, b);
+            let (to_b, to_a) = n.chat(5);
+            println!(
+                "{name:<22} A→B {to_b}/5  B→A {to_a}/5  acil {}  düşen {}",
+                n.emergencies, n.w.dropped
+            );
+            if works {
+                assert_eq!(
+                    (to_b, to_a),
+                    (5, 5),
+                    "{name}: tüm mesajlar iki yönde varmalı"
+                );
+                assert_eq!(n.emergencies, 0, "{name}: acil duruma gerek olmamalı");
+            } else {
+                assert_eq!((to_b, to_a), (0, 0), "{name}: bugün hiçbir mesaj geçmemeli");
+                assert!(
+                    n.emergencies > 0,
+                    "{name}: sessizlik acil durumu tetiklemeli"
+                );
+            }
+            assert!(n.closed.is_empty(), "{name}: {:?}", n.closed);
+        }
+    }
 }

@@ -14,6 +14,8 @@ pub mod frame;
 pub mod handshake;
 pub mod identity;
 pub mod keys;
+#[cfg(test)]
+pub(crate) mod netsim;
 pub mod packet;
 pub mod probe;
 pub mod schedule;

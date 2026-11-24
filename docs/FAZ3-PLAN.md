@@ -139,7 +139,18 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 
 1. **Birim:** STUN/TURN kodlayıcıları (RFC 5769 vektörleri, bozuk girdi), fuzz hedefleri (`stun`,
    `turn`, `hop_announce` adayları).
-2. **Deterministik NAT benzetimi (yeni, sans-io):** test içinde bellekte çalışan bir NAT modeli
+2. **Deterministik NAT benzetimi (yeni, sans-io) — yapıldı (3.3, `hop_core::netsim`):** eşleme (port koruyan / cone / IP'ye bağlı / simetrik) × filtreleme (açık / IP / IP:port), eşleme zaman aşımı, hairpin yok, STUN sunucuları. Kendi testleri: STUN'dan görünen eşlemeler, filtre kuralları, eşzamanlı gönderimle delik açma, zaman aşımı. **Bugünkü oturumun temel çizgisi** (`session::tests::baseline_matrix_today`, her adımda bir mesaj, 5 adım):
+
+   | Durum | Bugün | Beklenen |
+   |---|---|---|
+   | açık ↔ açık, ev ↔ ev, ev ↔ açık | ✅ 5/5 | ✅ |
+   | cone ↔ ev, simetrik ↔ ev | ✅ 5/5 (prflx sayesinde) | ✅ |
+   | cone ↔ cone | ❌ 0/5, 24 acil durum | ✅ 3.4 (srflx + PROBE) |
+   | cone ↔ simetrik | ❌ 0/5 | ✅ 3.4 (prflx) |
+   | simetrik ↔ simetrik | ❌ 0/5 | ✅ 3.7 (relay) |
+
+   **Çıkarım:** taraflardan biri port koruyorsa bugünkü kod zaten çalışıyor. Port koruyan taraf hesaplanan doğru porta ulaşıyor; öbür taraf gerçek adresi cevaptan öğreniyor. 3.4'ün asıl hedefi, iki tarafta da port korunmayan durumlar.
+   Benzetimin ilk tanımı: test içinde bellekte çalışan bir NAT modeli
    (port koruyan / cone / simetrik × filtreleme) iki `Session` arasına konur. Her senaryo
    milisaniyeler içinde, root gerektirmeden ve CI'da çalışır. Beklenen yol (doğrudan / prflx / relay)
    doğrulanır. Asıl güvence bu katmanda.
@@ -158,7 +169,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 |---|---|---|---|---|
 | 3.1 ✅ | STUN kodlayıcı (sans-io) + RFC 5769 vektörleri + hop-net istemcisi | #27 | — | 1 gün |
 | 3.2 ✅ | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
-| 3.3 | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
+| 3.3 ✅ | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
 | 3.4 | Oturumda adım başı adaylar: dolu `HOP_ANNOUNCE`, yol başına karşı adres, PROBE doğrulama, prflx | #28 | 3.1, 3.3 | 3 gün |
 | 3.5 | İlk bağlantıda srflx adayları ve hole punching (rendezvous) | #28 | 3.2, 3.4 | 1 gün |
 | 3.6 | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |

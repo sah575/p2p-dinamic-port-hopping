@@ -12,7 +12,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 |---|---|---|
 | **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | ✅ Tamamlandı: tüm görevler iki gerçek makinede doğrulandı |
 | **Faz 2** — Sunucu | Rendezvous + coturn, arkadaşlık, sunucu üzerinden oturum, çevrimdışı kuyruk | ✅ Tamamlandı (2.1–2.12); QR eşleştirme (#26) Faz 4'e taşındı |
-| **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | 🟡 Sürüyor (3.1, 3.2 bitti) |
+| **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | 🟡 Sürüyor (3.1–3.3 bitti) |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
 
