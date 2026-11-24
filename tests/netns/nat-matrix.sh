@@ -38,10 +38,13 @@ cleanup() {
 }
 
 # veth: $1 ad (inet tarafı), $2 karşı ns, $3 karşı arayüz adı, $4 adres/maske
+# Arayüzler kök ns'de çakışmasın diye geçici adla açılıp hedef ns'de yeniden adlandırılır
+# (runner'da eth0 zaten var).
 link_to_inet() {
-  ip link add "$1" type veth peer name "$3"
+  ip link add "$1" type veth peer name "t$1"
   ip link set "$1" netns inet
-  ip link set "$3" netns "$2"
+  ip link set "t$1" netns "$2"
+  nsx "$2" ip link set "t$1" name "$3"
   nsx inet ip link set "$1" master br0 up
   nsx inet tc qdisc add dev "$1" root netem delay 20ms
   nsx "$2" ip addr add "$4" dev "$3"
@@ -63,9 +66,11 @@ side() {
   nsx "$router" sysctl -qw net.ipv4.ip_forward=1
   link_to_inet "v$router" "$router" wan "$pub/24"
   nsx "$router" ip route add default dev wan
-  ip link add lan type veth peer name eth0
-  ip link set lan netns "$router"
-  ip link set eth0 netns "$host"
+  ip link add "l$n" type veth peer name "h$n"
+  ip link set "l$n" netns "$router"
+  ip link set "h$n" netns "$host"
+  nsx "$router" ip link set "l$n" name lan
+  nsx "$host" ip link set "h$n" name eth0
   nsx "$router" ip addr add "10.0.$n.1/24" dev lan
   nsx "$router" ip link set lan up
   nsx "$host" ip addr add "10.0.$n.2/24" dev eth0
