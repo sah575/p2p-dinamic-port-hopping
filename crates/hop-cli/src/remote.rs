@@ -959,6 +959,8 @@ pub async fn dial(
         &plan,
     )
     .await?;
-    println!("  yol: {} (doğrudan)", c.peer_ip);
+    if c.relay.is_none() {
+        println!("  yol: {} (doğrudan)", c.peer_ip);
+    }
     Ok((c, wan))
 }

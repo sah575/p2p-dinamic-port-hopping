@@ -135,6 +135,16 @@ hatası yerine).
 **Gerçek coturn (VDS), telefon hotspot'undan:** 3/3 — relay adresi 120–270 ms, kanal bağlandı, relay üzerinden iki yönde paket (toplam 0,4–0,65 sn).
 **Ölçümden çıkan:** mobil CGNAT **cone eşleme + port kısıtlı filtreleme** yapıyor (yalnızca konuşulan IP:port'tan gelen geçiyor). Benzetimdeki "port kısıtlı cone" modeli gerçekle uyumlu; bu NAT ile simetrik bir karşı arasında relay gerekir.
 
+**Yapıldı (3.7, 2026-11-24):**
+- **Çekirdek:** `Session::set_relay` — ana yolun karşı adresi yalnızca adaydan (karşının o adımki relay adresi) ya da doğrulanmış paketten; o zamana kadar gönderim yok (relay sunucusunun rastgele portuna paket gitmez). LAN acil yolları relay'de istenmez (WAN acil durumu 3.8). `on_local_candidate` relay adayını `CANDIDATES` ile gönderir.
+- **Sürücü:** `DriverOptions::relay` — her adımın ana soketi kendi allocation'ını alır, yol relay adresi gelince hazır olur; gönderimde ilk pakette izin + kanal, kanal bağlanana kadar Send göstergesi; adım kapanınca allocation bırakılır (ömür 0); `Command::RelayCredentials` ile kimlik yenileme (CLI süresinin yarısında yeniler).
+- **Kurulum:** iki taraf adaylarına relay **yetenek işareti** koyar; başlatan `probe_timeout` içinde doğrudan yol bulamazsa ve karşı da işaretliyse SELECT'te relay seçer, iki taraf sunucudan kendi TURN kimlik bilgisini alır. Karşıda relay kapalıysa açık hata (`NoRelay`), sunucuda TURN yoksa da. `HOP_RELAY=0` kapatır, `HOP_FORCE_RELAY=1` tanılama için doğrudan yolu atlar.
+- **Ön ölçüm:** VDS coturn iki relay portu arasında iki yönde iletiyor (relay ↔ relay, `live_relay_to_relay`).
+- **Benzetim (`netsim` relay modeli, `relay_matrix`):** açık↔açık, ev↔ev, cone↔cone, **port kısıtlı cone↔simetrik, simetrik↔simetrik**, simetrik↔açık — hepsi 5/5 iki yönde, acil durum yok. 20 adım (15 ms) ve 8 adım (150 ms): kayıpsız, relay adresi her adımda farklı. Eşzamanlı allocation en çok taraf başına 3 (önceki + mevcut + sonraki) → coturn `user-quota=4` yeterli, değişiklik gerekmedi.
+- **Sürücü testi (`relay_driver.rs`, sahte TURN, gerçek soketler):** 9 sn'de 6 farklı relay adresi, mesajlar iki yönde, 12 allocation'ın 6'sı bırakıldı (kalanlar açık adımlar).
+- **Gerçek deneme (Mac telefon hotspot'u, CGNAT ↔ VDS'de geçici istemci, `HOP_FORCE_RELAY=1`, 3 sn aralık):** relay modunda kuruldu; 8/8 mesaj, 9 adımda 9 farklı relay portu, RTT ~75 ms, karşının ölçtüğü kayıp ‰0, uyarı yok.
+- **Not:** relay port aralığı 49160–49200 (41 port); oturum başına ~6 port → aynı anda ~6 relay oturumu. Gerekirse aralık genişletilir (VDS değişikliği, onayla).
+
 ### 3.6 Sinyal kanalının oturum boyunca açık tutulması
 
 Bugün `SignalingChannel` oturum kurulunca atılıyor. Faz 3'te oturumla birlikte yaşar:
@@ -206,7 +216,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.4 ✅ | Oturumda adım başı adaylar (`CANDIDATES`), yol başına karşı adres, PROBE doğrulama, prflx; sürücüde adım başı STUN | #28 | 3.1, 3.3 | 3 gün |
 | 3.5 ✅ | İlk bağlantıda srflx adayları ve hole punching (rendezvous), sinyal bağı | #28 | 3.2, 3.4 | 1 gün |
 | 3.6 ✅ | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
-| 3.7 | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
+| 3.7 ✅ | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
 | 3.8 | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
 | 3.9 | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |
 | 3.10 | Gerçek WAN testi (ev ↔ mobil) + WAN benchmark + dokümanlar | #32 | hepsi | 1 gün |

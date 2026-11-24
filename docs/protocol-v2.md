@@ -409,6 +409,8 @@ Doğrudan yol yoksa her iki peer coturn'den TURN allocation alır. Her adımda:
 
 Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı değişir. TURN kimlik bilgisi süresi dolmadan yenilenir.
 
+**Relay'e geçiş (kurulumda):** Relay kullanabilen taraf `CANDS` listesine yetenek işareti olarak bir `relay` türü aday koyar (adres anlamsız, `0.0.0.0:3478`; PROBE edilmez). Başlatan `probe_timeout` içinde doğrudan yol doğrulayamazsa ve iki tarafta da işaret varsa `SELECT`'te TURN sunucusunun adresini `relay` türünde gönderir. İki taraf da sunucudan kendi kimlik bilgisini alır; oturumun `peer_ip`'si TURN sunucusunun IP'sidir. Relay modunda ana yolun karşı adresi yalnızca karşının `CANDIDATES` ile bildirdiği relay adresidir (adım 0'da sinyal bağından), o gelene kadar gönderilmez; LAN acil yolları kullanılmaz. Allocation'lar: önceki + mevcut + sonraki adım (taraf başına en çok 3); adım kapanınca `Refresh(lifetime=0)` ile bırakılır.
+
 ### 10.6 UPnP / NAT-PMP / PCP
 İsteğe bağlı bir ek aday kaynağıdır: destekleniyorsa eşlenen port, öncelik 3'te aday olarak eklenir. Asla tek yol olarak kullanılmaz; CGNAT ve mobil veride çalışmaz.
 
