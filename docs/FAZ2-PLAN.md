@@ -251,7 +251,8 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
    - Sunucu parmak izi: `sha256:9dc9d5aab87ec68cb89415f7f242579db42a88b750cf28b2fd9d0276d5e4918d`
    - **Mac'ten VDS'ye gerçek deneme:** davetli kayıt, davetsiz kayıt reddi, nickname değiştirme ve bekletme, arama, istek/kabul, iki tarafta aynı güvenlik numarası, `hop turn` ile alınan kimlik bilgisinin **coturn tarafından kabulü** (relay adresi, özel ağ izinlerinin reddi, relay üzerinden gerçek UDP paketi), `hop online` ↔ `hop connect` sohbeti (IPv6, port değişimleri), sunucu yeniden başlatılınca istemcinin kendiliğinden geri bağlanması.
    - **Bulunan ve düzeltilen hatalar:** kayıtlı hesabın davetsiz `register`'ı "davet gerekli" alıyordu (artık nickname değişir); kopmada ham rustls hatası görünüyordu; hop-server SIGTERM'ü yakalamıyordu.
-   - **Bekleyen:** Mac ↔ Kali arasında VDS üzerinden gerçek deneme (Kali kapalı); hesap silme komutu yok (deneme hesapları `e2e_alice`, `e2e_bob`, `t_alice`, `t_bob` sunucuda duruyor).
+   - **Mac ↔ Kali, VDS üzerinden (2026-11-24):** Linux'ta 193 test geçti. Davetli kayıt, istek/kabul, iki tarafta aynı güvenlik numarası; `hop online` (Kali) ↔ `hop connect` (Mac): **IPv6 yolu** (karşı RTT 6 ms, AUTO → TCP, saat farkı +33 → +1 ms) ve `HOP_CANDIDATES` ile **LAN yolu** (karşı RTT 14 ms, AUTO → UDP); iki yönde mesaj, port değişimleri, varlık bildirimleri.
+   - Kalan küçük iş: hesap silme komutu yok (deneme hesapları `e2e_alice`, `e2e_bob`, `t_alice`, `t_bob`, `mac_alice`, `kali_bob` sunucuda duruyor).
 5. **Doğrulama:**
    - `turnutils_uclient` ile TURN testi, STUN ile dış adres testi.
    - `hop`'tan uçtan uca: kayıt → arkadaşlık → bağlantı.
@@ -290,7 +291,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.9 ✅ | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
 | 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
 | 2.11 ✅ | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
-| 2.12 🟡 | Dağıtım (systemd), yedekleme, gerçek uçtan uca test — Mac ↔ Kali denemesi bekliyor | hepsi | 1 gün |
+| 2.12 ✅ | Dağıtım (systemd), yedekleme, gerçek uçtan uca test | hepsi | 1 gün |
 | — | QR ile eşleştirme (#26) | Arayüze (Faz 4) taşınır | — |
 
 Mevcut #24 (rendezvous) bu planda 2.2–2.5'e, #25 (coturn) 2.11'e bölünür.
