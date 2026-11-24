@@ -241,7 +241,17 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
    - **Bulunan hata:** İlk ayardaki `denied-peer-ip=::-::ffff` coturn'de **tüm IPv4 adreslerini** eşledi (genel adrese de izin verilmiyordu ve özel ağ reddi testleri yanlış kurala takılarak "geçiyordu"). `::1` ile değiştirildi; red nedenleri coturn logundan tek tek doğrulandı.
    - **Dışarıdan doğrulama** (Mac, standart kütüphaneyle yazılmış küçük STUN/TURN istemcisi; VDS'de üretilen 10 dk'lık REST kimlik bilgisiyle, sır VDS'den çıkmadan): STUN binding (dış adres alındı), kimliksiz ve yanlış şifreli allocate 401, doğru kimlikle allocate (relay portu aralıkta, ömür 600 sn), 10/8, 192.168/16, 127/8, 169.254/16'ya izin 403, genel adrese izin verildi, relay üzerinden gerçek UDP paketi ulaştı, allocation bırakıldı.
    - Kalan: TLS'li TURN (`turns:`, 5349) alan adı gerektirir; hop-server'ın `--turn-url turn:188.132.198.43:3478?transport=udp` ve aynı sırla çalıştırılması 2.12'de.
-4. **Docker Compose:** `hop-server` + `coturn`, `restart: unless-stopped`, veritabanı volume'u, loglarda mesaj içeriği zaten yok.
+4. ~~Docker Compose~~ → **systemd** (2.12'de değiştirildi): coturn zaten Ubuntu paketi olarak systemd ile çalışıyor; tek bir ikili için VDS'ye Docker kurmak gereksiz yük ve saldırı yüzeyi. Ayrıntılar: [deploy/README.md](../deploy/README.md).
+
+   **Yapıldı (2.12, #48 — 2026-11-24):**
+   - Linux x86_64 ikilileri GitHub Actions'ta (`release.yml`, SHA-256 özetli); VDS'ye Rust kurulmadı.
+   - `hop-server.service`: `hop` kullanıcısı, 443/tcp, kapalı kayıt, `--turn-url turn:188.132.198.43:3478?transport=udp`; yalnızca `CAP_NET_BIND_SERVICE`, salt okunur sistem, sistem çağrısı filtresi, bellek/görev sınırları (`systemd-analyze security`: 1.6). SIGTERM ile düzgün kapanır.
+   - Yedek: `hop-server backup` (`VACUUM INTO`, 0600, son 7), günlük `hop-backup.timer`; ilk gece yedeği ve elle çalıştırma doğrulandı. `install.sh` güncellemeden önce de yedek alır.
+   - Güncelleme yolu iki kez denendi: parmak izi değişmedi, öncesinde yedek alındı.
+   - Sunucu parmak izi: `sha256:9dc9d5aab87ec68cb89415f7f242579db42a88b750cf28b2fd9d0276d5e4918d`
+   - **Mac'ten VDS'ye gerçek deneme:** davetli kayıt, davetsiz kayıt reddi, nickname değiştirme ve bekletme, arama, istek/kabul, iki tarafta aynı güvenlik numarası, `hop turn` ile alınan kimlik bilgisinin **coturn tarafından kabulü** (relay adresi, özel ağ izinlerinin reddi, relay üzerinden gerçek UDP paketi), `hop online` ↔ `hop connect` sohbeti (IPv6, port değişimleri), sunucu yeniden başlatılınca istemcinin kendiliğinden geri bağlanması.
+   - **Bulunan ve düzeltilen hatalar:** kayıtlı hesabın davetsiz `register`'ı "davet gerekli" alıyordu (artık nickname değişir); kopmada ham rustls hatası görünüyordu; hop-server SIGTERM'ü yakalamıyordu.
+   - **Bekleyen:** Mac ↔ Kali arasında VDS üzerinden gerçek deneme (Kali kapalı); hesap silme komutu yok (deneme hesapları `e2e_alice`, `e2e_bob`, `t_alice`, `t_bob` sunucuda duruyor).
 5. **Doğrulama:**
    - `turnutils_uclient` ile TURN testi, STUN ile dış adres testi.
    - `hop`'tan uçtan uca: kayıt → arkadaşlık → bağlantı.
@@ -280,7 +290,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.9 ✅ | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
 | 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
 | 2.11 ✅ | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
-| 2.12 | Docker Compose dağıtımı, yedekleme, gerçek uçtan uca test | hepsi | 1 gün |
+| 2.12 🟡 | Dağıtım (systemd), yedekleme, gerçek uçtan uca test — Mac ↔ Kali denemesi bekliyor | hepsi | 1 gün |
 | — | QR ile eşleştirme (#26) | Arayüze (Faz 4) taşınır | — |
 
 Mevcut #24 (rendezvous) bu planda 2.2–2.5'e, #25 (coturn) 2.11'e bölünür.

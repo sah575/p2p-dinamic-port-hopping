@@ -11,7 +11,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | Faz | Kapsam | Durum |
 |---|---|---|
 | **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | ✅ Tamamlandı: tüm görevler iki gerçek makinede doğrulandı |
-| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | 🟡 Sürüyor (2.1–2.9, 2.11 bitti) |
+| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | 🟡 Sürüyor (2.1–2.9, 2.11 bitti; 2.12 VDS'de çalışıyor) |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
@@ -55,6 +55,7 @@ _(şu an yok)_
 Faz 1 tamamlandı. Şu an: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLAN.md](FAZ2-PLAN.md).
 
 - ✅ **2.2 (#40)** hop-server iskeleti: TLS 1.3 (kendinden imzalı sertifika, istemcide parmak izi sabitleme), WebSocket `/v1`, Ed25519 meydan okumalı kimlik doğrulama (imza sunucu parmak izine bağlı), SQLite (WAL, şema sürümü), tek kullanımlık süreli davet kodları, oran sınırı ve zaman aşımları. Yeni `hop-proto` crate'i (ortak mesajlar, TLS, istemci bağlantısı). 7 uçtan uca test; Linux'ta sunucu ↔ Mac bağlantısı denendi.
+- 🟡 **2.12 (#48)** hop-server VDS'de systemd servisi (443, kapalı kayıt, TURN), CI'da Linux ikilisi, günlük yedek, tekrar çalıştırılabilir kurulum. Mac'ten tam akış ve TURN zinciri doğrulandı; 3 hata bulunup düzeltildi. Kalan: Mac ↔ Kali denemesi.
 - ✅ **2.11 (#25)** coturn VDS'de: REST kimlik bilgileri, relay 49160–49200/udp, özel ağlara relay yasağı, kotalar, UFW. Dışarıdan STUN/TURN doğrulaması; ilk ayardaki IPv6 red kuralının tüm IPv4'ü engellediği bulunup düzeltildi.
 - ✅ **2.9 (#47)** Sunucu CLI'si: `hop server set/show`, `register`, `find`, `request`, `requests`, `accept`, `reject`, `friends`, `online`, `connect <ad>` (sunucu üzerinden). Gerçek `hop` ikilisiyle 2 uçtan uca test; Mac ↔ Kali'de tam akış, IPv6 üzerinden sohbet.
 - ✅ **2.8 (#46)** Anahtar güveni: 25 haneli güvenlik numarası (bağımsız doğrulanmış test vektörü), kişi kaydında kaynak / doğrulandı / nickname, TOFU sabitleme ve anahtar değişiminde ret + uyarı, `hop verify`, `hop remove`, `hop contacts` ✓ gösterimi; `hop pair` kişileri doğrulanmış sayılır.
