@@ -188,14 +188,17 @@ run_case() {
   ) | nsx a env RUST_LOG=hop_net=info,hop=info "$BIN/hop" --home "$WORK/alice" connect bob --interval 3 \
       > "$WORK/a.log" 2>&1 || true
   sleep 1
-  local got path upgraded
+  local got path later
   got=$(grep -c '\[alice\] m' "$WORK/b.log" || true)
-  if grep -q 'relay üzerinden' "$WORK/a.log"; then path=relay; else path=direct; fi
-  upgraded=$(grep -c "relay'e geçiliyor" "$WORK/a.log" || true)
+  # Kurulumda relay (3.7) ya da oturum ortasında relay'e yükselme (3.8).
+  if grep -q 'doğrudan yol bulunamadı: relay üzerinden' "$WORK/a.log"; then path=relay; else path=direct; fi
+  if grep -q 'relay üzerinden devam' "$WORK/a.log"; then later=relay; else later=-; fi
+  local final=$path
+  [ "$later" = relay ] && final=relay
   local verdict=ok
   [ "$got" -ge "$MSGS" ] || verdict=FAIL
-  if [ "$want" != any ] && [ "$want" != "$path" ]; then verdict=FAIL; fi
-  RESULTS+=("$(printf '%-28s %-7s yol=%-6s yükseltme=%s mesaj=%s/%s' "$name" "$verdict" "$path" "$upgraded" "$got" "$MSGS")")
+  if [ "$want" != any ] && [ "$want" != "$final" ]; then verdict=FAIL; fi
+  RESULTS+=("$(printf '%-28s %-5s kurulum=%-6s sonradan=%-5s mesaj=%s/%s' "$name" "$verdict" "$path" "$later" "$got" "$MSGS")")
   if [ "$verdict" != ok ]; then
     FAILED=1
     echo "---- A ($name)"; sed 's/\x1b\[[0-9;]*m//g' "$WORK/a.log" | tail -40
@@ -214,9 +217,11 @@ for c in "${CASES[@]}"; do
   case $c in
     open-home) run_case "açık ↔ ev" open home direct ;;
     home-home) run_case "ev ↔ ev" home home direct ;;
-    home-sym)  run_case "ev ↔ simetrik" home sym any ;;
+    # Linux MASQUERADE filtrelemesi IP:port'a bağlı: simetrik karşının gerçek portu
+    # bilinemediği için doğrudan yol açılmaz (ICE'de de relay).
+    home-sym)  run_case "ev ↔ simetrik" home sym relay ;;
     sym-sym)   run_case "simetrik ↔ simetrik" sym sym relay ;;
-    change)    run_case "ev ↔ ev, A simetriğe geçer" home home any change ;;
+    change)    run_case "ev ↔ ev, A simetriğe geçer" home home relay change ;;
     *) echo "bilinmeyen senaryo $c"; exit 2 ;;
   esac
 done

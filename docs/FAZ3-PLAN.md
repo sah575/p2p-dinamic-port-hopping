@@ -207,6 +207,18 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 3. **Gerçek NAT matrisi (#31):** Linux network namespace + iptables/nftables (MASQUERADE, `--random`
    ile simetrik) + `tc netem` (gecikme/kayıp). **GitHub Actions'ta** çalışır (runner'da şifresiz sudo
    var); Kali'de çalıştırmak root gerektirir (kullanıcı kendisi `sudo` ile başlatır).
+
+   **Yapıldı (3.9, 2026-11-24):** `tests/netns/nat-matrix.sh` + `.github/workflows/netns.yml` (her `main` push'unda, ~4 dk). Topoloji: köprülü "internet" ns, sunucu ns'de gerçek `hop-server` (443 + STUN 3480) ve coturn (3478, relay 49160–49200), iki istemci ayrı NAT router ns'lerinin arkasında; her bacakta 20 ms netem. NAT türleri: `open` (NAT yok), `home` (MASQUERADE: port korur, uçtan bağımsız eşleme, **IP:port'a bağlı filtre**), `sym` (`--random-fully`). Gerçek `hop` CLI'leri konuşur (B `online`, A `connect`, 8 mesaj, 3 sn aralık). İlk yeşil sonuç:
+
+   | Senaryo | Kurulum | Sonradan | Mesaj |
+   |---|---|---|---|
+   | açık ↔ ev | doğrudan | — | 8/8 |
+   | ev ↔ ev | doğrudan | — | 8/8 |
+   | ev ↔ simetrik | relay | — | 8/8 |
+   | simetrik ↔ simetrik | relay | — | 8/8 |
+   | ev ↔ ev, A oturum ortasında simetriğe geçer (eşlemeler silinir) | doğrudan | relay'e yükseldi (3.8) | 8/8 |
+
+   **Benzetimden farkı:** benzetimdeki `home` IP'ye bağlı filtreliyor, bu yüzden "simetrik ↔ ev" orada doğrudan çalışıyor; Linux MASQUERADE IP:port'a bağlı filtrelediği için gerçekte relay gerekiyor (simetrik tarafın gerçek portu bilinemiyor). Ev router'ları ikisini de yapabilir; iki durumda da bağlantı kuruluyor. Yerelde: `sudo tests/netns/nat-matrix.sh target/release [open-home home-home home-sym sym-sym change]` (Linux, root, `coturn` + `conntrack` kurulu).
 4. **Gerçek WAN (#32):** ev Wi-Fi ↔ telefondan paylaşılan mobil veri (çoğunlukla CGNAT). Senin
    katılımın gerekir: Mac telefona bağlanır, Kali evde kalır. Ölçülecekler: hangi yol seçildi, kurulum
    süresi, RTT, adım geçişlerinde kayıp, relay'de bant genişliği.
@@ -225,7 +237,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.6 ✅ | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
 | 3.7 ✅ | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
 | 3.8 ✅ | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
-| 3.9 | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |
+| 3.9 ✅ | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |
 | 3.10 | Gerçek WAN testi (ev ↔ mobil) + WAN benchmark + dokümanlar | #32 | hepsi | 1 gün |
 
 **Kaba toplam:** ~15 iş günü. Takvim değil, sıralama ve büyüklük tahmini. En riskli parça 3.4
