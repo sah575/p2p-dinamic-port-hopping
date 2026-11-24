@@ -275,7 +275,9 @@ impl Rendezvous {
         let mut c = socks.candidates(&ips);
         // NAT arkasında yerel IPv4 dışarıdan erişilemez: dış (STUN) adres de aday.
         if let (Some(stun), Some(sock)) = (self.inner.opts.stun, socks.v4()) {
-            match crate::stun::binding(sock, stun, Duration::from_millis(1500)).await {
+            // Mobil ağda tek bir kayıp, NAT arkasındaki IPv4'ün tek erişilebilir adayını
+            // kaybettirir: süre birkaç yeniden gönderime yetecek kadar uzun.
+            match crate::stun::binding(sock, stun, Duration::from_millis(2500)).await {
                 Ok(mapped) if !c.iter().any(|x| x.addr == mapped) => {
                     c.push(Candidate {
                         kind: CandidateKind::ServerReflexive,
@@ -283,7 +285,9 @@ impl Rendezvous {
                     });
                 }
                 Ok(_) => {}
-                Err(e) => tracing::debug!("PROBE soketi için STUN: {e}"),
+                Err(e) => tracing::warn!(
+                    "dış adres öğrenilemedi ({e}); NAT arkasındaysan doğrudan bağlantı kurulamayabilir"
+                ),
             }
         }
         c.sort_by_key(Candidate::priority);

@@ -754,7 +754,12 @@ pub(crate) async fn run_chat(
         c.epoch_ms,
         clock.now_ms(),
     );
-    session.set_tcp_allowed(e.remote_caps.tcp_direct);
+    // K1: sunucu üzerinden kurulan oturumda TCP yalnızca doğrudan erişilen yolda (LAN,
+    // global IPv6). Genel IPv4 bir NAT'ın dış adresi olabilir; AUTO orada TCP seçerse yol
+    // kurulamaz (gerçek WAN denemesinde görüldü).
+    let tcp_ok =
+        e.remote_caps.tcp_direct && (wan.is_none() || hop_core::probe::is_direct_path(c.peer_ip));
+    session.set_tcp_allowed(tcp_ok);
     session.set_rekey_interval(args.rekey_interval.saturating_mul(1000));
     let (opts, link) = match wan {
         Some(w) => (w.opts, Some(w.link)),

@@ -213,6 +213,16 @@ pub fn is_global_v6(ip: &Ipv6Addr) -> bool {
     ip.segments()[0] & 0xe000 == 0x2000
 }
 
+/// K1: TCP yalnızca doğrudan erişilen yolda. Karşı adres özel/yerel IPv4 (aynı LAN), loopback
+/// ya da global IPv6 ise doğrudan sayılır. Genel IPv4 bir NAT'ın dış adresi olabilir (srflx,
+/// prflx, CGNAT): orada TCP delinemez, yalnızca UDP.
+pub fn is_direct_path(peer: IpAddr) -> bool {
+    match peer {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => is_global_v6(&ip) || ip.is_loopback(),
+    }
+}
+
 /// `n u8 ‖ (tür u8 ‖ aile u8 ‖ IP ‖ port u16) × n`
 pub fn encode_candidates(c: &[Candidate]) -> Vec<u8> {
     let c = &c[..c.len().min(MAX_CANDIDATES)];
@@ -326,6 +336,22 @@ mod tests {
         let pk = ProbeKey::new(&s);
         assert_ne!(pk.0.as_ref(), chain.send_key(PeerIndex::A));
         assert_ne!(pk.0.as_ref(), chain.send_key(PeerIndex::B));
+    }
+
+    #[test]
+    fn direct_path_rule() {
+        for (ip, direct) in [
+            ("192.168.1.105", true),
+            ("10.223.15.140", true),
+            ("127.0.0.1", true),
+            ("188.132.198.43", false),
+            ("198.51.100.146", false),
+            ("2001:db8:19d0:9500::1", true),
+            ("::1", true),
+            ("fe80::1", false),
+        ] {
+            assert_eq!(is_direct_path(ip.parse().unwrap()), direct, "{ip}");
+        }
     }
 
     #[test]

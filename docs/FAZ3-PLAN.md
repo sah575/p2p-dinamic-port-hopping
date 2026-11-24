@@ -108,6 +108,11 @@ LAN ve IPv6'da davranış değişmez: aday = hesaplanan port, PROBE hemen doğru
 - Adım 0'ın yerel adayları bağ üzerinden gider (henüz çalışan yol yok); bağdan gelen adaylar sürücüye `Command::PeerCandidates` ile verilir.
 - CLI: sunucuya bağlanınca NAT türü ölçülür (süreçte 10 dk önbellek); STUN adresi kuruluma, cone NAT'ta `DriverOptions { stun }` sürücüye verilir.
 - Gerçek NAT ↔ NAT denemesi ikinci bir NAT arkası cihaz gerektiriyor (3.10, #32).
+- **Gerçek WAN denemesi (2026-11-24): Mac telefon hotspot'unda (CGNAT, cone) ↔ VDS'de geçici `hop` istemcisi (genel IP, UFW açık değil):** STUN adayı toplandı, iki tarafın PROBE'u CGNAT'ı ve VDS'nin durum tutan güvenlik duvarını deldi; 5/5 kurulum başarılı.
+  - **Bulunan hata (K1 ihlali):** AUTO, NAT'lı WAN yolunda TCP seçebiliyordu (adım başı rastgele); TCP CGNAT'tan geçemediği için o adımlarda yol ölüyordu. Düzeltme: sunucu üzerinden kurulan oturumda TCP yalnızca karşı adres doğrudan erişilebilirse (`probe::is_direct_path`: özel/yerel IPv4, global IPv6). Bir taraf izin vermezse müzakere UDP'ye düşer; eski sürümle karşılıklı da çalışır.
+  - Düzeltmeden sonra: 3 sn aralıkla 7 port değişimi boyunca 8/8 mesaj, hiç TCP adımı yok; önceki oturumun teslim edilemeyen mesajı yeni oturumda kendiliğinden teslim edildi (2.10).
+  - İlk denemede bir kez "doğrudan yol bulunamadı" görüldü (log kayboldu); en olası neden kurulumdaki STUN isteğinin mobil ağda zaman aşımı. Süre 1,5 → 2,5 sn, öğrenilemezse uyarı.
+  - Açık gözlem: karşının ölçtüğü kayıp ‰166 (büyük kısmı muhtemelen her adımın ilk paketleri, NAT açılana kadar); ARQ telafi etti. 3.9–3.10'da ölçülecek.
 
 `CANDS` mesajına srflx (STUN) ve gerekirse relay adayı eklenir. Öncelik: IPv6 > LAN > srflx/prflx >
 relay. Doğrudan yol `probe_timeout` içinde doğrulanmazsa relay'e düşülür (bugünkü "yol bulunamadı"
