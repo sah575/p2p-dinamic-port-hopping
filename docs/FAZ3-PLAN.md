@@ -78,6 +78,23 @@ Yeni yapı:
    biri doğrulanırsa o. Beklenmeyen kaynaktan gelen doğrulanmış PROBE → peer-reflexive aday.
 4. **SWITCH / geç hop / CLOSE:** mevcut make-before-break mantığı aynen.
 
+**Yapıldı (3.4):**
+- Çekirdek: yeni `CANDIDATES` kontrol mesajı (0x03); `Session::on_reflexive` (sürücü yeni yolun STUN adresini verir → aday mevcut yoldan gönderilir + `Output::LocalCandidates`), `Session::add_peer_candidates` (kontrol kanalından ya da uygulamanın sinyal kanalından gelen adaylar; henüz hazırlanmamış adım için saklanır). Adayla kurulan, doğrulanmamış ana yola 100 ms arayla PROBE; PROBE'a hazırlanan adımda aynı yoldan cevap. Aday gelmezse davranış bugünkü gibi (LAN/IPv6/port koruyan NAT değişmez).
+- Sürücü: `spawn_with(.., DriverOptions { stun })` — her yeni ana UDP yolundan STUN (kayba karşı 3 deneme, cevap gelince iptal); cevaplar kaynak adresle ayrılır; `Event::LocalCandidates`.
+- Benzetim sonuçları (`session::tests::candidates_matrix`):
+
+  | Durum | 3.4 öncesi | 3.4 sonrası |
+  |---|---|---|
+  | cone ↔ cone (ör. telefon ↔ telefon) | ❌ | ✅ 5/5 |
+  | cone (IP filtreli) ↔ simetrik | ❌ | ✅ 5/5 (prflx) |
+  | cone (port kısıtlı) ↔ simetrik | ❌ | ❌ → relay (3.7); ICE'de de relay gerekir |
+  | simetrik ↔ simetrik | ❌ | ❌ → relay (3.7) |
+
+  Ayrıca: 20 adım boyunca her adımda yeni STUN ile 20/20; 150 ms tek yön gecikmede 8/8 (hazırlık süresi ≥ 2 sn).
+- Gerçek soketlerle (`hop-net/tests/stun_driver.rs`): her adımda dış adres öğrenildi, yol başına tek STUN isteği, mesajlar kaybolmadı.
+- **Mobil ölçüm (telefon hotspot, 2026-11-24):** CGNAT (yerel `10.223.x`, dış `198.51.100.146`), **cone** (iki porta aynı dış adres; üç ölçümde aynı), port korunmuyor, IPv6 yok. Yani telefon ↔ ev bugün de çalışır; telefon ↔ telefon 3.4 + 3.5 ile çalışacak.
+- **3.5'e kalan:** adım 0'ın adayları sunucu üzerinden (çalışan yol yokken), CLI'nin NAT tespitine göre `DriverOptions { stun }` vermesi.
+
 Sürücü (`hop-net::driver`) tarafında: soketler `peer_ip`'ye göre değil adayların ailesine göre açılır;
 `Output::Transmit` hedefi oturumdan gelir (zaten öyle), STUN/TURN trafiği aynı soketten geçer.
 
@@ -170,7 +187,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.1 ✅ | STUN kodlayıcı (sans-io) + RFC 5769 vektörleri + hop-net istemcisi | #27 | — | 1 gün |
 | 3.2 ✅ | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
 | 3.3 ✅ | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
-| 3.4 | Oturumda adım başı adaylar: dolu `HOP_ANNOUNCE`, yol başına karşı adres, PROBE doğrulama, prflx | #28 | 3.1, 3.3 | 3 gün |
+| 3.4 ✅ | Oturumda adım başı adaylar (`CANDIDATES`), yol başına karşı adres, PROBE doğrulama, prflx; sürücüde adım başı STUN | #28 | 3.1, 3.3 | 3 gün |
 | 3.5 | İlk bağlantıda srflx adayları ve hole punching (rendezvous) | #28 | 3.2, 3.4 | 1 gün |
 | 3.6 | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
 | 3.7 | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |

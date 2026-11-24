@@ -995,6 +995,9 @@ async fn chat_loop(
                 Some(Event::Rekeyed { step, epoch }) => tracing::info!(
                     "🔑 oturum anahtarları yenilendi (adım {step}'ten itibaren, #{epoch})"
                 ),
+                Some(Event::LocalCandidates { step, candidates }) => tracing::debug!(
+                    "adım {step} yerel adayları: {candidates:?}"
+                ),
                 Some(Event::Config(ev)) => match ev {
                     ConfigEvent::Accepted { effective_step, .. } => println!("  ✓ {peer} öneriyi kabul etti; adım {effective_step}'te geçerli"),
                     ConfigEvent::Rejected { reason, .. } => println!("  ✗ öneri uygulanmadı: {}", reject_text(reason)),

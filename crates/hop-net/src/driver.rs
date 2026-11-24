@@ -13,12 +13,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hop_core::control::{ConfigChanges, Transport};
+use hop_core::control::{Candidate, ConfigChanges, Transport};
 use hop_core::packet::{tcp_frame, TcpDeframer};
 use hop_core::session::{
     CloseReason, ConfigEvent, Output, PathId, PathKind, ProposeError, Session, Slot, Status,
     CHANNEL_CHAT,
 };
+use hop_core::stun::{attr, Message as StunMessage, TxId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -67,7 +68,22 @@ pub enum Event {
         step: u64,
         epoch: u32,
     },
+    /// Bir adımın yerel adayları öğrenildi (STUN). Oturum bunları mevcut yoldan zaten
+    /// gönderir; uygulama gerekirse sinyal kanalından da iletebilir.
+    LocalCandidates {
+        step: u64,
+        candidates: Vec<Candidate>,
+    },
     Closed(CloseReason),
+}
+
+/// Sürücü seçenekleri.
+#[derive(Debug, Clone, Default)]
+pub struct DriverOptions {
+    /// Verilirse her yeni ana UDP yolunun soketinden bu sunucuya STUN sorulur ve dış adres
+    /// oturuma aday olarak verilir (Faz 3.4). Port koruyan NAT'ta ya da NAT yokken `None`
+    /// (K3: adım başı STUN gereksiz).
+    pub stun: Option<SocketAddr>,
 }
 
 /// Hata ayıklama: `HOP_DEBUG_BLOCK_STEPS=3,4` → bu adımların **ana** yoluna gelen
@@ -88,9 +104,19 @@ pub struct SessionHandle {
 
 /// Oturumu arka planda çalıştırır.
 pub fn spawn(session: Session, peer_ip: IpAddr, clock: MonoClock) -> SessionHandle {
+    spawn_with(session, peer_ip, clock, DriverOptions::default())
+}
+
+/// Seçeneklerle çalıştırır.
+pub fn spawn_with(
+    session: Session,
+    peer_ip: IpAddr,
+    clock: MonoClock,
+    opts: DriverOptions,
+) -> SessionHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (ev_tx, ev_rx) = mpsc::channel(256);
-    let task = tokio::spawn(run(session, peer_ip, clock, cmd_rx, ev_tx));
+    let task = tokio::spawn(run(session, peer_ip, clock, opts, cmd_rx, ev_tx));
     SessionHandle {
         commands: cmd_tx,
         events: ev_rx,
@@ -151,6 +177,7 @@ async fn run(
     mut session: Session,
     peer_ip: IpAddr,
     clock: MonoClock,
+    opts: DriverOptions,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) {
@@ -165,6 +192,8 @@ async fn run(
         path_events: pev_tx,
     };
     let mut paths: HashMap<PathId, Path> = HashMap::new();
+    // Cevabı beklenen STUN istekleri: işlem kimliği → (yol, yeniden gönderme görevi).
+    let mut stun_wait: HashMap<TxId, (PathId, JoinHandle<()>)> = HashMap::new();
     let mut commands_open = true;
     let blocked_steps = debug_blocked_steps();
     if !blocked_steps.is_empty() {
@@ -190,6 +219,15 @@ async fn run(
                             let sock = Arc::new(sock);
                             let task =
                                 tokio::spawn(udp_read_loop(path, sock.clone(), chans.clone()));
+                            if let (Some(stun), Slot::Main) = (opts.stun, path.slot) {
+                                let txid = random_txid();
+                                if stun_wait.len() > 64 {
+                                    // Cevapsız kalan eski istekler birikmesin.
+                                    stun_wait.retain(|_, (p, _)| p.step + 4 >= path.step);
+                                }
+                                let retx = tokio::spawn(stun_request(sock.clone(), stun, txid));
+                                stun_wait.insert(txid, (path, retx));
+                            }
                             paths.insert(path, Path::Udp { sock, task });
                             session.on_bound(path, port);
                             tracing::debug!(?path, port, "UDP soketi açıldı");
@@ -289,6 +327,12 @@ async fn run(
                 Output::Control(msg) => {
                     tracing::debug!(?msg, "kontrol mesajı (henüz işlenmiyor)");
                 }
+                Output::LocalCandidates { step, candidates } => {
+                    tracing::debug!(step, ?candidates, "yerel aday");
+                    let _ = events
+                        .send(Event::LocalCandidates { step, candidates })
+                        .await;
+                }
                 Output::Closed(reason) => {
                     let _ = events.send(Event::Closed(reason)).await;
                     closed = true;
@@ -306,7 +350,20 @@ async fn run(
 
         tokio::select! {
             Some((path, from, packet)) = pkt_rx.recv() => {
-                if path.slot == Slot::Main && blocked_steps.contains(&path.step) {
+                // STUN cevabı: kaynak adresle ayrılır (ChannelData hop paketiyle aynı bayt
+                // aralığında olduğu için içerikle değil; FAZ3-PLAN §3.1).
+                if opts.stun == Some(from) {
+                    if let Ok(m) = StunMessage::decode(&packet) {
+                        if let Some((p, retx)) = stun_wait.remove(&m.txid) {
+                            // Cevap geldi: kalan yeniden göndermeler iptal.
+                            retx.abort();
+                            if let Some(mapped) = m.mapped_address() {
+                                tracing::debug!(path = ?p, %mapped, "dış adres (STUN)");
+                                session.on_reflexive(p, mapped, clock.now_ms());
+                            }
+                        }
+                    }
+                } else if path.slot == Slot::Main && blocked_steps.contains(&path.step) {
                     tracing::trace!(?path, "HATA AYIKLAMA: engellenen paket düşürüldü");
                 } else {
                     session.handle_packet(path, from, &packet, clock.now_ms());
@@ -566,6 +623,26 @@ async fn tcp_stream_loop(
                     writing_done = true;
                 }
             },
+        }
+    }
+}
+
+fn random_txid() -> TxId {
+    let mut t = [0u8; 12];
+    getrandom::fill(&mut t).expect("işletim sisteminin rastgele sayı üreteci");
+    t
+}
+
+/// Yeni yolun soketinden STUN Binding isteği; kayba karşı aynı istek üç kez (0, 300, 800 ms).
+/// Cevap okuma döngüsünden gelir (kaynak = STUN sunucusu).
+async fn stun_request(sock: Arc<UdpSocket>, server: SocketAddr, txid: TxId) {
+    let mut req = StunMessage::binding_request(txid);
+    req.add(attr::SOFTWARE, &b"hop"[..]);
+    let packet = req.encode(None, true);
+    for wait in [0u64, 300, 500] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        if sock.send_to(&packet, server).await.is_err() {
+            return;
         }
     }
 }

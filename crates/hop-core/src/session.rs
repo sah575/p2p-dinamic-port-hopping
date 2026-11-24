@@ -51,7 +51,9 @@ use crate::arq::{ArqError, ArqReceiver, ArqSender};
 use crate::auto::{self, LinkMonitor, NetState};
 use crate::config::Mode;
 use crate::config::{SessionParams, GRACE_MS};
-use crate::control::{ConfigChanges, ControlError, ControlMsg, PathStats, Transport};
+use crate::control::{
+    Candidate, CandidateKind, ConfigChanges, ControlError, ControlMsg, PathStats, Transport,
+};
 use crate::frame::{Frame, ACK_LEN};
 use crate::keys::{KeyChain, SessionSecret, StepKeys};
 use crate::packet::{Opener, Sealer, MAX_PLAINTEXT_LEN};
@@ -75,6 +77,8 @@ const MIN_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_LAN_EMERGENCY_LEVEL: u8 = 2;
 /// Acil durumda PROBE gönderme aralığı.
 const PROBE_INTERVAL_MS: u64 = 200;
+/// Adayla kurulan (WAN) yolda doğrulanana kadar PROBE aralığı.
+const PATH_PROBE_INTERVAL_MS: u64 = 100;
 /// Anahtar yenileme varsayılan aralığı (§6.3: oturum anahtarı en fazla 1 saat).
 pub const DEFAULT_REKEY_INTERVAL_MS: u64 = 30 * 60 * 1000;
 /// Yenileme bu kadar adım sonra yürürlüğe girer.
@@ -183,6 +187,13 @@ pub enum Output {
     Rekeyed { step: u64, epoch: u32 },
     /// Oturumun kendisinin işlemediği bir kontrol mesajı (§8.2 kanal 0).
     Control(ControlMsg),
+    /// Bir adımın yerel adayları öğrenildi (ör. STUN). Oturum bunları mevcut yoldan zaten
+    /// gönderir; mevcut yol yoksa (adım 0, acil durum) uygulama sinyal kanalından iletip
+    /// karşıda [`Session::add_peer_candidates`] ile verebilir.
+    LocalCandidates {
+        step: u64,
+        candidates: Vec<Candidate>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +382,11 @@ struct StepState {
     /// Acil durumu biz başlattık ve karşıdan henüz acil yoldan paket gelmedi.
     probing: bool,
     next_probe_ms: u64,
+    /// Ana yolda karşıdan doğrulanmış paket geldi mi (karşı adres kesinleşti).
+    peer_validated: bool,
+    /// Ana yol adaylarla kuruldu: doğrulanana kadar PROBE atılır (WAN, §10.2).
+    path_probe: bool,
+    next_path_probe_ms: u64,
 }
 
 impl StepState {
@@ -398,7 +414,15 @@ impl StepState {
             emergency_since: 0,
             probing: false,
             next_probe_ms: 0,
+            peer_validated: false,
+            path_probe: false,
+            next_path_probe_ms: 0,
         }
+    }
+
+    /// Ana yol PROBE bekliyor mu (bağlı, adaylı, doğrulanmamış)?
+    fn wants_path_probe(&self) -> bool {
+        self.path_probe && !self.peer_validated && self.local_port.is_some()
     }
 
     fn emergency_path(&self, level: u8) -> Option<&EmergencyPath> {
@@ -487,6 +511,8 @@ pub struct Session {
     silent: bool,
     closed: bool,
     outputs: VecDeque<Output>,
+    /// Henüz hazırlanmamış bir adım için erken gelen karşı adaylar.
+    early_candidates: Option<(u64, SocketAddr)>,
 }
 
 impl Session {
@@ -545,6 +571,7 @@ impl Session {
             silent: false,
             closed: false,
             outputs: VecDeque::new(),
+            early_candidates: None,
         };
         let t0 = s.current.transport;
         s.request_main(0, t0);
@@ -1083,7 +1110,10 @@ impl Session {
         // Peer-reflexive: karşı tarafın bu yoldaki gerçek adresi.
         let mut adopted = None;
         match path.slot {
-            Slot::Main => state.peer_addr = from,
+            Slot::Main => {
+                state.peer_addr = from;
+                state.peer_validated = true;
+            }
             Slot::Emergency(level) => {
                 if let Some(e) = state.emergency_path_mut(level) {
                     e.peer_addr = from;
@@ -1166,6 +1196,10 @@ impl Session {
                     let s4 = self.session_time(now_ms);
                     self.on_clock_sample(t_echo as i64, t_recv as i64, t_send as i64, s4);
                 }
+                Frame::Probe(c) if path.slot == Slot::Main && path.step != self.current.step => {
+                    // Hazırlanan adımın yolu: cevap aynı yoldan gider (NAT'ı o yolda açar).
+                    self.transmit_on(path.step, vec![Frame::ProbeAck(c)]);
+                }
                 Frame::Probe(c) => self.pending_control.push(Frame::ProbeAck(c)),
                 Frame::Close { .. } => {
                     self.close_with(CloseReason::Remote);
@@ -1186,6 +1220,9 @@ impl Session {
                 }
                 Ok(ControlMsg::HopAnnounce { step, proto, .. }) => {
                     self.on_hop_announce(step, proto);
+                }
+                Ok(ControlMsg::Candidates { step, candidates }) => {
+                    self.add_peer_candidates(step, &candidates, now_ms);
                 }
                 Ok(ControlMsg::ConfigPropose {
                     config_id,
@@ -1293,7 +1330,100 @@ impl Session {
             self.monitor.on_ping_sent();
             self.next_ping_id = self.next_ping_id.wrapping_add(1);
         }
+        self.path_probes(now_ms);
         self.flush(now_ms);
+    }
+
+    /// Adayla kurulan, henüz doğrulanmamış ana yollara PROBE (§10.2 PUNCH). İki taraf
+    /// aynı anda gönderdiği için iki NAT da o yolda açılır; ilk doğrulanmış paket karşının
+    /// gerçek adresini verir.
+    fn path_probes(&mut self, now_ms: u64) {
+        let mut due = Vec::new();
+        for st in [Some(&mut self.current), self.next.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if st.wants_path_probe() && now_ms >= st.next_path_probe_ms {
+                st.next_path_probe_ms = now_ms + PATH_PROBE_INTERVAL_MS;
+                due.push(st.step);
+            }
+        }
+        for step in due {
+            let id = self.next_probe_id;
+            self.next_probe_id = self.next_probe_id.wrapping_add(1);
+            self.transmit_on(step, vec![Frame::Probe(id.to_be_bytes())]);
+        }
+    }
+
+    /// `step` adımının ana yolundan, o yolun karşı adresine doğrudan gönderir.
+    fn transmit_on(&mut self, step: u64, frames: Vec<Frame>) {
+        let Some(st) = self.state_mut(step) else {
+            return;
+        };
+        if st.local_port.is_none() {
+            return;
+        }
+        let to = st.peer_addr;
+        if let Ok(packet) = st.sealer.seal(&frames) {
+            self.outputs.push_back(Output::Transmit {
+                path: PathId::main(step),
+                to,
+                packet,
+            });
+        }
+    }
+
+    /// Sürücü, `path` yolunun soketinin dış (STUN) adresini öğrendi. Aday karşıya mevcut
+    /// yoldan gönderilir ve [`Output::LocalCandidates`] olarak da bildirilir.
+    pub fn on_reflexive(&mut self, path: PathId, addr: SocketAddr, now_ms: u64) {
+        if self.closed || path.slot != Slot::Main {
+            return;
+        }
+        let Some(st) = self.state_mut(path.step) else {
+            return;
+        };
+        // Biz de doğrulanana kadar PROBE atarız (karşı adres hesaplanan ya da gelen adaydır).
+        st.path_probe = true;
+        let candidates = vec![Candidate {
+            kind: CandidateKind::ServerReflexive,
+            addr,
+        }];
+        let msg = ControlMsg::Candidates {
+            step: path.step,
+            candidates: candidates.clone(),
+        };
+        if let Ok(bytes) = msg.encode() {
+            let _ = self.arq_tx.send_message(CHANNEL_CONTROL, &bytes);
+        }
+        self.outputs.push_back(Output::LocalCandidates {
+            step: path.step,
+            candidates,
+        });
+        self.path_probes(now_ms);
+        self.flush(now_ms);
+    }
+
+    /// Karşının bir adım için adayları (kontrol kanalından ya da uygulama sinyal kanalından).
+    /// Ana yol henüz doğrulanmadıysa karşı adres ilk aday olur ve PROBE başlar.
+    pub fn add_peer_candidates(&mut self, step: u64, candidates: &[Candidate], now_ms: u64) {
+        let Some(first) = candidates.first() else {
+            return;
+        };
+        let addr = first.addr;
+        let current = self.current.step;
+        match self.state_mut(step) {
+            Some(st) => {
+                if !st.peer_validated {
+                    st.peer_addr = addr;
+                }
+                st.path_probe = true;
+                st.next_path_probe_ms = 0;
+                self.path_probes(now_ms);
+            }
+            // Karşı taraf bu adımı bizden önce hazırladı: hazırlayınca uygulanır.
+            None if step > current => self.early_candidates = Some((step, addr)),
+            None => {}
+        }
     }
 
     /// Sessizlik sürüyor: acil duruma geç ya da bir üst seviyeye çık (§12).
@@ -1347,6 +1477,14 @@ impl Session {
             self.peer_ip,
             Transport::Udp,
         ));
+        if let Some((s, addr)) = self.early_candidates.take() {
+            if s == step {
+                if let Some(n) = self.next.as_mut() {
+                    n.peer_addr = addr;
+                    n.path_probe = true;
+                }
+            }
+        }
         self.request_emergency(step, 1);
         match self.params.mode {
             Mode::Udp => self.decide_next(Transport::Udp),
@@ -1589,6 +1727,14 @@ impl Session {
                 t.push(self.current.next_probe_ms);
             }
         }
+        for st in [Some(&self.current), self.next.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if st.wants_path_probe() {
+                t.push(st.next_path_probe_ms);
+            }
+        }
         let silence = self.silence_ms();
         if !self.silent {
             t.push(self.last_recv_ms + silence);
@@ -1788,6 +1934,7 @@ mod tests {
                         Output::Control(m) => self.controls.push((is_a, m)),
                         Output::Config(e) => self.configs.push((is_a, e)),
                         Output::Rekeyed { step, epoch } => self.rekeys.push((is_a, step, epoch)),
+                        Output::LocalCandidates { .. } => {}
                     }
                 }
             }
@@ -2730,7 +2877,8 @@ mod tests {
 
     // ---- NAT arkasında oturum (3.3 benzetimi; 3.4'ün temel çizgisi) ----
 
-    use crate::netsim::{HostId, NatConfig, World};
+    use crate::netsim::{HostId, Mapping, NatConfig, World};
+    use crate::stun::{Message as StunMsg, TxId};
 
     /// İki oturumu bellekteki dünya (NAT'lar dahil) üzerinden çalıştırır.
     struct NatNet {
@@ -2746,6 +2894,14 @@ mod tests {
         now: u64,
         closed: Vec<(bool, CloseReason)>,
         emergencies: usize,
+        /// Sürücünün yapacağını taklit: port korumayan NAT arkasındaki taraf her yeni ana
+        /// yol için STUN'a sorar ve sonucu `on_reflexive` ile verir (K3).
+        stun: Option<SocketAddr>,
+        a_stun: bool,
+        b_stun: bool,
+        stun_wait: Vec<(TxId, bool, PathId)>,
+        /// Adım 0'ın adayları sunucu üzerinden iletilir mi (3.5'i taklit).
+        rendezvous: bool,
     }
 
     /// Bir host: `None` açık (genel IP), `Some(cfg)` NAT arkasında.
@@ -2753,7 +2909,11 @@ mod tests {
 
     impl NatNet {
         fn new(side_a: Side, side_b: Side) -> Self {
-            let mut w = World::new(15);
+            Self::new_with_latency(side_a, side_b, 15)
+        }
+
+        fn new_with_latency(side_a: Side, side_b: Side, latency: u64) -> Self {
+            let mut w = World::new(latency);
             let (pub_a, pub_b) = (
                 IpAddr::V4(Ipv4Addr::new(95, 10, 172, 157)),
                 IpAddr::V4(Ipv4Addr::new(78, 160, 1, 2)),
@@ -2766,8 +2926,11 @@ mod tests {
                 Some(nat) => w.host_behind(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), nat(pub_b)),
                 None => w.public_host(pub_b),
             };
+            let needs_stun =
+                |side: Side| side.is_some_and(|f| f(pub_a).mapping != Mapping::PortPreserving);
+            let (a_stun, b_stun) = (needs_stun(side_a), needs_stun(side_b));
             let secret = SessionSecret::from_bytes([42; 32]);
-            // Bugünkü davranış: karşının IP'si bilinir (sunucudan), port adımdan hesaplanır.
+            // Karşının IP'si bilinir (sunucudan), port adımdan hesaplanır.
             let a = Session::new(&secret, PeerIndex::A, params(), w.public_ip(hb), 500, 0);
             let b = Session::new(&secret, PeerIndex::B, params(), w.public_ip(ha), 500, 0);
             let mut n = Self {
@@ -2783,9 +2946,51 @@ mod tests {
                 now: 0,
                 closed: Vec::new(),
                 emergencies: 0,
+                stun: None,
+                a_stun,
+                b_stun,
+                stun_wait: Vec::new(),
+                rendezvous: false,
             };
             n.pump();
             n
+        }
+
+        /// Faz 3.4: STUN adayları + adım 0'ın adayları sunucu üzerinden.
+        fn with_candidates(side_a: Side, side_b: Side) -> Self {
+            Self::with_candidates_latency(side_a, side_b, 15)
+        }
+
+        fn with_candidates_latency(side_a: Side, side_b: Side, latency: u64) -> Self {
+            let mut n = Self::new_with_latency(side_a, side_b, latency);
+            let stun = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(188, 132, 198, 43)), 3478);
+            n.w.add_stun(stun);
+            n.stun = Some(stun);
+            n.rendezvous = true;
+            // Adım 0'ın yolları `new` içinde zaten istendi: STUN'u şimdi başlat.
+            for (is_a, socks) in [(true, n.a_socks.clone()), (false, n.b_socks.clone())] {
+                for (path, port) in socks {
+                    n.maybe_stun(is_a, path, port);
+                }
+            }
+            n
+        }
+
+        fn maybe_stun(&mut self, is_a: bool, path: PathId, port: u16) {
+            let (Some(stun), true) = (self.stun, if is_a { self.a_stun } else { self.b_stun })
+            else {
+                return;
+            };
+            if path.slot != Slot::Main {
+                return;
+            }
+            let mut txid = [0u8; 12];
+            txid[..8].copy_from_slice(&(self.stun_wait.len() as u64 + 1).to_be_bytes());
+            txid[8] = u8::from(is_a);
+            self.stun_wait.push((txid, is_a, path));
+            let req = StunMsg::binding_request(txid).encode(None, false);
+            let host = if is_a { self.ha } else { self.hb };
+            self.w.send(host, port, stun, req, self.now);
         }
 
         fn pump(&mut self) {
@@ -2805,6 +3010,7 @@ mod tests {
                             socks.push((path, candidates[0]));
                             let s = if is_a { &mut self.a } else { &mut self.b };
                             s.on_bound(path, candidates[0]);
+                            self.maybe_stun(is_a, path, candidates[0]);
                         }
                         Output::CloseSocket { step } => socks.retain(|(p, _)| p.step != step),
                         Output::Transmit { path, to, packet } => {
@@ -2812,6 +3018,14 @@ mod tests {
                                 let host = if is_a { self.ha } else { self.hb };
                                 self.w.send(host, *port, to, packet, self.now);
                             }
+                        }
+                        Output::LocalCandidates {
+                            step: 0,
+                            candidates,
+                        } if self.rendezvous => {
+                            // Sunucu üzerinden (3.5): adım 0'da henüz çalışan yol yok.
+                            let other = if is_a { &mut self.b } else { &mut self.a };
+                            other.add_peer_candidates(0, &candidates, self.now);
                         }
                         Output::Message { data, .. } => {
                             if is_a {
@@ -2834,6 +3048,20 @@ mod tests {
                 let now = self.now;
                 for d in self.w.poll(now) {
                     let to_a = d.host == self.ha;
+                    if Some(d.from) == self.stun {
+                        let Ok(m) = StunMsg::decode(&d.data) else {
+                            continue;
+                        };
+                        if let Some(&(_, is_a, path)) =
+                            self.stun_wait.iter().find(|(t, ..)| *t == m.txid)
+                        {
+                            if let Some(mapped) = m.mapped_address() {
+                                let s = if is_a { &mut self.a } else { &mut self.b };
+                                s.on_reflexive(path, mapped, now);
+                            }
+                        }
+                        continue;
+                    }
                     let socks = if to_a { &self.a_socks } else { &self.b_socks };
                     if let Some((path, _)) = socks.iter().find(|(_, p)| *p == d.local.port()) {
                         let path = *path;
@@ -2876,6 +3104,110 @@ mod tests {
     ///
     /// Beklenen değişim: 3.4 (adım başı STUN adayı + PROBE) → cone↔cone ve cone↔simetrik
     /// çalışır; 3.7 (relay) → simetrik↔simetrik çalışır. O işlerde bu tablo güncellenir.
+    /// Faz 3.4: port korumayan taraf adım başı STUN adayını duyurur, iki taraf PROBE atar.
+    /// Port kısıtlı cone ↔ simetrik ve simetrik ↔ simetrik hâlâ çalışmaz (relay, 3.7).
+    #[test]
+    fn candidates_matrix() {
+        // Cone, IP'ye bağlı filtreleme ile: simetrik karşının hangi porttan geldiği önemsiz.
+        fn cone_ip_filter(ip: IpAddr) -> NatConfig {
+            NatConfig {
+                filtering: crate::netsim::Filtering::AddressDependent,
+                ..NatConfig::cone(ip)
+            }
+        }
+        let cases: [(&str, Side, Side, bool); 9] = [
+            ("açık ↔ açık", None, None, true),
+            (
+                "ev ↔ ev",
+                Some(NatConfig::home),
+                Some(NatConfig::home),
+                true,
+            ),
+            (
+                "cone ↔ ev",
+                Some(NatConfig::cone),
+                Some(NatConfig::home),
+                true,
+            ),
+            (
+                "simetrik ↔ ev",
+                Some(NatConfig::symmetric),
+                Some(NatConfig::home),
+                true,
+            ),
+            ("cone ↔ açık", Some(NatConfig::cone), None, true),
+            (
+                "cone ↔ cone",
+                Some(NatConfig::cone),
+                Some(NatConfig::cone),
+                true,
+            ),
+            (
+                "cone(IP filtre) ↔ simetrik",
+                Some(cone_ip_filter),
+                Some(NatConfig::symmetric),
+                true,
+            ),
+            // Port kısıtlı cone ↔ simetrik: simetrik tarafın STUN adayı yanlış porttur, cone
+            // tarafı da gerçek portundan geleni kabul etmez. ICE'de de relay gerekir (3.7).
+            (
+                "cone(port kısıtlı) ↔ simetrik",
+                Some(NatConfig::cone),
+                Some(NatConfig::symmetric),
+                false,
+            ),
+            (
+                "simetrik ↔ simetrik",
+                Some(NatConfig::symmetric),
+                Some(NatConfig::symmetric),
+                false,
+            ),
+        ];
+        for (name, a, b, works) in cases {
+            let mut n = NatNet::with_candidates(a, b);
+            let (to_b, to_a) = n.chat(5);
+            println!(
+                "{name:<22} A→B {to_b}/5  B→A {to_a}/5  acil {}  düşen {}",
+                n.emergencies, n.w.dropped
+            );
+            if works {
+                assert_eq!(
+                    (to_b, to_a),
+                    (5, 5),
+                    "{name}: tüm mesajlar iki yönde varmalı"
+                );
+                assert_eq!(n.emergencies, 0, "{name}: acil duruma gerek olmamalı");
+            } else {
+                assert_eq!((to_b, to_a), (0, 0), "{name}: relay olmadan geçmemeli");
+            }
+            assert!(n.closed.is_empty(), "{name}: {:?}", n.closed);
+        }
+    }
+
+    /// Uzun oturum (her adımda yeni port + STUN) ve kıtalar arası gecikme.
+    #[test]
+    fn candidates_hold_over_many_steps_and_high_latency() {
+        for (latency, steps) in [(15, 20), (150, 8)] {
+            let mut n = NatNet::with_candidates_latency(
+                Some(NatConfig::cone),
+                Some(NatConfig::cone),
+                latency,
+            );
+            let (to_b, to_a) = n.chat(steps);
+            println!(
+                "gecikme {latency} ms, {steps} adım: A→B {to_b}  B→A {to_a}  acil {}",
+                n.emergencies
+            );
+            assert_eq!(
+                (to_b, to_a),
+                (steps as usize, steps as usize),
+                "gecikme {latency}"
+            );
+            assert_eq!(n.emergencies, 0, "gecikme {latency}");
+            assert!(n.closed.is_empty());
+        }
+    }
+
     #[test]
     fn baseline_matrix_today() {
         let cases: [(&str, Side, Side, bool); 8] = [

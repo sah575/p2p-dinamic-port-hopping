@@ -33,6 +33,7 @@ pub const RTT_UNKNOWN: u16 = u16::MAX;
 mod kind {
     pub const HOP_ANNOUNCE: u8 = 0x01;
     pub const PATH_STATS: u8 = 0x02;
+    pub const CANDIDATES: u8 = 0x03;
     pub const CONFIG_PROPOSE: u8 = 0x10;
     pub const CONFIG_ACCEPT: u8 = 0x11;
     pub const EMERGENCY: u8 = 0x20;
@@ -148,6 +149,14 @@ pub struct PathStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMsg {
+    /// Bir adımın yerel adayları (Faz 3.4): ör. o adımın soketinin STUN ile öğrenilen dış
+    /// adresi. Karşı taraf o adımın karşı adresini bundan alır ve PROBE ile doğrular.
+    /// `HOP_ANNOUNCE`'tan ayrıdır: AUTO müzakeresini etkilemez. Eski sürümler bilinmeyen
+    /// tip olarak yok sayar.
+    Candidates {
+        step: u64,
+        candidates: Vec<Candidate>,
+    },
     HopAnnounce {
         step: u64,
         candidates: Vec<Candidate>,
@@ -229,6 +238,10 @@ impl ControlMsg {
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
         let mut w = Writer::new();
         match self {
+            ControlMsg::Candidates { step, candidates } => {
+                w.u8(kind::CANDIDATES).u64(*step);
+                write_candidates(&mut w, candidates)?;
+            }
             ControlMsg::HopAnnounce {
                 step,
                 candidates,
@@ -306,6 +319,10 @@ impl ControlMsg {
         let mut r = Reader::new(data);
         let t = r.u8()?;
         let msg = match t {
+            kind::CANDIDATES => ControlMsg::Candidates {
+                step: r.u64()?,
+                candidates: read_candidates(&mut r)?,
+            },
             kind::HOP_ANNOUNCE => ControlMsg::HopAnnounce {
                 step: r.u64()?,
                 candidates: read_candidates(&mut r)?,
@@ -423,6 +440,10 @@ mod tests {
                 candidates: vec![],
                 proto: Transport::Udp,
                 config_id: 0,
+            },
+            ControlMsg::Candidates {
+                step: 7,
+                candidates: cands(),
             },
             ControlMsg::PathStats(PathStats {
                 step: 9,

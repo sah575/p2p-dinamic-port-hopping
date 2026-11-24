@@ -292,6 +292,7 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 |---|---|---|
 | 0x01 | HOP_ANNOUNCE | `step u64`, `n u8`, `aday × n`, `proto u8` (0 UDP, 1 TCP), `config_id u32` |
 | 0x02 | PATH_STATS | `step u64`, `rtt_ms u16` (0xFFFF = ölçüm yok), `loss_permille u16` (≤ 1000), `samples u16` |
+| 0x03 | CANDIDATES | `step u64`, `n u8`, `aday × n` — o adımın yerel adayları (ör. STUN ile öğrenilen dış adres). Karşı taraf o adımın karşı adresini bundan alır (henüz doğrulanmış paket gelmediyse) ve doğrulanana kadar 100 ms arayla PROBE atar. AUTO müzakeresini etkilememesi için `HOP_ANNOUNCE`'tan ayrıdır (Faz 3.4) |
 | 0x10 | CONFIG_PROPOSE | `config_id u32`, `effective_step u64`, `bayraklar u8` (bit0 mod, bit1 port aralığı; en az biri), [`mode u8`], [`port_min u16`, `port_max u16`] |
 | 0x11 | CONFIG_ACCEPT | `config_id u32`, `kabul u8` (0/1), `sebep u8` |
 | 0x20 | EMERGENCY | `step u64`, `seviye u8` (1–3), `n u8`, `aday × n` |
