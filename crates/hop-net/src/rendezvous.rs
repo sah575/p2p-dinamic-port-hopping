@@ -326,24 +326,8 @@ impl Rendezvous {
         Ok(c)
     }
 
-    /// Sunucudan kısa ömürlü TURN kimlik bilgisi alır (relay modu için).
     async fn relay_config(&self) -> Result<crate::driver::RelayConfig, WanError> {
-        let c = self
-            .inner
-            .sig
-            .turn_credentials()
-            .await
-            .map_err(|e| WanError::NoRelay(e.to_string()))?;
-        let server = c
-            .urls
-            .iter()
-            .find_map(|u| parse_turn_url(u))
-            .ok_or_else(|| WanError::NoRelay("sunucu UDP TURN adresi bildirmedi".into()))?;
-        Ok(crate::driver::RelayConfig {
-            server,
-            username: c.username,
-            password: c.password,
-        })
+        fetch_relay_config(&self.inner.sig).await
     }
 
     /// Bir arkadaşa sunucu üzerinden bağlanır (başlatan taraf).
@@ -615,6 +599,27 @@ impl Rendezvous {
             relay: None,
         })
     }
+}
+
+/// Sunucudan kısa ömürlü TURN kimlik bilgisi alır (relay modu; kurulumda ya da oturum
+/// ortasında relay'e yükselirken).
+pub async fn fetch_relay_config(
+    sig: &SignalClient,
+) -> Result<crate::driver::RelayConfig, WanError> {
+    let c = sig
+        .turn_credentials()
+        .await
+        .map_err(|e| WanError::NoRelay(e.to_string()))?;
+    let server = c
+        .urls
+        .iter()
+        .find_map(|u| parse_turn_url(u))
+        .ok_or_else(|| WanError::NoRelay("sunucu UDP TURN adresi bildirmedi".into()))?;
+    Ok(crate::driver::RelayConfig {
+        server,
+        username: c.username,
+        password: c.password,
+    })
 }
 
 /// Karşının adaylarından relay yetenek işaretini ayırır: (relay var mı, PROBE edilecekler).

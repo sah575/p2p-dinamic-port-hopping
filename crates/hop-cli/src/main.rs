@@ -772,12 +772,21 @@ pub(crate) async fn run_chat(
              relay portu da her adımda değişir"
         );
     }
-    let mut handle = driver::spawn_with(session, c.peer_ip, clock, opts);
-    if let (Some(_), Some(sig)) = (relay, sig) {
-        remote::spawn_relay_refresh(sig, handle.commands.clone());
+    if link.is_some() {
+        // Sunucu üzerinden kurulan oturum: WAN acil durumu sinyal bağından (3.8).
+        session.set_signal(true);
     }
-    let link_tx = link.map(|l| remote::spawn_link_bridge(l, handle.commands.clone()));
-    chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode, link_tx).await
+    let mut handle = driver::spawn_with(session, c.peer_ip, clock, opts);
+    let wan_ctl = match (link, sig) {
+        (Some(l), Some(sig)) => Some(remote::WanCtl::new(
+            l,
+            sig,
+            handle.commands.clone(),
+            relay.is_some(),
+        )),
+        _ => None,
+    };
+    chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode, wan_ctl).await
 }
 
 fn print_help() {
@@ -842,6 +851,14 @@ fn reject_text(r: RejectReason) -> &'static str {
     }
 }
 
+/// Olayı önce sunucu tarafına (sinyal bağı, relay'e yükselme) gösterir.
+fn wan_hook(wan: &mut Option<remote::WanCtl>, ev: Option<Event>) -> Option<Event> {
+    if let (Some(w), Some(e)) = (wan.as_mut(), ev.as_ref()) {
+        w.on_event(e);
+    }
+    ev
+}
+
 /// Teslim kipinde makbuzlar en fazla bu kadar beklenir.
 const DELIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -851,7 +868,7 @@ async fn chat_loop(
     peer_id: &str,
     mailbox: &Mailbox,
     mode: ChatMode,
-    link_tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, Vec<hop_core::control::Candidate>)>>,
+    mut wan: Option<remote::WanCtl>,
 ) -> Result<()> {
     // Oturum başında bu kişi için bekleyen (makbuzu gelmemiş) mesajları gönder.
     let pending = mailbox.undelivered(peer_id)?;
@@ -976,7 +993,7 @@ async fn chat_loop(
                     }
                 }
             },
-            ev = h.events.recv() => match ev {
+            ev = h.events.recv() => match wan_hook(&mut wan, ev) {
                 Some(Event::Message(m)) => match AppMsg::decode(&m) {
                     Ok(AppMsg::Text { id, sent_at_ms, text }) => {
                         let new = mailbox.receive(peer_id, &id, sent_at_ms, &text)?;
@@ -1014,7 +1031,11 @@ async fn chat_loop(
                 Some(Event::PeerSilent(true)) => tracing::warn!("{peer} bir süredir sessiz..."),
                 Some(Event::Emergency { step, level, initiated_by_us }) => tracing::warn!(
                     "⚠ acil durum: adım {step} · seviye {level} · {}",
-                    if initiated_by_us { "sessizlik algılandı, acil porta geçildi" } else { "karşı taraf acil porta geçti, uyuldu" }
+                    match (level >= hop_core::session::WAN_RELAY_LEVEL, initiated_by_us) {
+                        (true, _) => "relay'e geçildi",
+                        (false, true) => "sessizlik algılandı, acil porta geçildi",
+                        (false, false) => "karşı taraf acil porta geçti, uyuldu",
+                    }
                 ),
                 Some(Event::PeerSilent(false)) => tracing::info!("{peer} tekrar ulaşılabilir"),
                 Some(Event::Rekeyed { step, epoch }) => tracing::info!(
@@ -1022,13 +1043,8 @@ async fn chat_loop(
                 ),
                 Some(Event::LocalCandidates { step, candidates }) => {
                     tracing::debug!("adım {step} yerel adayları: {candidates:?}");
-                    // Adım 0'da henüz çalışan yol yok: adaylar sunucu üzerinden (sinyal bağı).
-                    if step == 0 {
-                        if let Some(tx) = &link_tx {
-                            let _ = tx.send((step, candidates));
-                        }
-                    }
                 }
+                Some(Event::Signal(_) | Event::NeedRelay) => {}
                 Some(Event::Config(ev)) => match ev {
                     ConfigEvent::Accepted { effective_step, .. } => println!("  ✓ {peer} öneriyi kabul etti; adım {effective_step}'te geçerli"),
                     ConfigEvent::Rejected { reason, .. } => println!("  ✗ öneri uygulanmadı: {}", reject_text(reason)),

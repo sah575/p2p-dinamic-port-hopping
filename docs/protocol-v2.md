@@ -460,7 +460,12 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 | 3 | Relay (TURN) |
 
 **Koordinasyon** (v1'deki "tek taraflı geçiş" sorununun çözümü):
-1. **WAN:** Sessizliği fark eden taraf `EMERGENCY { step, level, adaylar }` mesajını sinyal kanalından (Noise transport, sunucu içeriği okuyamaz) gönderir. Karşı taraf kendi sayacını beklemeden aynı seviyeye geçer.
+1. **WAN** (uygulandı, Faz 3.8; sunucu üzerinden kurulan oturumlarda, LAN acil yollarına ek olarak):
+   - Sessizliği (`D`) fark eden taraf `EMERGENCY { step, 1, adaylar }` mesajını sinyal bağından (§6.2 `LINK`, bağ anahtarıyla şifreli; sunucu içeriği okuyamaz) gönderir ve ana yolunun dış adresini STUN ile yeniden öğrenir. Yeni aday da sinyalden `CANDIDATES` olarak gider (ağ değişimi, düşen NAT eşlemesi).
+   - Karşı taraf beklemeden kendi adaylarıyla `EMERGENCY { step, 1 }` cevabı verir ve dış adresini yeniden öğrenir. Gelen adaylar ana yolun karşı adresinin yerine geçer; iki taraf doğrulanana kadar PROBE atar.
+   - Sessizlik sürdükçe her yeni adımda (adım başına bir kez) tekrarlanır.
+   - Sessizlik başladıktan `2 × D` sonra hâlâ paket yoksa seviye 3: `EMERGENCY { step, 3 }`, iki taraf da sunucudan TURN kimlik bilgisi alır; açık ana soketler allocation alır, relay adresleri sinyalden gider (oturumun geri kalanı relay modunda, §10.5). TCP modunda (`mode = TCP`) seviye 3 yoktur.
+   - Yol sağlıklıyken sinyalden hiçbir şey gitmez.
 2. **LAN / sunucu yok** (uygulandı):
    - Her adımın seviye 1 acil portu (`emerg(n, i, 1)`) adım hazırlanırken ana yolla birlikte açılır ve **pasif** tutulur: doğrulanmamış paketler atılır, hiç cevap verilmez.
    - Sessizliği fark eden taraf seviye 1'e geçer: tüm trafiği (onaylanmamış ARQ verisi dahil, hemen) kendi acil soketinden karşının acil portuna gönderir ve 200 ms arayla `PROBE` yollar.

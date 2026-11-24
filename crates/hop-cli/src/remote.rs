@@ -479,7 +479,7 @@ impl NatPlan {
     pub fn driver(&self) -> DriverOptions {
         DriverOptions {
             stun: if self.per_step { self.stun } else { None },
-            relay: None,
+            ..DriverOptions::default()
         }
     }
 }
@@ -528,10 +528,14 @@ impl Wan {
     fn new(c: &Connected, link: SignalLink, plan: &NatPlan, sig: SignalClient) -> Self {
         let opts = match &c.relay {
             Some(r) => DriverOptions {
-                stun: None,
                 relay: Some(r.clone()),
+                ..DriverOptions::default()
             },
             None => plan.driver(),
+        };
+        let opts = DriverOptions {
+            stun_server: plan.stun,
+            ..opts
         };
         Self { link, opts, sig }
     }
@@ -568,18 +572,19 @@ pub fn spawn_relay_refresh(sig: SignalClient, cmds: mpsc::Sender<hop_net::driver
     });
 }
 
-/// Sinyal bağı ↔ sürücü köprüsü: bağdan gelen adaylar sürücüye, sürücünün (adım 0 gibi
-/// çalışan yol yokken gereken) yerel adayları bağa. Oturum bitince kendiliğinden kapanır.
+/// Sinyal bağı ↔ sürücü köprüsü: bağdan gelen kontrol mesajları (adaylar, acil durum)
+/// sürücüye, sürücünün sinyalden gitmesi gerekenleri (adım 0 adayları, WAN acil durumu) bağa.
+/// Oturum bitince kendiliğinden kapanır.
 pub fn spawn_link_bridge(
     mut link: SignalLink,
     cmds: mpsc::Sender<hop_net::driver::Command>,
-) -> mpsc::UnboundedSender<(u64, Vec<hop_core::control::Candidate>)> {
+) -> mpsc::UnboundedSender<hop_core::control::ControlMsg> {
     use hop_core::control::ControlMsg;
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Vec<hop_core::control::Candidate>)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<ControlMsg>();
     tokio::spawn(async move {
         enum Act {
             In(Option<ControlMsg>),
-            Out(Option<(u64, Vec<hop_core::control::Candidate>)>),
+            Out(Option<ControlMsg>),
         }
         loop {
             let act = tokio::select! {
@@ -587,16 +592,17 @@ pub fn spawn_link_bridge(
                 o = rx.recv() => Act::Out(o),
             };
             match act {
-                Act::In(Some(ControlMsg::Candidates { step, candidates })) => {
-                    tracing::debug!(step, ?candidates, "bağdan karşı aday");
-                    let cmd = hop_net::driver::Command::PeerCandidates { step, candidates };
-                    if cmds.send(cmd).await.is_err() {
+                Act::In(Some(msg)) => {
+                    tracing::debug!(?msg, "bağdan kontrol mesajı");
+                    if cmds
+                        .send(hop_net::driver::Command::Signal(msg))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
-                Act::In(Some(_)) => {}
-                Act::Out(Some((step, candidates))) => {
-                    let msg = ControlMsg::Candidates { step, candidates };
+                Act::Out(Some(msg)) => {
                     if let Err(e) = link.send(&msg).await {
                         tracing::debug!("bağdan gönderilemedi: {e}");
                     }
@@ -606,6 +612,77 @@ pub fn spawn_link_bridge(
         }
     });
     tx
+}
+
+/// Sohbet döngüsünün sunucu tarafı: sinyal bağı ve relay'e yükselme (Faz 3.8).
+pub struct WanCtl {
+    link: mpsc::UnboundedSender<hop_core::control::ControlMsg>,
+    sig: SignalClient,
+    cmds: mpsc::Sender<hop_net::driver::Command>,
+    relay_asked: bool,
+}
+
+impl WanCtl {
+    pub fn new(
+        link: SignalLink,
+        sig: SignalClient,
+        cmds: mpsc::Sender<hop_net::driver::Command>,
+        relay_active: bool,
+    ) -> Self {
+        let link = spawn_link_bridge(link, cmds.clone());
+        if relay_active {
+            spawn_relay_refresh(sig.clone(), cmds.clone());
+        }
+        Self {
+            link,
+            sig,
+            cmds,
+            relay_asked: relay_active,
+        }
+    }
+
+    /// Sürücü olayını sunucu tarafı için işler.
+    pub fn on_event(&mut self, ev: &hop_net::driver::Event) {
+        use hop_core::control::ControlMsg;
+        use hop_net::driver::Event;
+        match ev {
+            // Adım 0'da henüz çalışan yol yok: adaylar sunucu üzerinden.
+            Event::LocalCandidates {
+                step: 0,
+                candidates,
+            } => {
+                let _ = self.link.send(ControlMsg::Candidates {
+                    step: 0,
+                    candidates: candidates.clone(),
+                });
+            }
+            Event::Signal(msg) => {
+                let _ = self.link.send(msg.clone());
+            }
+            Event::NeedRelay if !self.relay_asked => {
+                self.relay_asked = true;
+                println!("  ↯ doğrudan yol kurtarılamadı, relay'e geçiliyor…");
+                let (sig, cmds) = (self.sig.clone(), self.cmds.clone());
+                tokio::spawn(async move {
+                    match hop_net::rendezvous::fetch_relay_config(&sig).await {
+                        Ok(cfg) => {
+                            let server = cfg.server;
+                            if cmds
+                                .send(hop_net::driver::Command::EnableRelay(cfg))
+                                .await
+                                .is_ok()
+                            {
+                                println!("  ↯ relay üzerinden devam ({server})");
+                                spawn_relay_refresh(sig, cmds);
+                            }
+                        }
+                        Err(e) => println!("  ✗ relay alınamadı: {e}"),
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 fn wan_hello(args_hello: hop_core::handshake::LocalHello) -> hop_core::handshake::LocalHello {

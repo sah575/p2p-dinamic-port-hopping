@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hop_core::control::{Candidate, ConfigChanges, Transport};
+use hop_core::control::{Candidate, ConfigChanges, ControlMsg, Transport};
 use hop_core::packet::{tcp_frame, TcpDeframer};
 use hop_core::session::{
     CloseReason, ConfigEvent, Output, PathId, PathKind, ProposeError, Session, Slot, Status,
@@ -60,6 +60,11 @@ pub enum Command {
         username: String,
         password: String,
     },
+    /// Sinyal bağından gelen kontrol mesajı (`CANDIDATES`, `EMERGENCY`; Faz 3.8).
+    Signal(ControlMsg),
+    /// Oturum ortasında relay'e geç ([`Event::NeedRelay`] cevabı): açık ana yollar bu
+    /// TURN sunucusundan allocation alır, sonraki adımlar relay modunda kurulur.
+    EnableRelay(RelayConfig),
     Close,
 }
 
@@ -92,6 +97,11 @@ pub enum Event {
         step: u64,
         candidates: Vec<Candidate>,
     },
+    /// Sinyal bağından gönderilmeli (WAN acil durumu; Faz 3.8).
+    Signal(ControlMsg),
+    /// Doğrudan yol kurtarılamadı: uygulama TURN kimlik bilgisini alıp
+    /// [`Command::EnableRelay`] göndermeli.
+    NeedRelay,
     Closed(CloseReason),
 }
 
@@ -104,6 +114,9 @@ pub struct DriverOptions {
     pub stun: Option<SocketAddr>,
     /// Relay modu: doğrudan yol yok, her adımın ana yolu bu TURN sunucusu üzerinden (3.7).
     pub relay: Option<RelayConfig>,
+    /// Adım başı STUN kapalıyken de acil durumda dış adresi yeniden öğrenmek için STUN
+    /// sunucusu (ağ değişimi; Faz 3.8). `stun` verilmişse o kullanılır.
+    pub stun_server: Option<SocketAddr>,
 }
 
 /// TURN sunucusu ve kısa ömürlü kimlik bilgisi.
@@ -240,6 +253,9 @@ async fn run(
     let mut stun_wait: HashMap<TxId, (PathId, JoinHandle<()>)> = HashMap::new();
     let mut commands_open = true;
     let blocked_steps = debug_blocked_steps();
+    // `HOP_DEBUG_BLOCK_EMERGENCY=1`: engel LAN acil yollarını da kapsar (yalnızca relay
+    // kurtarabilir; Faz 3.8 testi). Relay yolları hiç engellenmez.
+    let block_emergency = std::env::var("HOP_DEBUG_BLOCK_EMERGENCY").is_ok_and(|v| v == "1");
     if !blocked_steps.is_empty() {
         tracing::warn!(
             ?blocked_steps,
@@ -407,6 +423,25 @@ async fn run(
                 Output::Control(msg) => {
                     tracing::debug!(?msg, "kontrol mesajı (henüz işlenmiyor)");
                 }
+                Output::Signal(msg) => {
+                    let _ = events.send(Event::Signal(msg)).await;
+                }
+                Output::NeedRelay => {
+                    tracing::info!("doğrudan yol kurtarılamadı, relay isteniyor");
+                    let _ = events.send(Event::NeedRelay).await;
+                }
+                Output::RefreshCandidates { path } => {
+                    let server = opts.stun.or(opts.stun_server);
+                    if let (Some(server), Some(Path::Udp { sock, .. })) = (server, paths.get(&path))
+                    {
+                        if !turns.contains_key(&path) {
+                            let txid = random_txid();
+                            let retx = tokio::spawn(stun_request(sock.clone(), server, txid));
+                            stun_wait.insert(txid, (path, retx));
+                            tracing::debug!(?path, "dış adres yeniden soruluyor");
+                        }
+                    }
+                }
                 Output::LocalCandidates { step, candidates } => {
                     tracing::debug!(step, ?candidates, "yerel aday");
                     let _ = events
@@ -448,7 +483,7 @@ async fn run(
                 }
                 // STUN cevabı: kaynak adresle ayrılır (ChannelData hop paketiyle aynı bayt
                 // aralığında olduğu için içerikle değil; FAZ3-PLAN §3.1).
-                if opts.stun == Some(from) {
+                if opts.stun == Some(from) || opts.stun_server == Some(from) {
                     if let Ok(m) = StunMessage::decode(&packet) {
                         if let Some((p, retx)) = stun_wait.remove(&m.txid) {
                             // Cevap geldi: kalan yeniden göndermeler iptal.
@@ -459,7 +494,9 @@ async fn run(
                             }
                         }
                     }
-                } else if path.slot == Slot::Main && blocked_steps.contains(&path.step) {
+                } else if (path.slot == Slot::Main || block_emergency)
+                    && blocked_steps.contains(&path.step)
+                {
                     tracing::trace!(?path, "HATA AYIKLAMA: engellenen paket düşürüldü");
                 } else {
                     session.handle_packet(path, from, &packet, clock.now_ms());
@@ -496,6 +533,32 @@ async fn run(
                 }
                 Some(Command::PeerCandidates { step, candidates }) => {
                     session.add_peer_candidates(step, &candidates, clock.now_ms());
+                }
+                Some(Command::Signal(msg)) => {
+                    session.handle_signal(msg, clock.now_ms());
+                }
+                Some(Command::EnableRelay(cfg)) => {
+                    if relay.is_none() {
+                        tracing::info!(server = %cfg.server, "relay'e geçiliyor");
+                        let now = clock.now_ms();
+                        session.upgrade_to_relay(now);
+                        let mains: Vec<PathId> = paths
+                            .iter()
+                            .filter(|(p, path)| {
+                                p.slot == Slot::Main
+                                    && matches!(path, Path::Udp { .. })
+                                    && !turns.contains_key(p)
+                            })
+                            .map(|(p, _)| *p)
+                            .collect();
+                        for path in mains {
+                            let mut t = TurnClient::new(cfg.server, &cfg.username, &cfg.password);
+                            t.allocate(now);
+                            turns.insert(path, t);
+                            pump_turn(path, &mut turns, &paths, &mut session, now).await;
+                        }
+                        relay = Some(cfg);
+                    }
                 }
                 Some(Command::RelayCredentials { username, password }) => {
                     for t in turns.values_mut() {

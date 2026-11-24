@@ -314,3 +314,100 @@ async fn relay_mode_hops_through_turn() {
     }
     let _ = timeout(Duration::from_secs(1), ha.commands.send(Command::Close)).await;
 }
+
+fn start_direct(c: Connected, clock: MonoClock) -> SessionHandle {
+    let e = c.established;
+    let mut session = Session::new(
+        &e.secret,
+        e.local_index,
+        e.params,
+        c.peer_ip,
+        c.epoch_ms,
+        clock.now_ms(),
+    );
+    session.set_signal(true);
+    driver::spawn_with(session, c.peer_ip, clock, DriverOptions::default())
+}
+
+/// Faz 3.8: doğrudan yol oturum ortasında ölür (adım 3'ten itibaren engel, iki yönde).
+/// Sessizlik sinyal bağından koordine edilir, iki taraf relay'e yükselir ve mesajlar sürer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dead_direct_path_upgrades_to_relay() {
+    // Engel doğrudan (TURN'süz) ana ve acil yollara uygulanır; relay yolları etkilenmez.
+    let blocked: Vec<String> = (3..40).map(|s| s.to_string()).collect();
+    // Süreç geneli: öbür test (relay_mode_hops_through_turn) yalnızca relay yolu kullanır,
+    // etkilenmez.
+    std::env::set_var("HOP_DEBUG_BLOCK_STEPS", blocked.join(","));
+    std::env::set_var("HOP_DEBUG_BLOCK_EMERGENCY", "1");
+    let (turn, stats) = fake_turn().await;
+    let alice = Identity::generate(1);
+    let bob = Identity::generate(1);
+    let clock = MonoClock::new();
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let contacts = vec![alice.public().clone()];
+    let (ca, cb) = tokio::join!(
+        lan::connect(addr, &alice, bob.public(), hello(), &clock),
+        listener.accept(&bob, &contacts, hello(), &clock)
+    );
+    let mut ha = start_direct(ca.unwrap(), clock);
+    let mut hb = start_direct(cb.unwrap(), clock);
+    let cfg = RelayConfig {
+        server: turn,
+        username: "u".into(),
+        password: "p".into(),
+    };
+
+    let (mut a_got, mut b_got) = (Vec::new(), Vec::new());
+    let (mut need_relay, mut signals) = (0, 0);
+    let mut sent = 0;
+    let end = tokio::time::Instant::now() + Duration::from_millis(20_000);
+    let mut tick = tokio::time::interval(Duration::from_millis(1_000));
+    while tokio::time::Instant::now() < end {
+        tokio::select! {
+            _ = tick.tick() => {
+                ha.commands.send(Command::Send(format!("a{sent}").into_bytes())).await.unwrap();
+                hb.commands.send(Command::Send(format!("b{sent}").into_bytes())).await.unwrap();
+                sent += 1;
+            }
+            Some(ev) = ha.events.recv() => match ev {
+                // Sinyal bağı yerine doğrudan karşıya.
+                Event::Signal(m) => { signals += 1; hb.commands.send(Command::Signal(m)).await.unwrap(); }
+                Event::NeedRelay => { need_relay += 1; ha.commands.send(Command::EnableRelay(cfg.clone())).await.unwrap(); }
+                Event::Message(m) => a_got.push(m),
+                Event::Closed(r) => panic!("A kapandı: {r:?}"),
+                _ => {}
+            },
+            Some(ev) = hb.events.recv() => match ev {
+                Event::Signal(m) => { signals += 1; ha.commands.send(Command::Signal(m)).await.unwrap(); }
+                Event::NeedRelay => { need_relay += 1; hb.commands.send(Command::EnableRelay(cfg.clone())).await.unwrap(); }
+                Event::Message(m) => b_got.push(m),
+                Event::Closed(r) => panic!("B kapandı: {r:?}"),
+                _ => {}
+            },
+        }
+    }
+    {
+        let s = stats.lock().unwrap();
+        println!(
+            "mesaj A→B {}/{sent}, B→A {}/{sent}; sinyal {signals}, relay isteği {need_relay}; allocation toplam {}, en çok {}",
+            b_got.len(),
+            a_got.len(),
+            s.total,
+            s.max_live
+        );
+        assert_eq!(need_relay, 2, "iki taraf da relay'e geçmeli");
+        assert!(s.total >= 4, "relay'de her adımda yeni allocation");
+        assert!(s.max_live <= 6);
+    }
+    // Kesinti sırasında gönderilenler ARQ ile sonradan gelir (son saniyedeki hariç).
+    assert!(
+        b_got.len() + 1 >= sent && a_got.len() + 1 >= sent,
+        "{} {} / {sent}",
+        b_got.len(),
+        a_got.len()
+    );
+    let _ = timeout(Duration::from_secs(1), ha.commands.send(Command::Close)).await;
+}

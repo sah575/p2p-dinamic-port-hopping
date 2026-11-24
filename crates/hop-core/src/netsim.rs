@@ -300,6 +300,12 @@ impl World {
         }
     }
 
+    /// Hostun NAT'ını değiştirir (ağ değişimi: yeni dış IP / tür; eski eşlemeler gider).
+    pub fn change_nat(&mut self, h: HostId, cfg: NatConfig) {
+        let n = self.hosts[h].nat.expect("NAT arkasında host");
+        self.nats[n] = Nat::new(cfg);
+    }
+
     /// Relay sunucusu (`server` adresinde; relay portları aynı IP'de 49160'tan).
     pub fn add_relay(&mut self, server: SocketAddr) {
         self.relay = Some(Relay {

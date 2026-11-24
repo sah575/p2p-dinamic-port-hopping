@@ -156,6 +156,11 @@ Bugün `SignalingChannel` oturum kurulunca atılıyor. Faz 3'te oturumla birlikt
   mesajların teslimi (2.10 altyapısı).
 - Ağ değişimi (Wi-Fi → mobil): yerel adresler değişince adaylar yeniden toplanır, sinyalden duyurulur.
 
+**Yapıldı (3.8, 2026-11-24):** WAN acil durumu (`Session::set_signal`, `handle_signal`, `upgrade_to_relay`; `Output::Signal / RefreshCandidates / NeedRelay`), sürücüde sinyal komutları, acil durumda yeniden STUN (`DriverOptions::stun_server`) ve oturum ortasında relay'e yükselme (`Command::EnableRelay`: açık ana soketler allocation alır), CLI'de `WanCtl` (sinyal bağı, relay kimlik bilgisi alma ve yenileme). Ayrıntı protocol-v2 §12.
+- **Benzetim:** ağ değişimi (A'nın dış IP'si değişir, cone kalır): sinyal bağı olmadan 3/11 mesaj (oturum ölür), sinyalle 11/11, relay gerekmez, 16 sinyal mesajı. Yeni ağ simetrik (karşı port kısıtlı cone): 11/11, iki taraf relay'e yükselir, relay'de port değişmeye devam eder. Sağlıklı oturumda sinyal trafiği 0.
+- **Sürücü (gerçek soketler, sahte TURN):** adım 3'ten itibaren ana ve acil yollar engelli (`HOP_DEBUG_BLOCK_STEPS` + yeni `HOP_DEBUG_BLOCK_EMERGENCY=1`): iki taraf relay'e yükseldi, 20/21 mesaj (sonuncusu test bitiminde yolda).
+- **Kalan (3.8'den sonraya):** oturum tamamen ölürse (uyku, uzun kesinti) otomatik yeniden el sıkışma; ağ değişiminin işletim sisteminden algılanması (şimdi sessizlikle algılanıyor); relay'den doğrudan yola geri dönüş; `HOP_ANNOUNCE`'un sinyalden gitmesi.
+
 ### 3.7 Taşıma
 
 WAN yollarında (srflx, prflx, relay) **yalnızca UDP**. AUTO, TCP'yi yalnızca iki tarafın doğrudan
@@ -217,7 +222,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.5 ✅ | İlk bağlantıda srflx adayları ve hole punching (rendezvous), sinyal bağı | #28 | 3.2, 3.4 | 1 gün |
 | 3.6 ✅ | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
 | 3.7 ✅ | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
-| 3.8 | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
+| 3.8 ✅ | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
 | 3.9 | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |
 | 3.10 | Gerçek WAN testi (ev ↔ mobil) + WAN benchmark + dokümanlar | #32 | hepsi | 1 gün |
 

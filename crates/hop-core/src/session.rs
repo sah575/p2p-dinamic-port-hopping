@@ -75,6 +75,8 @@ const MAX_PENDING_CONTROL: usize = 32;
 const MIN_IDLE_TIMEOUT_MS: u64 = 30_000;
 /// LAN'da kullanılan en yüksek acil durum seviyesi (3 = relay, WAN).
 pub const MAX_LAN_EMERGENCY_LEVEL: u8 = 2;
+/// WAN acil durumunda relay seviyesi (§12).
+pub const WAN_RELAY_LEVEL: u8 = 3;
 /// Acil durumda PROBE gönderme aralığı.
 const PROBE_INTERVAL_MS: u64 = 200;
 /// Adayla kurulan (WAN) yolda doğrulanana kadar PROBE aralığı.
@@ -194,6 +196,15 @@ pub enum Output {
         step: u64,
         candidates: Vec<Candidate>,
     },
+    /// Sinyal bağından (sunucu üzerinden, şifreli) gönderilecek kontrol mesajı: doğrudan
+    /// yol sessizken WAN acil durumu (§12, Faz 3.8). Karşıda [`Session::handle_signal`].
+    Signal(ControlMsg),
+    /// `path` yolunun dış adresini yeniden öğren (STUN); sonuç [`Session::on_reflexive`].
+    /// Ağ değişiminde ya da NAT eşlemesi düştüğünde yeni aday için.
+    RefreshCandidates { path: PathId },
+    /// Relay'e yükselme gerekiyor: uygulama TURN kimlik bilgisini alıp sürücüye vermeli
+    /// (sürücü [`Session::upgrade_to_relay`]'i çağırır).
+    NeedRelay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +401,8 @@ struct StepState {
     /// Karşı adres biliniyor mu? Relay modunda karşının adresi (relay) adaydan ya da
     /// doğrulanmış paketten öğrenilene kadar ana yoldan gönderilmez (Faz 3.7).
     peer_known: bool,
+    /// Bu adımın bildiğimiz yerel adayları (STUN/relay); WAN acil durumunda sinyalden gider.
+    local_cands: Vec<Candidate>,
 }
 
 impl StepState {
@@ -421,6 +434,7 @@ impl StepState {
             path_probe: false,
             next_path_probe_ms: 0,
             peer_known: true,
+            local_cands: Vec::new(),
         }
     }
 
@@ -520,6 +534,14 @@ pub struct Session {
     early_candidates: Option<(u64, SocketAddr)>,
     /// Relay modu (Faz 3.7), bkz. [`Session::set_relay`].
     relay: bool,
+    /// Sinyal bağı var: WAN acil durumu sunucu üzerinden koordine edilir (Faz 3.8).
+    signal: bool,
+    /// WAN acil durumunun başladığı an (sessizlik sürerken; paket gelince sıfırlanır).
+    wan_since: Option<u64>,
+    /// Sinyalden acil durum (seviye 1) gönderdiğimiz son adım (adım başına bir kez).
+    wan_signaled_step: Option<u64>,
+    /// Relay'e yükselme istendi (bir kez).
+    relay_requested: bool,
 }
 
 impl Session {
@@ -580,6 +602,10 @@ impl Session {
             outputs: VecDeque::new(),
             early_candidates: None,
             relay: false,
+            signal: false,
+            wan_since: None,
+            wan_signaled_step: None,
+            relay_requested: false,
         };
         let t0 = s.current.transport;
         s.request_main(0, t0);
@@ -619,6 +645,150 @@ impl Session {
         // `new` içinde istenmiş acil yollar henüz sürücüye gitmedi: geri al.
         self.outputs
             .retain(|o| !matches!(o, Output::Bind { path, .. } if path.slot != Slot::Main));
+    }
+
+    /// Sinyal bağı var (sunucu üzerinden kurulan oturum): doğrudan yol sessizleşince WAN acil
+    /// durumu sinyalden koordine edilir (Faz 3.8, §12):
+    ///
+    /// - **Seviye 1:** `EMERGENCY { adım, 1, adaylar }` sinyalden gider, dış adres yeniden
+    ///   öğrenilir (STUN; ağ değişimi, düşen NAT eşlemesi) ve yeni aday da sinyalden gider. Karşı
+    ///   taraf beklemeden kendi adaylarıyla cevap verir; iki taraf yeni adreslere PROBE atar.
+    ///   Sessizlik sürdükçe her yeni adımda tekrarlanır.
+    /// - **Seviye 3:** `2 × D` sonra hâlâ sessizse relay: `EMERGENCY { adım, 3 }` gider, iki
+    ///   taraf da [`Output::NeedRelay`] verir; oturumun geri kalanı relay modunda sürer.
+    ///
+    /// LAN acil yolları (seviye 1–2, sabit portlar) relay modunda değilse aynen çalışır.
+    pub fn set_signal(&mut self, on: bool) {
+        self.signal = on;
+    }
+
+    /// Oturum ortasında relay'e geçiş (sürücü, TURN kimlik bilgisini alınca çağırır). Mevcut
+    /// ve sonraki adımın ana yolu yeniden doğrulanır; karşı adres karşının relay adayıdır
+    /// (sinyalden gelir). Sonraki adımlar relay modunda kurulur.
+    pub fn upgrade_to_relay(&mut self, now_ms: u64) {
+        if self.relay || self.closed {
+            return;
+        }
+        self.relay = true;
+        self.tcp_allowed = false;
+        for st in [Some(&mut self.current), self.next.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            st.peer_validated = false;
+            st.peer_known = false;
+            st.path_probe = true;
+            st.emergency.clear();
+            st.active_level = 0;
+            st.probing = false;
+        }
+        self.outputs
+            .retain(|o| !matches!(o, Output::Bind { path, .. } if path.slot != Slot::Main));
+        let step = self.current.step;
+        self.outputs.push_back(Output::Emergency {
+            step,
+            level: WAN_RELAY_LEVEL,
+            initiated_by_us: true,
+        });
+        self.flush(now_ms);
+    }
+
+    /// Sinyal bağından gelen kontrol mesajı (`CANDIDATES`, `EMERGENCY`).
+    pub fn handle_signal(&mut self, msg: ControlMsg, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        match msg {
+            ControlMsg::Candidates { step, candidates } => {
+                if self.wan_since.is_some() {
+                    // Acil durumda gelen aday eskisinin yerine geçer (ağ değişimi, relay).
+                    if let Some(st) = self.state_mut(step) {
+                        st.peer_validated = false;
+                    }
+                }
+                self.add_peer_candidates(step, &candidates, now_ms);
+            }
+            ControlMsg::Emergency {
+                step,
+                level,
+                candidates,
+            } => self.on_peer_emergency(step, level, &candidates, now_ms),
+            _ => {}
+        }
+    }
+
+    fn on_peer_emergency(&mut self, step: u64, level: u8, candidates: &[Candidate], now_ms: u64) {
+        let current = self.current.step;
+        if let Some(st) = self.state_mut(step) {
+            if let Some(first) = candidates.first() {
+                // Yol bozuk: karşının yeni adresi doğrulanana kadar PROBE.
+                st.peer_addr = first.addr;
+                st.peer_validated = false;
+                st.peer_known = true;
+                st.path_probe = true;
+                st.next_path_probe_ms = 0;
+            }
+        } else if step > current {
+            if let Some(first) = candidates.first() {
+                self.early_candidates = Some((step, first.addr));
+            }
+        }
+        if self.wan_since.is_none() {
+            self.wan_since = Some(now_ms);
+        }
+        if level >= WAN_RELAY_LEVEL {
+            if !self.relay && !self.relay_requested {
+                self.relay_requested = true;
+                self.outputs.push_back(Output::NeedRelay);
+            }
+        } else if step == current && self.wan_signaled_step != Some(step) {
+            // Karşı taraf beklemeden: kendi adaylarımız (ve yenisi STUN'dan gelince).
+            self.signal_emergency(step, 1);
+        }
+        self.path_probes(now_ms);
+        self.flush(now_ms);
+    }
+
+    /// Sinyalden acil durum mesajı + dış adresi yeniden öğren.
+    fn signal_emergency(&mut self, step: u64, level: u8) {
+        let Some(st) = self.state_mut(step) else {
+            return;
+        };
+        let candidates = st.local_cands.clone();
+        self.wan_signaled_step = Some(step);
+        self.outputs
+            .push_back(Output::Signal(ControlMsg::Emergency {
+                step,
+                level,
+                candidates,
+            }));
+        if level < WAN_RELAY_LEVEL {
+            self.outputs.push_back(Output::RefreshCandidates {
+                path: PathId::main(step),
+            });
+        }
+    }
+
+    /// WAN acil durumu (sinyal bağı varsa), sessizlik sürerken her zamanlayıcıda.
+    fn escalate_wan(&mut self, now_ms: u64) {
+        if !self.signal {
+            return;
+        }
+        let since = *self.wan_since.get_or_insert(now_ms);
+        let step = self.current.step;
+        if self.wan_signaled_step != Some(step) {
+            self.signal_emergency(step, 1);
+        }
+        let relay_after = 2 * self.silence_ms();
+        if !self.relay
+            && !self.relay_requested
+            && self.params.mode != Mode::Tcp
+            && now_ms.saturating_sub(since) >= relay_after
+        {
+            self.relay_requested = true;
+            self.signal_emergency(step, WAN_RELAY_LEVEL);
+            self.outputs.push_back(Output::NeedRelay);
+        }
     }
 
     /// Anahtar yenileme aralığını ayarlar (yalnızca A tarafında etkili; A başlatır).
@@ -1183,6 +1353,7 @@ impl Session {
             }
         }
         self.last_recv_ms = now_ms;
+        self.wan_since = None;
         if self.silent {
             self.silent = false;
             self.outputs.push_back(Output::PeerSilent(false));
@@ -1342,6 +1513,7 @@ impl Session {
                 self.outputs.push_back(Output::PeerSilent(true));
             }
             self.escalate_emergency(now_ms);
+            self.escalate_wan(now_ms);
         }
         self.maybe_start_rekey(now_ms);
         // Acil durumda düzenli PROBE.
@@ -1433,12 +1605,23 @@ impl Session {
         if self.closed || path.slot != Slot::Main {
             return;
         }
+        let wan_active = self.signal && self.wan_since.is_some();
         let Some(st) = self.state_mut(path.step) else {
             return;
         };
         // Biz de doğrulanana kadar PROBE atarız (karşı adres hesaplanan ya da gelen adaydır).
         st.path_probe = true;
+        st.local_cands.retain(|c| c.kind != candidate.kind);
+        st.local_cands.insert(0, candidate);
         let candidates = vec![candidate];
+        if wan_active {
+            // Mevcut yol sessiz: aday sunucu üzerinden de gider.
+            self.outputs
+                .push_back(Output::Signal(ControlMsg::Candidates {
+                    step: path.step,
+                    candidates: candidates.clone(),
+                }));
+        }
         let msg = ControlMsg::Candidates {
             step: path.step,
             candidates: candidates.clone(),
@@ -1805,6 +1988,19 @@ impl Session {
         } else if self.current.active_level < MAX_LAN_EMERGENCY_LEVEL {
             t.push(self.current.emergency_since + silence);
         }
+        if let (true, false, false, Some(since)) = (
+            self.signal,
+            self.relay,
+            self.relay_requested,
+            self.wan_since,
+        ) {
+            if self.silent && self.params.mode != Mode::Tcp {
+                t.push(since + 2 * silence);
+            }
+        }
+        if self.signal && self.silent && self.wan_signaled_step != Some(self.current.step) {
+            t.push(self.last_recv_ms + silence);
+        }
         t.extend(self.previous.as_ref().map(|(_, at)| *at));
         t.extend(self.negotiation.map(|n| n.deadline()));
         if self.arq_tx.has_pending() && ready {
@@ -1995,7 +2191,10 @@ mod tests {
                         Output::Control(m) => self.controls.push((is_a, m)),
                         Output::Config(e) => self.configs.push((is_a, e)),
                         Output::Rekeyed { step, epoch } => self.rekeys.push((is_a, step, epoch)),
-                        Output::LocalCandidates { .. } => {}
+                        Output::LocalCandidates { .. }
+                        | Output::Signal(_)
+                        | Output::RefreshCandidates { .. }
+                        | Output::NeedRelay => {}
                     }
                 }
             }
@@ -2963,8 +3162,17 @@ mod tests {
         stun_wait: Vec<(TxId, bool, PathId)>,
         /// Adım 0'ın adayları sunucu üzerinden iletilir mi (3.5'i taklit).
         rendezvous: bool,
-        /// Relay modu (3.7): ana yollar benzetimdeki relay sunucusu üzerinden.
+        /// Benzetimdeki relay sunucusu (varsa).
         relay: Option<SocketAddr>,
+        /// Taraf relay modunda mı (3.7; 3.8'de oturum ortasında da açılabilir).
+        a_relay: bool,
+        b_relay: bool,
+        /// Sinyal bağından giden mesajlar: (varış anı, A'ya mı, mesaj).
+        signal_q: Vec<(u64, bool, ControlMsg)>,
+        /// Relay'e yükselme bekleyen taraflar: (an, A mı).
+        relay_q: Vec<(u64, bool)>,
+        signals: usize,
+        need_relay: usize,
         /// Gözlenen en yüksek eşzamanlı allocation sayısı (iki taraf toplamı).
         max_allocs: usize,
     }
@@ -3041,6 +3249,12 @@ mod tests {
                 stun_wait: Vec::new(),
                 rendezvous: relay.is_some(),
                 relay,
+                a_relay: relay.is_some(),
+                b_relay: relay.is_some(),
+                signal_q: Vec::new(),
+                relay_q: Vec::new(),
+                signals: 0,
+                need_relay: 0,
                 max_allocs: 0,
             };
             n.pump();
@@ -3067,9 +3281,34 @@ mod tests {
             n
         }
 
+        /// Faz 3.8: STUN adayları + sinyal bağı (WAN acil durumu) + relay sunucusu (yükselme).
+        fn with_signal(side_a: Side, side_b: Side) -> Self {
+            let mut n = Self::with_candidates(side_a, side_b);
+            n.a.set_signal(true);
+            n.b.set_signal(true);
+            let relay = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(188, 132, 198, 43)), 3479);
+            n.w.add_relay(relay);
+            n.relay = Some(relay);
+            n
+        }
+
+        fn side_relay(&self, is_a: bool) -> bool {
+            if is_a {
+                self.a_relay
+            } else {
+                self.b_relay
+            }
+        }
+
         fn maybe_stun(&mut self, is_a: bool, path: PathId, port: u16) {
-            let (Some(stun), true) = (self.stun, if is_a { self.a_stun } else { self.b_stun })
-            else {
+            if !(if is_a { self.a_stun } else { self.b_stun }) {
+                return;
+            }
+            self.stun_now(is_a, path, port);
+        }
+
+        fn stun_now(&mut self, is_a: bool, path: PathId, port: u16) {
+            let Some(stun) = self.stun else {
                 return;
             };
             if path.slot != Slot::Main {
@@ -3099,7 +3338,10 @@ mod tests {
                             path, candidates, ..
                         } => {
                             socks.push((path, candidates[0]));
-                            if let (Some(server), Slot::Main) = (self.relay, path.slot) {
+                            let side_relay = self.side_relay(is_a);
+                            if let (Some(server), Slot::Main, true) =
+                                (self.relay, path.slot, side_relay)
+                            {
                                 // Yol, allocation gelince hazır olur.
                                 let host = if is_a { self.ha } else { self.hb };
                                 let req = relay_msg::encode(relay_msg::ALLOC, server, &[]);
@@ -3112,7 +3354,8 @@ mod tests {
                         }
                         Output::CloseSocket { step } => {
                             let host = if is_a { self.ha } else { self.hb };
-                            if let Some(server) = self.relay {
+                            let side_relay = if is_a { self.a_relay } else { self.b_relay };
+                            if let (Some(server), true) = (self.relay, side_relay) {
                                 for (p, port) in socks.iter().filter(|(p, _)| p.step == step) {
                                     if p.slot == Slot::Main {
                                         let m = relay_msg::encode(relay_msg::RELEASE, server, &[]);
@@ -3125,8 +3368,9 @@ mod tests {
                         Output::Transmit { path, to, packet } => {
                             if let Some((_, port)) = socks.iter().find(|(p, _)| *p == path) {
                                 let host = if is_a { self.ha } else { self.hb };
+                                let side_relay = if is_a { self.a_relay } else { self.b_relay };
                                 match self.relay {
-                                    Some(server) if path.slot == Slot::Main => {
+                                    Some(server) if path.slot == Slot::Main && side_relay => {
                                         let m = relay_msg::encode(relay_msg::SEND, to, &packet);
                                         self.w.send(host, *port, server, m, self.now);
                                     }
@@ -3151,6 +3395,22 @@ mod tests {
                         }
                         Output::Closed(r) => self.closed.push((is_a, r)),
                         Output::Emergency { .. } => self.emergencies += 1,
+                        Output::Signal(msg) => {
+                            // Sunucu üzerinden: iki bacak.
+                            self.signals += 1;
+                            self.signal_q
+                                .push((self.now + 2 * self.w.latency, !is_a, msg));
+                        }
+                        Output::RefreshCandidates { path } => {
+                            if let Some(&(_, port)) = socks.iter().find(|(p, _)| *p == path) {
+                                self.stun_now(is_a, path, port);
+                            }
+                        }
+                        Output::NeedRelay => {
+                            // Kimlik bilgisi sunucudan (bir tur).
+                            self.need_relay += 1;
+                            self.relay_q.push((self.now + 2 * self.w.latency, is_a));
+                        }
                         _ => {}
                     }
                 }
@@ -3182,8 +3442,9 @@ mod tests {
                         continue;
                     };
                     let path = *path;
+                    let via_relay = Some(d.from) == self.relay && self.side_relay_of(to_a);
                     let s = if to_a { &mut self.a } else { &mut self.b };
-                    if Some(d.from) == self.relay {
+                    if via_relay {
                         match relay_msg::decode(&d.data) {
                             Some((relay_msg::ALLOC, relayed, _)) => {
                                 s.on_bound(path, d.local.port());
@@ -3202,6 +3463,27 @@ mod tests {
                     }
                     s.handle_packet(path, d.from, &d.data, now);
                 }
+                let due: Vec<(u64, bool, ControlMsg)> = {
+                    let (due, rest) = std::mem::take(&mut self.signal_q)
+                        .into_iter()
+                        .partition(|(at, ..)| *at <= now);
+                    self.signal_q = rest;
+                    due
+                };
+                for (_, to_a, msg) in due {
+                    let s = if to_a { &mut self.a } else { &mut self.b };
+                    s.handle_signal(msg, now);
+                }
+                let due: Vec<(u64, bool)> = {
+                    let (due, rest) = std::mem::take(&mut self.relay_q)
+                        .into_iter()
+                        .partition(|(at, _)| *at <= now);
+                    self.relay_q = rest;
+                    due
+                };
+                for (_, is_a) in due {
+                    self.upgrade(is_a);
+                }
                 for s in [&mut self.a, &mut self.b] {
                     if s.poll_timeout().is_some_and(|t| t <= now) {
                         s.handle_timeout(now);
@@ -3209,6 +3491,35 @@ mod tests {
                 }
                 self.pump();
                 self.max_allocs = self.max_allocs.max(self.w.relay_allocations());
+            }
+        }
+
+        fn side_relay_of(&self, is_a: bool) -> bool {
+            self.side_relay(is_a)
+        }
+
+        /// Sürücünün yaptığı gibi: relay modunu aç, açık ana soketler için allocation iste.
+        fn upgrade(&mut self, is_a: bool) {
+            let Some(server) = self.relay else {
+                return;
+            };
+            if is_a {
+                self.a_relay = true;
+                self.a.upgrade_to_relay(self.now);
+            } else {
+                self.b_relay = true;
+                self.b.upgrade_to_relay(self.now);
+            }
+            let host = if is_a { self.ha } else { self.hb };
+            let socks = if is_a { &self.a_socks } else { &self.b_socks };
+            let mains: Vec<u16> = socks
+                .iter()
+                .filter(|(p, _)| p.slot == Slot::Main)
+                .map(|(_, port)| *port)
+                .collect();
+            for port in mains {
+                let req = relay_msg::encode(relay_msg::ALLOC, server, &[]);
+                self.w.send(host, port, server, req, self.now);
             }
         }
 
@@ -3435,6 +3746,96 @@ mod tests {
         );
         a.handle_timeout(800);
         assert!(sent(&mut a) > 0, "aday gelince gönderim başlar");
+    }
+
+    /// Faz 3.8 senaryosu: 3 adım sohbet, sonra A'nın ağı değişir (`nat`), 8 adım daha.
+    /// Dönüş: (B'ye varan, A'ya varan) / 11.
+    fn network_change(n: &mut NatNet, nat: NatConfig) -> (usize, usize) {
+        n.run_until(600);
+        for i in 0..11u64 {
+            if i == 3 {
+                n.w.change_nat(n.ha, nat);
+            }
+            let t = n.now;
+            let _ =
+                n.a.send_message(CHANNEL_CHAT, format!("a{i}").as_bytes(), t);
+            let _ =
+                n.b.send_message(CHANNEL_CHAT, format!("b{i}").as_bytes(), t);
+            n.pump();
+            n.run_until(t + 2_000);
+        }
+        n.run_until(n.now + 8_000);
+        (n.b_msgs.len(), n.a_msgs.len())
+    }
+
+    fn new_ip() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(31, 223, 5, 9))
+    }
+
+    /// Ağ değişimi (yeni dış IP, yine cone): mevcut yol ölür; sinyal bağı olmadan kurtulamaz
+    /// (yeni aday ancak ölü yoldan gidebilir), sinyalle WAN acil durumu yeni adayları
+    /// sunucu üzerinden değiştirir ve doğrudan yol geri gelir — relay gerekmez.
+    #[test]
+    fn network_change_recovers_via_signal() {
+        let mut without = NatNet::with_candidates(Some(NatConfig::cone), Some(NatConfig::cone));
+        let (to_b, to_a) = network_change(&mut without, NatConfig::cone(new_ip()));
+        println!("sinyalsiz: A→B {to_b}/11  B→A {to_a}/11");
+        assert!(to_b < 11 && to_a < 11, "sinyal olmadan kurtulmamalı");
+
+        let mut n = NatNet::with_signal(Some(NatConfig::cone), Some(NatConfig::cone));
+        let (to_b, to_a) = network_change(&mut n, NatConfig::cone(new_ip()));
+        println!(
+            "sinyalli:  A→B {to_b}/11  B→A {to_a}/11  sinyal mesajı {}  relay isteği {}",
+            n.signals, n.need_relay
+        );
+        assert_eq!(
+            (to_b, to_a),
+            (11, 11),
+            "kesintiden sonra tüm mesajlar (ARQ)"
+        );
+        assert_eq!(n.need_relay, 0, "doğrudan yol yeterli");
+        assert!(n.signals > 0);
+        assert!(n.closed.is_empty(), "{:?}", n.closed);
+        // Kurtulduktan sonra sinyale gerek kalmaz: son adımlarda yeni sinyal yok.
+        let before = n.signals;
+        n.run_until(n.now + 6_000);
+        assert_eq!(n.signals, before, "yol sağlıklıyken sinyal gitmemeli");
+    }
+
+    /// Yeni ağ simetrik NAT (ör. mobil CGNAT) ve karşı port kısıtlı cone: doğrudan yol
+    /// imkânsız. İki taraf koordineli relay'e yükselir, oturum relay'de hopping ile sürer.
+    #[test]
+    fn network_change_to_symmetric_upgrades_to_relay() {
+        let mut n = NatNet::with_signal(Some(NatConfig::cone), Some(NatConfig::cone));
+        let (to_b, to_a) = network_change(&mut n, NatConfig::symmetric(new_ip()));
+        println!(
+            "A→B {to_b}/11  B→A {to_a}/11  sinyal {}  relay isteği {}  en çok allocation {}",
+            n.signals, n.need_relay, n.max_allocs
+        );
+        assert_eq!((to_b, to_a), (11, 11));
+        assert_eq!(n.need_relay, 2, "iki taraf da relay'e geçer");
+        assert!(n.a_relay && n.b_relay);
+        assert!(n.max_allocs <= 6);
+        assert!(n.closed.is_empty(), "{:?}", n.closed);
+        // Relay'de de port değişiyor ve sinyal artık susuyor.
+        let before = n.signals;
+        let p1 = n.a.status(n.now).peer_addr;
+        n.run_until(n.now + 4_000);
+        assert_ne!(
+            n.a.status(n.now).peer_addr,
+            p1,
+            "relay adresi adım başı değişmeli"
+        );
+        assert_eq!(n.signals, before);
+    }
+
+    /// Sinyal bağı varken sağlıklı oturumda sunucuya hiçbir şey gitmez.
+    #[test]
+    fn healthy_session_sends_nothing_over_signal() {
+        let mut n = NatNet::with_signal(Some(NatConfig::cone), Some(NatConfig::cone));
+        let (to_b, to_a) = n.chat(5);
+        assert_eq!((to_b, to_a), (5, 5));
+        assert_eq!((n.signals, n.need_relay), (0, 0));
     }
 
     /// Uzun oturum (her adımda yeni port + STUN) ve kıtalar arası gecikme.
