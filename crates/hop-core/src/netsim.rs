@@ -14,6 +14,12 @@
 //!
 //! **Dünya:** hostlar (açık ya da bir NAT arkasında) ve STUN sunucuları (Binding'e gözlenen
 //! kaynak adresle cevap verir). Paketler sabit gecikmeyle iletilir.
+//!
+//! **Relay (Faz 3.7):** TURN'ün davranışını taklit eden basit bir sunucu ([`World::add_relay`]).
+//! Tel biçimi TURN değil (o `turn` modülünde ayrıca test edilir), basit bir zarf
+//! ([`relay_msg`]); davranış aynı: istemci başına (kaynak adres) bir allocation ve relay portu,
+//! izinler **IP** başına, relay portuna izinsiz IP'den gelen düşer, iki relay portu
+//! birbirine iletebilir.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -217,6 +223,50 @@ pub struct Delivery {
     pub data: Vec<u8>,
 }
 
+/// Relay zarfı (yalnızca benzetimde): `op u8 ‖ …`.
+pub mod relay_msg {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    pub const ALLOC: u8 = 0;
+    pub const SEND: u8 = 1;
+    pub const DATA: u8 = 2;
+    pub const RELEASE: u8 = 3;
+
+    fn put(v: &mut Vec<u8>, a: SocketAddr) {
+        let IpAddr::V4(ip) = a.ip() else {
+            panic!("benzetimde yalnızca IPv4");
+        };
+        v.extend_from_slice(&ip.octets());
+        v.extend_from_slice(&a.port().to_be_bytes());
+    }
+
+    fn get(b: &[u8]) -> Option<SocketAddr> {
+        let o: [u8; 4] = b.get(..4)?.try_into().ok()?;
+        let p = u16::from_be_bytes(b.get(4..6)?.try_into().ok()?);
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(o)), p))
+    }
+
+    /// `op ‖ adres[6] ‖ veri`.
+    pub fn encode(op: u8, addr: SocketAddr, data: &[u8]) -> Vec<u8> {
+        let mut v = vec![op];
+        put(&mut v, addr);
+        v.extend_from_slice(data);
+        v
+    }
+
+    pub fn decode(b: &[u8]) -> Option<(u8, SocketAddr, &[u8])> {
+        Some((*b.first()?, get(b.get(1..)?)?, b.get(7..)?))
+    }
+}
+
+/// Benzetimdeki relay sunucusu.
+struct Relay {
+    server: SocketAddr,
+    next_port: u16,
+    /// relay portu → (istemcinin görünen adresi, izinli IP'ler).
+    allocs: HashMap<u16, (SocketAddr, Vec<IpAddr>)>,
+}
+
 struct InFlight {
     at: u64,
     src: SocketAddr,
@@ -234,6 +284,7 @@ pub struct World {
     pub latency: u64,
     /// Düşen paket sayısı (filtre, bilinmeyen hedef, hairpin).
     pub dropped: usize,
+    relay: Option<Relay>,
 }
 
 impl World {
@@ -245,7 +296,91 @@ impl World {
             wire: VecDeque::new(),
             latency,
             dropped: 0,
+            relay: None,
         }
+    }
+
+    /// Relay sunucusu (`server` adresinde; relay portları aynı IP'de 49160'tan).
+    pub fn add_relay(&mut self, server: SocketAddr) {
+        self.relay = Some(Relay {
+            server,
+            next_port: 49160,
+            allocs: HashMap::new(),
+        });
+    }
+
+    /// Açık allocation sayısı.
+    pub fn relay_allocations(&self) -> usize {
+        self.relay.as_ref().map_or(0, |r| r.allocs.len())
+    }
+
+    /// Relay'e giden paket: `true` ise işlendi (ya da düştü).
+    fn relay_handle(&mut self, p: &InFlight, now: u64, later: &mut VecDeque<InFlight>) -> bool {
+        let Some(r) = self.relay.as_mut() else {
+            return false;
+        };
+        if p.dst.ip() != r.server.ip() {
+            return false;
+        }
+        let at = now + self.latency;
+        if p.dst == r.server {
+            let Some((op, addr, data)) = relay_msg::decode(&p.data) else {
+                self.dropped += 1;
+                return true;
+            };
+            let mine = r
+                .allocs
+                .iter()
+                .find(|(_, (c, _))| *c == p.src)
+                .map(|(k, _)| *k);
+            match (op, mine) {
+                (relay_msg::ALLOC, _) => {
+                    let port = mine.unwrap_or_else(|| {
+                        let port = r.next_port;
+                        r.next_port += 1;
+                        r.allocs.insert(port, (p.src, Vec::new()));
+                        port
+                    });
+                    let relayed = SocketAddr::new(r.server.ip(), port);
+                    later.push_back(InFlight {
+                        at,
+                        src: r.server,
+                        dst: p.src,
+                        data: relay_msg::encode(relay_msg::ALLOC, relayed, &[]),
+                    });
+                }
+                (relay_msg::SEND, Some(port)) => {
+                    let perms = &mut r.allocs.get_mut(&port).expect("var").1;
+                    if !perms.contains(&addr.ip()) {
+                        perms.push(addr.ip());
+                    }
+                    later.push_back(InFlight {
+                        at: now,
+                        src: SocketAddr::new(r.server.ip(), port),
+                        dst: addr,
+                        data: data.to_vec(),
+                    });
+                }
+                (relay_msg::RELEASE, Some(port)) => {
+                    r.allocs.remove(&port);
+                }
+                _ => self.dropped += 1,
+            }
+            return true;
+        }
+        // Relay portuna gelen: izinli IP'den ise istemciye zarfla.
+        match r.allocs.get(&p.dst.port()) {
+            Some((client, perms)) if perms.contains(&p.src.ip()) => {
+                later.push_back(InFlight {
+                    at,
+                    src: r.server,
+                    dst: *client,
+                    data: relay_msg::encode(relay_msg::DATA, p.src, &p.data),
+                });
+            }
+            _ => self.dropped += 1,
+        }
+        true
     }
 
     /// Doğrudan genel IP'ye sahip host.
@@ -324,6 +459,9 @@ impl World {
                         data: resp,
                     });
                 }
+                continue;
+            }
+            if self.relay_handle(&p, now, &mut later) {
                 continue;
             }
             match self.route(p.dst, p.src, now) {

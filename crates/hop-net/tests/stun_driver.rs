@@ -69,7 +69,10 @@ fn start(c: Connected, clock: MonoClock, stun: SocketAddr) -> SessionHandle {
         session,
         c.peer_ip,
         clock,
-        DriverOptions { stun: Some(stun) },
+        DriverOptions {
+            stun: Some(stun),
+            ..DriverOptions::default()
+        },
     )
 }
 

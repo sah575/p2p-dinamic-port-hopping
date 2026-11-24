@@ -24,6 +24,14 @@ use tokio_rustls::TlsAcceptor;
 const T: Duration = Duration::from_secs(10);
 
 async fn start_server() -> (String, [u8; 32]) {
+    start_server_with(Options {
+        open_registration: true,
+        ..Options::default()
+    })
+    .await
+}
+
+async fn start_server_with(opts: Options) -> (String, [u8; 32]) {
     let ck = rcgen::generate_simple_self_signed(vec![tls::SERVER_NAME.to_string()]).unwrap();
     let pin = tls::fingerprint(ck.cert.der());
     let server = Arc::new(Server::new(
@@ -36,10 +44,7 @@ async fn start_server() -> (String, [u8; 32]) {
             )
             .unwrap(),
         ),
-        Options {
-            open_registration: true,
-            ..Options::default()
-        },
+        opts,
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -65,20 +70,25 @@ async fn peer_with_stun(
     ips: Vec<IpAddr>,
     stun: Option<std::net::SocketAddr>,
 ) -> Peer {
-    let id = Arc::new(Identity::generate(1));
-    let (sig, ev) = SignalClient::start(SignalConfig::new(addr, pin), id.clone());
-    sig.wait_connected(T).await.unwrap();
-    sig.register(None, None).await.unwrap();
-    let (rv, incoming) = Rendezvous::new(
-        sig.clone(),
-        id.clone(),
+    peer_opts(
+        addr,
+        pin,
         WanOptions {
             candidate_ips: Some(ips),
             probe_timeout: Duration::from_millis(1500),
             stun,
             ..WanOptions::default()
         },
-    );
+    )
+    .await
+}
+
+async fn peer_opts(addr: &str, pin: [u8; 32], opts: WanOptions) -> Peer {
+    let id = Arc::new(Identity::generate(1));
+    let (sig, ev) = SignalClient::start(SignalConfig::new(addr, pin), id.clone());
+    sig.wait_connected(T).await.unwrap();
+    sig.register(None, None).await.unwrap();
+    let (rv, incoming) = Rendezvous::new(sig.clone(), id.clone(), opts);
     pump(rv.clone(), ev);
     Peer {
         id,
@@ -444,4 +454,98 @@ async fn srflx_candidates_and_signal_link() {
     assert_eq!(timeout(T, lb.recv()).await.unwrap().unwrap(), msg);
     lb.send(&msg).await.unwrap();
     assert_eq!(timeout(T, la.recv()).await.unwrap().unwrap(), msg);
+}
+
+fn relay_opts(ip: &str, relay: bool) -> WanOptions {
+    WanOptions {
+        candidate_ips: Some(vec![ip.parse().unwrap()]),
+        probe_timeout: Duration::from_millis(1500),
+        relay,
+        ..WanOptions::default()
+    }
+}
+
+async fn turn_server() -> (String, [u8; 32]) {
+    start_server_with(Options {
+        open_registration: true,
+        turn: Some(hop_server::turn::TurnConfig {
+            secret: "gizli".into(),
+            urls: vec!["turn:203.0.113.9:3478?transport=udp".into()],
+            ttl: Duration::from_secs(600),
+        }),
+        ..Options::default()
+    })
+    .await
+}
+
+/// Faz 3.7: doğrudan yol yoksa iki taraf da relay moduna geçer; her biri sunucudan kendi
+/// TURN kimlik bilgisini alır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_direct_path_falls_back_to_relay() {
+    let (addr, pin) = turn_server().await;
+    let a = peer_opts(&addr, pin, relay_opts("192.0.2.1", true)).await;
+    let mut b = peer_opts(&addr, pin, relay_opts("192.0.2.2", true)).await;
+    befriend(&a, &b).await;
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], MonoClock::new()).await;
+    let (ca, cb) = (ca.unwrap(), cb.unwrap());
+    let (ra, rb) = (ca.relay.expect("A relay"), cb.relay.expect("B relay"));
+    let server: std::net::SocketAddr = "203.0.113.9:3478".parse().unwrap();
+    assert_eq!((ra.server, rb.server), (server, server));
+    assert_eq!((ca.peer_ip, cb.peer_ip), (server.ip(), server.ip()));
+    // Kimlik bilgisi tarafa özel: kullanıcı adı `bitiş:peer_id`.
+    assert!(ra.username.ends_with(&a.id.peer_id().to_string()));
+    assert!(rb.username.ends_with(&b.id.peer_id().to_string()));
+}
+
+/// Doğrudan yol varken relay açık olsa da kullanılmaz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_path_preferred_over_relay() {
+    let (addr, pin) = turn_server().await;
+    let a = peer_opts(&addr, pin, relay_opts("127.0.0.1", true)).await;
+    let mut b = peer_opts(&addr, pin, relay_opts("127.0.0.1", true)).await;
+    befriend(&a, &b).await;
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], MonoClock::new()).await;
+    let (ca, cb) = (ca.unwrap(), cb.unwrap());
+    assert!(ca.relay.is_none() && cb.relay.is_none());
+    assert!(ca.peer_ip.is_loopback());
+}
+
+/// Karşıda relay kapalıysa kurulum açık bir hatayla biter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_refused_when_peer_disables_it() {
+    let (addr, pin) = turn_server().await;
+    let a = peer_opts(&addr, pin, relay_opts("192.0.2.1", true)).await;
+    let mut b = peer_opts(&addr, pin, relay_opts("192.0.2.2", false)).await;
+    befriend(&a, &b).await;
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], MonoClock::new()).await;
+    // Karşının aday listesinde relay işareti yok: başlatan relay'e geçmeden açıkça vazgeçer.
+    assert!(matches!(ca, Err(WanError::NoRelay(_))), "{ca:?}");
+    assert!(matches!(cb, Err(WanError::Aborted(_))), "{cb:?}");
+}
+
+/// Sunucuda TURN yoksa: doğrudan yol bulunamadı hatası, relay sebebiyle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_unavailable_on_server() {
+    let (addr, pin) = start_server().await;
+    let a = peer_opts(&addr, pin, relay_opts("192.0.2.1", true)).await;
+    let mut b = peer_opts(&addr, pin, relay_opts("192.0.2.2", true)).await;
+    befriend(&a, &b).await;
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], MonoClock::new()).await;
+    assert!(matches!(ca, Err(WanError::NoRelay(_))), "{ca:?}");
+    assert!(matches!(cb, Err(WanError::Aborted(_))), "{cb:?}");
+}
+
+/// Tanılama seçeneği: doğrudan yol olsa da relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_relay_skips_direct_path() {
+    let (addr, pin) = turn_server().await;
+    let mut o = relay_opts("127.0.0.1", true);
+    o.force_relay = true;
+    let a = peer_opts(&addr, pin, o).await;
+    let mut b = peer_opts(&addr, pin, relay_opts("127.0.0.1", true)).await;
+    befriend(&a, &b).await;
+    let t0 = std::time::Instant::now();
+    let (ca, cb) = dial(&a, &mut b, vec![a.id.public().clone()], MonoClock::new()).await;
+    assert!(ca.unwrap().relay.is_some() && cb.unwrap().relay.is_some());
+    assert!(t0.elapsed() < Duration::from_secs(1), "PROBE beklenmemeli");
 }

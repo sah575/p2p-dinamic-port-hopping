@@ -1,0 +1,316 @@
+//! Sürücüde relay modu (Faz 3.7): gerçek soketler, localhost, sahte TURN sunucusu.
+//!
+//! Sahte sunucu coturn gibi davranır (kimlik doğrulamasız): istemci başına allocation ve
+//! relay soketi, IP başına izin, kanal, Send/Data göstergesi, ChannelData, ömür 0 ile
+//! bırakma. İki oturum relay ↔ relay konuşur; relay portu her adımda değişir.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hop_core::config::{Mode, SessionParams};
+use hop_core::control::CandidateKind;
+use hop_core::handshake::{Capabilities, LocalHello};
+use hop_core::identity::Identity;
+use hop_core::session::Session;
+use hop_core::stun::{attr, method, Class, Message};
+use hop_core::turn::{channel_data, parse_channel_data};
+use hop_net::driver::{self, Command, DriverOptions, Event, RelayConfig, SessionHandle};
+use hop_net::lan::{self, Connected, LanListener};
+use hop_net::MonoClock;
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+
+fn hello() -> LocalHello {
+    LocalHello {
+        params: SessionParams {
+            interval_ms: 2_000,
+            heartbeat_ms: 500,
+            start_delay_ms: 500,
+            mode: Mode::Udp,
+            ..SessionParams::desktop()
+        },
+        caps: Capabilities {
+            ipv6: false,
+            tcp_direct: false,
+        },
+    }
+}
+
+#[derive(Default)]
+struct Alloc {
+    relay: Option<Arc<UdpSocket>>,
+    perms: HashSet<IpAddr>,
+    /// karşı → kanal
+    channels: HashMap<SocketAddr, u16>,
+}
+
+#[derive(Default)]
+struct Stats {
+    live: usize,
+    max_live: usize,
+    total: usize,
+    released: usize,
+}
+
+type Allocs = Arc<Mutex<HashMap<SocketAddr, Alloc>>>;
+
+async fn fake_turn() -> (SocketAddr, Arc<Mutex<Stats>>) {
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = sock.local_addr().unwrap();
+    let stats = Arc::new(Mutex::new(Stats::default()));
+    let allocs: Allocs = Arc::default();
+    let st = stats.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, client) = sock.recv_from(&mut buf).await.unwrap();
+            let data = &buf[..n];
+            if let Some((num, payload)) = parse_channel_data(data) {
+                let (relay, peer) = {
+                    let a = allocs.lock().unwrap();
+                    let Some(al) = a.get(&client) else { continue };
+                    let Some(peer) = al
+                        .channels
+                        .iter()
+                        .find(|(_, c)| **c == num)
+                        .map(|(p, _)| *p)
+                    else {
+                        continue;
+                    };
+                    (al.relay.clone().unwrap(), peer)
+                };
+                let _ = relay.send_to(payload, peer).await;
+                continue;
+            }
+            let Ok(req) = Message::decode(data) else {
+                continue;
+            };
+            if req.class == Class::Indication && req.method == method::SEND {
+                let (Some(peer), Some(d)) =
+                    (req.xor_address(attr::XOR_PEER_ADDRESS), req.get(attr::DATA))
+                else {
+                    continue;
+                };
+                let relay = {
+                    let a = allocs.lock().unwrap();
+                    match a.get(&client) {
+                        Some(al) if al.perms.contains(&peer.ip()) => al.relay.clone().unwrap(),
+                        _ => continue,
+                    }
+                };
+                let _ = relay.send_to(d, peer).await;
+                continue;
+            }
+            let mut resp = Message::new(Class::Success, req.method, req.txid);
+            match req.method {
+                method::ALLOCATE => {
+                    let exists = allocs
+                        .lock()
+                        .unwrap()
+                        .get(&client)
+                        .and_then(|a| a.relay.clone());
+                    let relay = match exists {
+                        Some(r) => r,
+                        None => {
+                            let r = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                            allocs.lock().unwrap().insert(
+                                client,
+                                Alloc {
+                                    relay: Some(r.clone()),
+                                    ..Alloc::default()
+                                },
+                            );
+                            {
+                                let mut s = st.lock().unwrap();
+                                s.live += 1;
+                                s.total += 1;
+                                s.max_live = s.max_live.max(s.live);
+                            }
+                            tokio::spawn(relay_loop(
+                                r.clone(),
+                                client,
+                                sock.clone(),
+                                allocs.clone(),
+                            ));
+                            r
+                        }
+                    };
+                    resp.add_xor_address(attr::XOR_RELAYED_ADDRESS, relay.local_addr().unwrap())
+                        .add_xor_address(attr::XOR_MAPPED_ADDRESS, client)
+                        .add(attr::LIFETIME, 600u32.to_be_bytes());
+                }
+                method::REFRESH => {
+                    let l = req
+                        .get(attr::LIFETIME)
+                        .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                        .map(u32::from_be_bytes)
+                        .unwrap_or(600);
+                    if l == 0 && allocs.lock().unwrap().remove(&client).is_some() {
+                        let mut s = st.lock().unwrap();
+                        s.live -= 1;
+                        s.released += 1;
+                    }
+                    resp.add(attr::LIFETIME, l.to_be_bytes());
+                }
+                method::CREATE_PERMISSION => {
+                    let Some(peer) = req.xor_address(attr::XOR_PEER_ADDRESS) else {
+                        continue;
+                    };
+                    if let Some(al) = allocs.lock().unwrap().get_mut(&client) {
+                        al.perms.insert(peer.ip());
+                    }
+                }
+                method::CHANNEL_BIND => {
+                    let (Some(peer), Some(num)) = (
+                        req.xor_address(attr::XOR_PEER_ADDRESS),
+                        req.get(attr::CHANNEL_NUMBER),
+                    ) else {
+                        continue;
+                    };
+                    let num = u16::from_be_bytes([num[0], num[1]]);
+                    if let Some(al) = allocs.lock().unwrap().get_mut(&client) {
+                        al.perms.insert(peer.ip());
+                        al.channels.insert(peer, num);
+                    }
+                }
+                _ => continue,
+            }
+            let _ = sock.send_to(&resp.encode(None, true), client).await;
+        }
+    });
+    (addr, stats)
+}
+
+/// Relay soketine karşıdan gelen → izinliyse istemciye (kanal varsa ChannelData).
+async fn relay_loop(
+    relay: Arc<UdpSocket>,
+    client: SocketAddr,
+    server: Arc<UdpSocket>,
+    allocs: Allocs,
+) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok((n, from)) = relay.recv_from(&mut buf).await else {
+            return;
+        };
+        let out = {
+            let a = allocs.lock().unwrap();
+            let Some(al) = a.get(&client) else { return }; // bırakıldı
+            if !al.perms.contains(&from.ip()) {
+                continue;
+            }
+            match al.channels.get(&from) {
+                Some(num) => channel_data(*num, &buf[..n]),
+                None => {
+                    let mut m = Message::new(Class::Indication, method::DATA, [7; 12]);
+                    m.add_xor_address(attr::XOR_PEER_ADDRESS, from)
+                        .add(attr::DATA, buf[..n].to_vec());
+                    m.encode(None, false)
+                }
+            }
+        };
+        let _ = server.send_to(&out, client).await;
+    }
+}
+
+fn start(c: Connected, clock: MonoClock, turn: SocketAddr) -> SessionHandle {
+    let e = c.established;
+    let session = Session::new(
+        &e.secret,
+        e.local_index,
+        e.params,
+        turn.ip(),
+        c.epoch_ms,
+        clock.now_ms(),
+    );
+    driver::spawn_with(
+        session,
+        turn.ip(),
+        clock,
+        DriverOptions {
+            relay: Some(RelayConfig {
+                server: turn,
+                username: "u".into(),
+                password: "p".into(),
+            }),
+            ..DriverOptions::default()
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_mode_hops_through_turn() {
+    let (turn, stats) = fake_turn().await;
+    let alice = Identity::generate(1);
+    let bob = Identity::generate(1);
+    let clock = MonoClock::new();
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let contacts = vec![alice.public().clone()];
+    let (ca, cb) = tokio::join!(
+        lan::connect(addr, &alice, bob.public(), hello(), &clock),
+        listener.accept(&bob, &contacts, hello(), &clock)
+    );
+    let mut ha = start(ca.unwrap(), clock, turn);
+    let mut hb = start(cb.unwrap(), clock, turn);
+
+    let mut a_relays = Vec::new();
+    let (mut a_got, mut b_got) = (Vec::new(), Vec::new());
+    let mut sent = 0;
+    let end = tokio::time::Instant::now() + Duration::from_millis(9_000);
+    let mut tick = tokio::time::interval(Duration::from_millis(1_000));
+    while tokio::time::Instant::now() < end {
+        tokio::select! {
+            _ = tick.tick() => {
+                ha.commands.send(Command::Send(format!("a{sent}").into_bytes())).await.unwrap();
+                hb.commands.send(Command::Send(format!("b{sent}").into_bytes())).await.unwrap();
+                sent += 1;
+            }
+            Some(ev) = ha.events.recv() => match ev {
+                Event::LocalCandidates { step, candidates } => {
+                    assert_eq!(candidates[0].kind, CandidateKind::Relay);
+                    a_relays.push(candidates[0].addr);
+                    // Adım 0: çalışan yol yok, sinyal bağının yerine doğrudan iletilir.
+                    if step == 0 {
+                        hb.commands.send(Command::PeerCandidates { step, candidates }).await.unwrap();
+                    }
+                }
+                Event::Message(m) => a_got.push(m),
+                Event::Closed(r) => panic!("A kapandı: {r:?}"),
+                _ => {}
+            },
+            Some(ev) = hb.events.recv() => match ev {
+                Event::LocalCandidates { step: 0, candidates } => {
+                    ha.commands.send(Command::PeerCandidates { step: 0, candidates }).await.unwrap();
+                }
+                Event::Message(m) => b_got.push(m),
+                Event::Closed(r) => panic!("B kapandı: {r:?}"),
+                _ => {}
+            },
+        }
+    }
+    {
+        let s = stats.lock().unwrap();
+        println!(
+            "A'nın relay adresleri: {a_relays:?}\nmesaj A→B {}/{sent}, B→A {}/{sent}; allocation toplam {}, en çok aynı anda {}, bırakılan {}",
+            b_got.len(),
+            a_got.len(),
+            s.total,
+            s.max_live,
+            s.released
+        );
+        let distinct: HashSet<_> = a_relays.iter().collect();
+        assert!(
+            distinct.len() >= 4,
+            "relay portu adım başı değişmeli: {a_relays:?}"
+        );
+        assert!(b_got.len() + 1 >= sent && a_got.len() + 1 >= sent);
+        assert!(s.max_live <= 6, "taraf başına en çok 3 allocation");
+        assert!(s.released + 6 >= s.total, "eski allocation'lar bırakılmalı");
+    }
+    let _ = timeout(Duration::from_secs(1), ha.commands.send(Command::Close)).await;
+}

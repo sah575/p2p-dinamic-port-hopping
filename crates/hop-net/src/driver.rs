@@ -7,6 +7,13 @@
 //!
 //! Ana döngü gelen paketleri, yol olaylarını, uygulama komutlarını ve zamanlayıcıyı
 //! bekler; oturumun ürettiği çıktıları (yol aç/kapat, gönder, teslim et) uygular.
+//!
+//! **Relay modu (Faz 3.7, §10.5):** [`DriverOptions::relay`] verilirse her adımın ana UDP
+//! soketi TURN sunucusundan kendi allocation'ını alır; yol, relay adresi gelince hazır olur
+//! ve bu adres oturuma yerel aday olarak verilir (karşıya `CANDIDATES` ile gider). Böylece
+//! relay portu da her adımda değişir. Gönderilen paketler sunucuya ChannelData (kanal
+//! bağlanana kadar Send göstergesi) olarak gider; sunucudan gelenler açılıp oturuma karşının
+//! relay adresiyle verilir. Adım kapanınca allocation bırakılır (ömür 0).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -20,6 +27,7 @@ use hop_core::session::{
     CHANNEL_CHAT,
 };
 use hop_core::stun::{attr, Message as StunMessage, TxId};
+use hop_core::turn::{TurnClient, TurnEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -46,6 +54,11 @@ pub enum Command {
     PeerCandidates {
         step: u64,
         candidates: Vec<Candidate>,
+    },
+    /// Relay modunda yenilenmiş TURN kimlik bilgisi (süresi dolmadan, ör. 10 dk'da bir).
+    RelayCredentials {
+        username: String,
+        password: String,
     },
     Close,
 }
@@ -89,6 +102,26 @@ pub struct DriverOptions {
     /// oturuma aday olarak verilir (Faz 3.4). Port koruyan NAT'ta ya da NAT yokken `None`
     /// (K3: adım başı STUN gereksiz).
     pub stun: Option<SocketAddr>,
+    /// Relay modu: doğrudan yol yok, her adımın ana yolu bu TURN sunucusu üzerinden (3.7).
+    pub relay: Option<RelayConfig>,
+}
+
+/// TURN sunucusu ve kısa ömürlü kimlik bilgisi.
+#[derive(Clone)]
+pub struct RelayConfig {
+    pub server: SocketAddr,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Şifre loglara düşmesin.
+        f.debug_struct("RelayConfig")
+            .field("server", &self.server)
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Hata ayıklama: `HOP_DEBUG_BLOCK_STEPS=3,4` → bu adımların **ana** yoluna gelen
@@ -197,6 +230,12 @@ async fn run(
         path_events: pev_tx,
     };
     let mut paths: HashMap<PathId, Path> = HashMap::new();
+    // Relay modu: ana yol başına bir TURN istemcisi.
+    let mut relay = opts.relay.clone();
+    let mut turns: HashMap<PathId, TurnClient> = HashMap::new();
+    if relay.is_some() {
+        session.set_relay(true);
+    }
     // Cevabı beklenen STUN istekleri: işlem kimliği → (yol, yeniden gönderme görevi).
     let mut stun_wait: HashMap<TxId, (PathId, JoinHandle<()>)> = HashMap::new();
     let mut commands_open = true;
@@ -224,6 +263,17 @@ async fn run(
                             let sock = Arc::new(sock);
                             let task =
                                 tokio::spawn(udp_read_loop(path, sock.clone(), chans.clone()));
+                            if let (Some(r), Slot::Main) = (&relay, path.slot) {
+                                // Yol, relay adresi gelince hazır olur (pump_turn).
+                                let mut t = TurnClient::new(r.server, &r.username, &r.password);
+                                t.allocate(clock.now_ms());
+                                turns.insert(path, t);
+                                paths.insert(path, Path::Udp { sock, task });
+                                tracing::debug!(?path, port, "UDP soketi açıldı, relay isteniyor");
+                                pump_turn(path, &mut turns, &paths, &mut session, clock.now_ms())
+                                    .await;
+                                continue;
+                            }
                             if let (Some(stun), Slot::Main) = (opts.stun, path.slot) {
                                 let txid = random_txid();
                                 if stun_wait.len() > 64 {
@@ -268,6 +318,15 @@ async fn run(
                     let ids: Vec<PathId> =
                         paths.keys().filter(|p| p.step == step).copied().collect();
                     for id in ids {
+                        if let Some(mut t) = turns.remove(&id) {
+                            // Allocation'ı bırak (kotayı hemen boşaltır); cevap beklenmez.
+                            t.release(clock.now_ms());
+                            if let Some(Path::Udp { sock, .. }) = paths.get(&id) {
+                                while let Some(p) = t.poll_transmit() {
+                                    let _ = sock.send_to(&p, t.server()).await;
+                                }
+                            }
+                        }
                         if let Some(p) = paths.remove(&id) {
                             p.close();
                             tracing::debug!(path = ?id, "yol kapatıldı");
@@ -275,6 +334,22 @@ async fn run(
                     }
                 }
                 Output::Transmit { path, to, packet } => match paths.get(&path) {
+                    Some(Path::Udp { sock, .. }) if turns.contains_key(&path) => {
+                        let t = turns.get_mut(&path).expect("var");
+                        if t.relayed().is_none() {
+                            continue;
+                        }
+                        // İlk gönderimde karşı için izin + kanal; kanal bağlanana kadar Send
+                        // göstergesi. İstekler veriden önce gider (izin önce kurulsun).
+                        t.bind_channel(to, clock.now_ms());
+                        let data = t.encode_send(to, &packet);
+                        while let Some(p) = t.poll_transmit() {
+                            let _ = sock.send_to(&p, t.server()).await;
+                        }
+                        if let Err(e) = sock.send_to(&data, t.server()).await {
+                            tracing::debug!(?path, "relay gönderim hatası: {e}");
+                        }
+                    }
                     Some(Path::Udp { sock, .. }) => {
                         if let Err(e) = sock.send_to(&packet, to).await {
                             tracing::debug!(?path, %to, "gönderim hatası: {e}");
@@ -350,11 +425,27 @@ async fn run(
 
         let deadline = session
             .poll_timeout()
+            .into_iter()
+            .chain(turns.values().filter_map(TurnClient::poll_timeout))
+            .min()
             .map(|t| clock.instant_at(t))
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
 
         tokio::select! {
             Some((path, from, packet)) = pkt_rx.recv() => {
+                if let Some(t) = turns.get_mut(&path) {
+                    // Relay yolu: yalnızca TURN sunucusundan gelen işlenir.
+                    if from != t.server() {
+                        tracing::trace!(?path, %from, "relay yolunda yabancı paket düşürüldü");
+                        continue;
+                    }
+                    let now = clock.now_ms();
+                    if let Some((peer, data)) = t.handle_packet(&packet, now) {
+                        session.handle_packet(path, peer, &data, now);
+                    }
+                    pump_turn(path, &mut turns, &paths, &mut session, now).await;
+                    continue;
+                }
                 // STUN cevabı: kaynak adresle ayrılır (ChannelData hop paketiyle aynı bayt
                 // aralığında olduğu için içerikle değil; FAZ3-PLAN §3.1).
                 if opts.stun == Some(from) {
@@ -406,6 +497,15 @@ async fn run(
                 Some(Command::PeerCandidates { step, candidates }) => {
                     session.add_peer_candidates(step, &candidates, clock.now_ms());
                 }
+                Some(Command::RelayCredentials { username, password }) => {
+                    for t in turns.values_mut() {
+                        t.update_credentials(&username, &password);
+                    }
+                    if let Some(r) = relay.as_mut() {
+                        r.username = username;
+                        r.password = password;
+                    }
+                }
                 Some(Command::Close) => session.close(clock.now_ms()),
                 None => {
                     commands_open = false;
@@ -413,13 +513,79 @@ async fn run(
                 }
             },
             _ = tokio::time::sleep_until(deadline) => {
-                session.handle_timeout(clock.now_ms());
+                let now = clock.now_ms();
+                let due: Vec<PathId> = turns
+                    .iter()
+                    .filter(|(_, t)| t.poll_timeout().is_some_and(|x| x <= now))
+                    .map(|(p, _)| *p)
+                    .collect();
+                for path in due {
+                    if let Some(t) = turns.get_mut(&path) {
+                        t.handle_timeout(now);
+                    }
+                    pump_turn(path, &mut turns, &paths, &mut session, now).await;
+                }
+                session.handle_timeout(now);
             }
         }
     }
 
+    for (id, mut t) in turns.drain() {
+        t.release(clock.now_ms());
+        if let Some(Path::Udp { sock, .. }) = paths.get(&id) {
+            while let Some(p) = t.poll_transmit() {
+                let _ = sock.send_to(&p, t.server()).await;
+            }
+        }
+    }
     for (_, p) in paths.drain() {
         p.close();
+    }
+}
+
+/// Bir relay yolunun TURN istemcisini işletir: sunucuya gidecekleri yazar, olayları oturuma
+/// iletir (relay adresi geldi → yol hazır + yerel aday; kalıcı hata → yol kurulamadı).
+async fn pump_turn(
+    path: PathId,
+    turns: &mut HashMap<PathId, TurnClient>,
+    paths: &HashMap<PathId, Path>,
+    session: &mut Session,
+    now: u64,
+) {
+    let (Some(t), Some(Path::Udp { sock, .. })) = (turns.get_mut(&path), paths.get(&path)) else {
+        return;
+    };
+    while let Some(p) = t.poll_transmit() {
+        if let Err(e) = sock.send_to(&p, t.server()).await {
+            tracing::debug!(?path, "TURN gönderim hatası: {e}");
+        }
+    }
+    let mut failed = false;
+    while let Some(ev) = t.poll_event() {
+        match ev {
+            TurnEvent::Allocated { relayed, mapped } => {
+                tracing::debug!(?path, %relayed, ?mapped, "relay adresi alındı");
+                let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                session.on_bound(path, port);
+                session.on_local_candidate(
+                    path,
+                    Candidate {
+                        kind: hop_core::control::CandidateKind::Relay,
+                        addr: relayed,
+                    },
+                    now,
+                );
+            }
+            TurnEvent::Failed(why) => {
+                tracing::warn!(?path, "relay alınamadı: {why}");
+                failed = true;
+            }
+            TurnEvent::PermissionCreated(_) | TurnEvent::ChannelBound(_) => {}
+        }
+    }
+    if failed {
+        turns.remove(&path);
+        session.on_bind_failed(path);
     }
 }
 

@@ -57,6 +57,9 @@ pub struct Connected {
     pub peer_ip: IpAddr,
     /// Adım 0'ın başlangıcı (`MonoClock` ms).
     pub epoch_ms: u64,
+    /// Doğrudan yol bulunamadı, oturum relay modunda (Faz 3.7; yalnızca sunucu üzerinden
+    /// kurulan oturumda). `peer_ip` bu durumda TURN sunucusunun IP'sidir.
+    pub relay: Option<crate::driver::RelayConfig>,
 }
 
 async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), LanError> {
@@ -231,6 +234,7 @@ async fn respond(
         established,
         peer_ip,
         epoch_ms: clock.now_ms() + start_in,
+        relay: None,
     })
 }
 
@@ -267,6 +271,7 @@ pub async fn connect(
             established,
             peer_ip: addr.ip(),
             epoch_ms: now + delay,
+            relay: None,
         })
     })
     .await

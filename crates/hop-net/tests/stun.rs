@@ -257,3 +257,32 @@ async fn live_turn() {
     println!("iki yön tamam ({:?})", t0.elapsed());
     turn.release().await.unwrap();
 }
+
+/// Relay ↔ relay (elle, Faz 3.7): iki allocation aynı coturn'de birbirine iletir mi?
+/// `HOP_TURN=IP:3478 HOP_TURN_USER=… HOP_TURN_PASS=… cargo test -p hop-net --test stun live_relay_to_relay -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_relay_to_relay() {
+    use hop_net::turn::TurnSocket;
+    let server: SocketAddr = std::env::var("HOP_TURN")
+        .expect("HOP_TURN")
+        .parse()
+        .unwrap();
+    let user = std::env::var("HOP_TURN_USER").expect("HOP_TURN_USER");
+    let pass = std::env::var("HOP_TURN_PASS").expect("HOP_TURN_PASS");
+    let t = Duration::from_secs(5);
+    let (mut a, ra) = TurnSocket::allocate(server, &user, &pass, t).await.unwrap();
+    let (mut b, rb) = TurnSocket::allocate(server, &user, &pass, t).await.unwrap();
+    println!("relay A {ra}, relay B {rb}");
+    a.bind(rb, t).await.unwrap();
+    b.bind(ra, t).await.unwrap();
+    a.send_to(rb, b"a->b").await.unwrap();
+    let (from, data) = b.recv(Duration::from_secs(3)).await.expect("B'ye ulaşmadı");
+    assert_eq!((from, data.as_slice()), (ra, &b"a->b"[..]));
+    b.send_to(ra, b"b->a").await.unwrap();
+    let (from, data) = a.recv(Duration::from_secs(3)).await.expect("A'ya ulaşmadı");
+    assert_eq!((from, data.as_slice()), (rb, &b"b->a"[..]));
+    println!("relay ↔ relay iki yön tamam");
+    a.release().await.unwrap();
+    b.release().await.unwrap();
+}

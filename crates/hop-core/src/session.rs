@@ -387,6 +387,9 @@ struct StepState {
     /// Ana yol adaylarla kuruldu: doğrulanana kadar PROBE atılır (WAN, §10.2).
     path_probe: bool,
     next_path_probe_ms: u64,
+    /// Karşı adres biliniyor mu? Relay modunda karşının adresi (relay) adaydan ya da
+    /// doğrulanmış paketten öğrenilene kadar ana yoldan gönderilmez (Faz 3.7).
+    peer_known: bool,
 }
 
 impl StepState {
@@ -417,12 +420,13 @@ impl StepState {
             peer_validated: false,
             path_probe: false,
             next_path_probe_ms: 0,
+            peer_known: true,
         }
     }
 
     /// Ana yol PROBE bekliyor mu (bağlı, adaylı, doğrulanmamış)?
     fn wants_path_probe(&self) -> bool {
-        self.path_probe && !self.peer_validated && self.local_port.is_some()
+        self.path_probe && !self.peer_validated && self.local_port.is_some() && self.peer_known
     }
 
     fn emergency_path(&self, level: u8) -> Option<&EmergencyPath> {
@@ -443,6 +447,7 @@ impl StepState {
             }
         }
         self.local_port
+            .filter(|_| self.peer_known)
             .map(|_| (PathId::main(self.step), self.peer_addr))
     }
 
@@ -513,6 +518,8 @@ pub struct Session {
     outputs: VecDeque<Output>,
     /// Henüz hazırlanmamış bir adım için erken gelen karşı adaylar.
     early_candidates: Option<(u64, SocketAddr)>,
+    /// Relay modu (Faz 3.7), bkz. [`Session::set_relay`].
+    relay: bool,
 }
 
 impl Session {
@@ -572,6 +579,7 @@ impl Session {
             closed: false,
             outputs: VecDeque::new(),
             early_candidates: None,
+            relay: false,
         };
         let t0 = s.current.transport;
         s.request_main(0, t0);
@@ -583,6 +591,34 @@ impl Session {
     /// `tcp_direct` yetenekleri). Sadece AUTO modunu etkiler.
     pub fn set_tcp_allowed(&mut self, allowed: bool) {
         self.tcp_allowed = allowed;
+    }
+
+    /// Relay modu (Faz 3.7, §10.5): doğrudan yol yok, her adımın ana yolu TURN üzerinden.
+    ///
+    /// - Ana yolun karşı adresi hesaplanan port değil, karşının adayıdır (her adımda yeni
+    ///   relay adresi). Aday gelene ya da doğrulanmış paket alınana kadar ana yoldan
+    ///   gönderilmez; hesaplanan adrese (relay sunucusunun rastgele bir portu) paket gitmez.
+    /// - LAN acil yolları (sabit portlar, karşının IP'si) relay'de anlamsız: istenmez,
+    ///   sessizlikte acil seviye yükseltilmez (WAN acil durumu 3.8).
+    ///
+    /// Oturum kurulur kurulmaz, sürücüye verilmeden önce çağrılmalı.
+    pub fn set_relay(&mut self, on: bool) {
+        self.relay = on;
+        if !on {
+            return;
+        }
+        for st in [Some(&mut self.current), self.next.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if !st.peer_validated {
+                st.peer_known = false;
+            }
+            st.emergency.clear();
+        }
+        // `new` içinde istenmiş acil yollar henüz sürücüye gitmedi: geri al.
+        self.outputs
+            .retain(|o| !matches!(o, Output::Bind { path, .. } if path.slot != Slot::Main));
     }
 
     /// Anahtar yenileme aralığını ayarlar (yalnızca A tarafında etkili; A başlatır).
@@ -808,6 +844,9 @@ impl Session {
     /// `step` adımı için `level` seviyesindeki acil yolu ister (zaten istendiyse bir şey
     /// yapmaz).
     fn request_emergency(&mut self, step: u64, level: u8) {
+        if self.relay {
+            return;
+        }
         let peer_ip = self.peer_ip;
         let Some(st) = self.state_mut(step) else {
             return;
@@ -1070,7 +1109,7 @@ impl Session {
         states.extend(self.previous.as_mut().map(|(p, _)| p));
         for st in states {
             let mut targets = Vec::new();
-            if st.local_port.is_some() {
+            if st.local_port.is_some() && st.peer_known {
                 targets.push((PathId::main(st.step), st.peer_addr));
             }
             for e in &st.emergency {
@@ -1113,6 +1152,7 @@ impl Session {
             Slot::Main => {
                 state.peer_addr = from;
                 state.peer_validated = true;
+                state.peer_known = true;
             }
             Slot::Emergency(level) => {
                 if let Some(e) = state.emergency_path_mut(level) {
@@ -1360,7 +1400,7 @@ impl Session {
         let Some(st) = self.state_mut(step) else {
             return;
         };
-        if st.local_port.is_none() {
+        if st.local_port.is_none() || !st.peer_known {
             return;
         }
         let to = st.peer_addr;
@@ -1376,6 +1416,20 @@ impl Session {
     /// Sürücü, `path` yolunun soketinin dış (STUN) adresini öğrendi. Aday karşıya mevcut
     /// yoldan gönderilir ve [`Output::LocalCandidates`] olarak da bildirilir.
     pub fn on_reflexive(&mut self, path: PathId, addr: SocketAddr, now_ms: u64) {
+        self.on_local_candidate(
+            path,
+            Candidate {
+                kind: CandidateKind::ServerReflexive,
+                addr,
+            },
+            now_ms,
+        );
+    }
+
+    /// Sürücü, `path` yolunun bir yerel adayını öğrendi (STUN dış adresi ya da TURN relay
+    /// adresi). Aday karşıya mevcut yoldan gönderilir ve [`Output::LocalCandidates`] olarak
+    /// da bildirilir (adım 0'da uygulama sinyal bağından iletir).
+    pub fn on_local_candidate(&mut self, path: PathId, candidate: Candidate, now_ms: u64) {
         if self.closed || path.slot != Slot::Main {
             return;
         }
@@ -1384,10 +1438,7 @@ impl Session {
         };
         // Biz de doğrulanana kadar PROBE atarız (karşı adres hesaplanan ya da gelen adaydır).
         st.path_probe = true;
-        let candidates = vec![Candidate {
-            kind: CandidateKind::ServerReflexive,
-            addr,
-        }];
+        let candidates = vec![candidate];
         let msg = ControlMsg::Candidates {
             step: path.step,
             candidates: candidates.clone(),
@@ -1416,6 +1467,7 @@ impl Session {
                 if !st.peer_validated {
                     st.peer_addr = addr;
                 }
+                st.peer_known = true;
                 st.path_probe = true;
                 st.next_path_probe_ms = 0;
                 self.path_probes(now_ms);
@@ -1428,6 +1480,9 @@ impl Session {
 
     /// Sessizlik sürüyor: acil duruma geç ya da bir üst seviyeye çık (§12).
     fn escalate_emergency(&mut self, now_ms: u64) {
+        if self.relay {
+            return;
+        }
         let cur = &self.current;
         let level = if cur.active_level == 0 {
             1
@@ -1477,11 +1532,17 @@ impl Session {
             self.peer_ip,
             Transport::Udp,
         ));
+        if self.relay {
+            if let Some(n) = self.next.as_mut() {
+                n.peer_known = false;
+            }
+        }
         if let Some((s, addr)) = self.early_candidates.take() {
             if s == step {
                 if let Some(n) = self.next.as_mut() {
                     n.peer_addr = addr;
                     n.path_probe = true;
+                    n.peer_known = true;
                 }
             }
         }
@@ -2877,7 +2938,7 @@ mod tests {
 
     // ---- NAT arkasında oturum (3.3 benzetimi; 3.4'ün temel çizgisi) ----
 
-    use crate::netsim::{HostId, Mapping, NatConfig, World};
+    use crate::netsim::{relay_msg, HostId, Mapping, NatConfig, World};
     use crate::stun::{Message as StunMsg, TxId};
 
     /// İki oturumu bellekteki dünya (NAT'lar dahil) üzerinden çalıştırır.
@@ -2902,6 +2963,10 @@ mod tests {
         stun_wait: Vec<(TxId, bool, PathId)>,
         /// Adım 0'ın adayları sunucu üzerinden iletilir mi (3.5'i taklit).
         rendezvous: bool,
+        /// Relay modu (3.7): ana yollar benzetimdeki relay sunucusu üzerinden.
+        relay: Option<SocketAddr>,
+        /// Gözlenen en yüksek eşzamanlı allocation sayısı (iki taraf toplamı).
+        max_allocs: usize,
     }
 
     /// Bir host: `None` açık (genel IP), `Some(cfg)` NAT arkasında.
@@ -2913,6 +2978,20 @@ mod tests {
         }
 
         fn new_with_latency(side_a: Side, side_b: Side, latency: u64) -> Self {
+            Self::build(side_a, side_b, latency, None)
+        }
+
+        /// Faz 3.7: iki taraf da relay modunda (adım 0'ın adayları sunucu üzerinden).
+        fn with_relay(side_a: Side, side_b: Side) -> Self {
+            Self::with_relay_latency(side_a, side_b, 15)
+        }
+
+        fn with_relay_latency(side_a: Side, side_b: Side, latency: u64) -> Self {
+            let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(188, 132, 198, 43)), 3478);
+            Self::build(side_a, side_b, latency, Some(server))
+        }
+
+        fn build(side_a: Side, side_b: Side, latency: u64, relay: Option<SocketAddr>) -> Self {
             let mut w = World::new(latency);
             let (pub_a, pub_b) = (
                 IpAddr::V4(Ipv4Addr::new(95, 10, 172, 157)),
@@ -2931,8 +3010,18 @@ mod tests {
             let (a_stun, b_stun) = (needs_stun(side_a), needs_stun(side_b));
             let secret = SessionSecret::from_bytes([42; 32]);
             // Karşının IP'si bilinir (sunucudan), port adımdan hesaplanır.
-            let a = Session::new(&secret, PeerIndex::A, params(), w.public_ip(hb), 500, 0);
-            let b = Session::new(&secret, PeerIndex::B, params(), w.public_ip(ha), 500, 0);
+            // Relay modunda karşının IP'si yerine relay sunucusununki (gerçekte de öyle).
+            let (ip_for_a, ip_for_b) = match relay {
+                Some(r) => (r.ip(), r.ip()),
+                None => (w.public_ip(hb), w.public_ip(ha)),
+            };
+            let mut a = Session::new(&secret, PeerIndex::A, params(), ip_for_a, 500, 0);
+            let mut b = Session::new(&secret, PeerIndex::B, params(), ip_for_b, 500, 0);
+            if let Some(r) = relay {
+                w.add_relay(r);
+                a.set_relay(true);
+                b.set_relay(true);
+            }
             let mut n = Self {
                 w,
                 a,
@@ -2950,7 +3039,9 @@ mod tests {
                 a_stun,
                 b_stun,
                 stun_wait: Vec::new(),
-                rendezvous: false,
+                rendezvous: relay.is_some(),
+                relay,
+                max_allocs: 0,
             };
             n.pump();
             n
@@ -3008,15 +3099,39 @@ mod tests {
                             path, candidates, ..
                         } => {
                             socks.push((path, candidates[0]));
+                            if let (Some(server), Slot::Main) = (self.relay, path.slot) {
+                                // Yol, allocation gelince hazır olur.
+                                let host = if is_a { self.ha } else { self.hb };
+                                let req = relay_msg::encode(relay_msg::ALLOC, server, &[]);
+                                self.w.send(host, candidates[0], server, req, self.now);
+                                continue;
+                            }
                             let s = if is_a { &mut self.a } else { &mut self.b };
                             s.on_bound(path, candidates[0]);
                             self.maybe_stun(is_a, path, candidates[0]);
                         }
-                        Output::CloseSocket { step } => socks.retain(|(p, _)| p.step != step),
+                        Output::CloseSocket { step } => {
+                            let host = if is_a { self.ha } else { self.hb };
+                            if let Some(server) = self.relay {
+                                for (p, port) in socks.iter().filter(|(p, _)| p.step == step) {
+                                    if p.slot == Slot::Main {
+                                        let m = relay_msg::encode(relay_msg::RELEASE, server, &[]);
+                                        self.w.send(host, *port, server, m, self.now);
+                                    }
+                                }
+                            }
+                            socks.retain(|(p, _)| p.step != step)
+                        }
                         Output::Transmit { path, to, packet } => {
                             if let Some((_, port)) = socks.iter().find(|(p, _)| *p == path) {
                                 let host = if is_a { self.ha } else { self.hb };
-                                self.w.send(host, *port, to, packet, self.now);
+                                match self.relay {
+                                    Some(server) if path.slot == Slot::Main => {
+                                        let m = relay_msg::encode(relay_msg::SEND, to, &packet);
+                                        self.w.send(host, *port, server, m, self.now);
+                                    }
+                                    _ => self.w.send(host, *port, to, packet, self.now),
+                                }
                             }
                         }
                         Output::LocalCandidates {
@@ -3063,11 +3178,29 @@ mod tests {
                         continue;
                     }
                     let socks = if to_a { &self.a_socks } else { &self.b_socks };
-                    if let Some((path, _)) = socks.iter().find(|(_, p)| *p == d.local.port()) {
-                        let path = *path;
-                        let s = if to_a { &mut self.a } else { &mut self.b };
-                        s.handle_packet(path, d.from, &d.data, now);
+                    let Some((path, _)) = socks.iter().find(|(_, p)| *p == d.local.port()) else {
+                        continue;
+                    };
+                    let path = *path;
+                    let s = if to_a { &mut self.a } else { &mut self.b };
+                    if Some(d.from) == self.relay {
+                        match relay_msg::decode(&d.data) {
+                            Some((relay_msg::ALLOC, relayed, _)) => {
+                                s.on_bound(path, d.local.port());
+                                let c = Candidate {
+                                    kind: CandidateKind::Relay,
+                                    addr: relayed,
+                                };
+                                s.on_local_candidate(path, c, now);
+                            }
+                            Some((relay_msg::DATA, peer, data)) => {
+                                s.handle_packet(path, peer, data, now);
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
+                    s.handle_packet(path, d.from, &d.data, now);
                 }
                 for s in [&mut self.a, &mut self.b] {
                     if s.poll_timeout().is_some_and(|t| t <= now) {
@@ -3075,6 +3208,7 @@ mod tests {
                     }
                 }
                 self.pump();
+                self.max_allocs = self.max_allocs.max(self.w.relay_allocations());
             }
         }
 
@@ -3182,6 +3316,125 @@ mod tests {
             }
             assert!(n.closed.is_empty(), "{name}: {:?}", n.closed);
         }
+    }
+
+    /// Faz 3.7: relay modunda her NAT türü çalışır; her adımda yeni allocation (yeni relay
+    /// portu), eskisi bırakılır. Doğrudan yolun çalışmadığı iki durum dahil.
+    #[test]
+    fn relay_matrix() {
+        let cases: [(&str, Side, Side); 6] = [
+            ("açık ↔ açık", None, None),
+            ("ev ↔ ev", Some(NatConfig::home), Some(NatConfig::home)),
+            ("cone ↔ cone", Some(NatConfig::cone), Some(NatConfig::cone)),
+            (
+                "cone(port kısıtlı) ↔ simetrik",
+                Some(NatConfig::cone),
+                Some(NatConfig::symmetric),
+            ),
+            (
+                "simetrik ↔ simetrik",
+                Some(NatConfig::symmetric),
+                Some(NatConfig::symmetric),
+            ),
+            ("simetrik ↔ açık", Some(NatConfig::symmetric), None),
+        ];
+        for (name, a, b) in cases {
+            let mut n = NatNet::with_relay(a, b);
+            let (to_b, to_a) = n.chat(5);
+            println!(
+                "{name:<30} A→B {to_b}/5  B→A {to_a}/5  acil {}  düşen {}  en çok allocation {}",
+                n.emergencies, n.w.dropped, n.max_allocs
+            );
+            assert_eq!((to_b, to_a), (5, 5), "{name}: relay üzerinden iki yönde");
+            assert_eq!(n.emergencies, 0, "{name}");
+            assert!(n.closed.is_empty(), "{name}: {:?}", n.closed);
+            // Taraf başına en çok önceki + mevcut + sonraki adım (coturn user-quota=4).
+            assert!(n.max_allocs <= 6, "{name}: {} allocation", n.max_allocs);
+        }
+    }
+
+    /// Relay'de hopping: relay portu her adımda değişir, uzun oturumda ve yüksek
+    /// gecikmede mesaj kaybolmaz, allocation birikmez.
+    #[test]
+    fn relay_hops_over_many_steps() {
+        for (latency, steps) in [(15, 20), (150, 8)] {
+            let mut n = NatNet::with_relay_latency(
+                Some(NatConfig::symmetric),
+                Some(NatConfig::symmetric),
+                latency,
+            );
+            let mut relay_ports = std::collections::HashSet::new();
+            n.run_until(600);
+            for i in 0..steps {
+                let t = n.now;
+                let _ =
+                    n.a.send_message(CHANNEL_CHAT, format!("a{i}").as_bytes(), t);
+                let _ =
+                    n.b.send_message(CHANNEL_CHAT, format!("b{i}").as_bytes(), t);
+                n.pump();
+                n.run_until(t + 2_000);
+                relay_ports.insert(n.a.status(n.now).peer_addr);
+            }
+            n.run_until(n.now + 3_000);
+            println!(
+                "gecikme {latency} ms, {steps} adım: A→B {}  B→A {}  farklı relay adresi {}  en çok allocation {}",
+                n.b_msgs.len(),
+                n.a_msgs.len(),
+                relay_ports.len(),
+                n.max_allocs
+            );
+            assert_eq!(
+                (n.b_msgs.len(), n.a_msgs.len()),
+                (steps as usize, steps as usize)
+            );
+            assert!(
+                relay_ports.len() as u64 >= steps - 1,
+                "relay adresi adım başı değişmeli"
+            );
+            assert!(n.max_allocs <= 6);
+            assert!(n.closed.is_empty());
+        }
+    }
+
+    /// Relay modunda karşının adresi gelmeden ana yoldan (relay sunucusunun rastgele
+    /// portuna) hiçbir paket gönderilmez.
+    #[test]
+    fn relay_mode_waits_for_peer_candidate() {
+        let secret = SessionSecret::from_bytes([42; 32]);
+        let server: IpAddr = "188.132.198.43".parse().unwrap();
+        let mut a = Session::new(&secret, PeerIndex::A, params(), server, 500, 0);
+        a.set_relay(true);
+        let mut binds = Vec::new();
+        while let Some(o) = a.poll_output() {
+            if let Output::Bind { path, .. } = o {
+                binds.push(path);
+            }
+        }
+        assert_eq!(binds, vec![PathId::main(0)], "relay'de acil yol istenmez");
+        a.on_bound(PathId::main(0), 40_000);
+        a.send_message(CHANNEL_CHAT, b"bekle", 600).unwrap();
+        a.handle_timeout(700);
+        let sent = |a: &mut Session| {
+            let mut n = 0;
+            while let Some(o) = a.poll_output() {
+                if matches!(o, Output::Transmit { .. }) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        assert_eq!(sent(&mut a), 0, "aday yokken gönderilmemeli");
+        let peer: SocketAddr = "188.132.198.43:49170".parse().unwrap();
+        a.add_peer_candidates(
+            0,
+            &[Candidate {
+                kind: CandidateKind::Relay,
+                addr: peer,
+            }],
+            800,
+        );
+        a.handle_timeout(800);
+        assert!(sent(&mut a) > 0, "aday gelince gönderim başlar");
     }
 
     /// Uzun oturum (her adımda yeni port + STUN) ve kıtalar arası gecikme.

@@ -761,11 +761,21 @@ pub(crate) async fn run_chat(
         e.remote_caps.tcp_direct && (wan.is_none() || hop_core::probe::is_direct_path(c.peer_ip));
     session.set_tcp_allowed(tcp_ok);
     session.set_rekey_interval(args.rekey_interval.saturating_mul(1000));
-    let (opts, link) = match wan {
-        Some(w) => (w.opts, Some(w.link)),
-        None => (driver::DriverOptions::default(), None),
+    let (opts, link, sig) = match wan {
+        Some(w) => (w.opts, Some(w.link), Some(w.sig)),
+        None => (driver::DriverOptions::default(), None, None),
     };
+    let relay = opts.relay.as_ref().map(|r| r.server);
+    if let (Some(server), ChatMode::Interactive { .. }) = (relay, &mode) {
+        println!(
+            "  doğrudan yol bulunamadı: relay üzerinden ({server}); içerik uçtan uca şifreli, \
+             relay portu da her adımda değişir"
+        );
+    }
     let mut handle = driver::spawn_with(session, c.peer_ip, clock, opts);
+    if let (Some(_), Some(sig)) = (relay, sig) {
+        remote::spawn_relay_refresh(sig, handle.commands.clone());
+    }
     let link_tx = link.map(|l| remote::spawn_link_bridge(l, handle.commands.clone()));
     chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode, link_tx).await
 }

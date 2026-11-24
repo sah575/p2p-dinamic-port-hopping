@@ -453,9 +453,14 @@ fn wan_options(plan: &NatPlan) -> Result<WanOptions> {
         ),
         _ => None,
     };
+    // Doğrudan yol bulunamazsa sunucunun TURN'üne düş (3.7); `HOP_RELAY=0` kapatır.
+    let relay = std::env::var("HOP_RELAY").map_or(true, |v| v.trim() != "0");
     Ok(WanOptions {
         candidate_ips,
         stun: plan.stun,
+        relay,
+        // Tanılama: doğrudan yolu deneme, relay'e geç (yalnızca başlatan tarafta etkili).
+        force_relay: std::env::var("HOP_FORCE_RELAY").is_ok_and(|v| v.trim() == "1"),
         ..WanOptions::default()
     })
 }
@@ -474,6 +479,7 @@ impl NatPlan {
     pub fn driver(&self) -> DriverOptions {
         DriverOptions {
             stun: if self.per_step { self.stun } else { None },
+            relay: None,
         }
     }
 }
@@ -512,6 +518,54 @@ async fn nat_plan(sig: &SignalClient) -> NatPlan {
 pub struct Wan {
     pub link: SignalLink,
     pub opts: DriverOptions,
+    /// Relay modunda TURN kimlik bilgisini yenilemek için.
+    pub sig: SignalClient,
+}
+
+impl Wan {
+    /// Oturumun kuruluş biçimine göre: relay modunda TURN (adım başı STUN yok), değilse
+    /// NAT planı.
+    fn new(c: &Connected, link: SignalLink, plan: &NatPlan, sig: SignalClient) -> Self {
+        let opts = match &c.relay {
+            Some(r) => DriverOptions {
+                stun: None,
+                relay: Some(r.clone()),
+            },
+            None => plan.driver(),
+        };
+        Self { link, opts, sig }
+    }
+}
+
+/// Relay modunda TURN kimlik bilgisini süresi dolmadan yeniler (sunucu 10 dk veriyor;
+/// yarısında). Sürücü kapanınca biter.
+pub fn spawn_relay_refresh(sig: SignalClient, cmds: mpsc::Sender<hop_net::driver::Command>) {
+    tokio::spawn(async move {
+        let mut wait = Duration::from_secs(240);
+        loop {
+            tokio::time::sleep(wait).await;
+            if cmds.is_closed() {
+                return;
+            }
+            match sig.turn_credentials().await {
+                Ok(c) => {
+                    wait = (c.ttl / 2).max(Duration::from_secs(30));
+                    let cmd = hop_net::driver::Command::RelayCredentials {
+                        username: c.username,
+                        password: c.password,
+                    };
+                    if cmds.send(cmd).await.is_err() {
+                        return;
+                    }
+                    tracing::debug!("relay kimlik bilgisi yenilendi");
+                }
+                Err(e) => {
+                    tracing::warn!("relay kimlik bilgisi yenilenemedi: {e}");
+                    wait = Duration::from_secs(30);
+                }
+            }
+        }
+    });
 }
 
 /// Sinyal bağı ↔ sürücü köprüsü: bağdan gelen adaylar sürücüye, sürücünün (adım 0 gibi
@@ -590,13 +644,8 @@ async fn establish(
     tokio::pin!(connect);
     let wrap = |r: std::result::Result<(Connected, SignalLink), WanError>| {
         r.map(|(c, link)| {
-            (
-                c,
-                Wan {
-                    link,
-                    opts: plan.driver(),
-                },
-            )
+            let wan = Wan::new(&c, link, plan, rv.signal_client());
+            (c, wan)
         })
         .with_context(|| format!("{} ile oturum kurulamadı", contact.name))
     };
@@ -680,7 +729,7 @@ pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
                 let from = inc.from.clone();
                 match rv.accept(inc, &known, hello, &clock).await {
                     Ok((c, link)) => {
-                        let wan = Wan { link, opts: plan.driver() };
+                        let wan = Wan::new(&c, link, &plan, rv.signal_client());
                         let name = contacts
                             .iter()
                             .find(|k| k.peer_id() == c.established.remote_peer_id)

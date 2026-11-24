@@ -15,6 +15,11 @@
 //! ```
 //!
 //! Yolu başlatan seçer (öncelik §10.3; ilk doğrulamadan sonra 200 ms daha iyisi beklenir).
+//! `probe_timeout` içinde hiçbir aday doğrulanmazsa ve relay açıksa ([`WanOptions::relay`])
+//! başlatan, SELECT'te TURN sunucusunun adresini **relay** türünde aday olarak gönderir: iki
+//! taraf da sunucudan kendi TURN kimlik bilgisini alır ve oturum relay modunda başlar
+//! (Faz 3.7). Relay adresleri her adımda yeni allocation'dan gelir; adım 0'ınkiler sinyal
+//! bağından, sonrakiler oturumun kontrol kanalından gider.
 //! Karşı taraf, seçilen adayla **aynı adres ailesinden** doğrulanmış PROBE aldığı adresi
 //! kullanır; böylece iki taraf farklı aile seçemez. Ardından iki taraf da normal oturumu
 //! (`driver::spawn`) o IP ile başlatır.
@@ -65,6 +70,11 @@ pub struct WanOptions {
     /// STUN sunucusu: verilirse PROBE soketinin dış adresi de aday olur (NAT arkasında
     /// IPv4 için gerekli; yerel adres dışarıdan erişilemez). Faz 3.5.
     pub stun: Option<SocketAddr>,
+    /// Doğrudan yol bulunamazsa sunucunun TURN'üne düş (Faz 3.7).
+    pub relay: bool,
+    /// Tanılama: başlatan doğrudan yolu hiç denemeden relay'e geçer (karşı relay'i
+    /// desteklemeli). Relay'in gerçek ağda sınanması için.
+    pub force_relay: bool,
 }
 
 impl Default for WanOptions {
@@ -72,6 +82,8 @@ impl Default for WanOptions {
         Self {
             candidate_ips: None,
             stun: None,
+            relay: false,
+            force_relay: false,
             message_timeout: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(5),
         }
@@ -88,8 +100,10 @@ pub enum WanError {
     Io(#[from] std::io::Error),
     #[error("karşı taraf zamanında cevap vermedi")]
     Timeout,
-    #[error("doğrudan yol bulunamadı (relay Faz 3'te)")]
+    #[error("doğrudan yol bulunamadı")]
     NoPath,
+    #[error("doğrudan yol bulunamadı, relay de kullanılamıyor: {0}")]
+    NoRelay(String),
     #[error("karşı taraf iptal etti: {0}")]
     Aborted(String),
     #[error("bağlanan cihaz kişi listesinde yok (PeerId {0})")]
@@ -173,6 +187,11 @@ impl Rendezvous {
             },
             rx,
         )
+    }
+
+    /// Kullandığı sinyal istemcisi (ör. relay kimlik bilgisini yenilemek için).
+    pub fn signal_client(&self) -> SignalClient {
+        self.inner.sig.clone()
     }
 
     /// `signaling::Event::SignalIn`'i işler. Bu modüle ait değilse `false`.
@@ -291,11 +310,40 @@ impl Rendezvous {
             }
         }
         c.sort_by_key(Candidate::priority);
-        c.truncate(hop_core::probe::MAX_CANDIDATES);
+        c.truncate(hop_core::probe::MAX_CANDIDATES - 1);
         if c.is_empty() {
             return Err(WanError::NoCandidates);
         }
+        if self.inner.opts.relay {
+            // Yetenek işareti: "doğrudan yol olmazsa relay'e düşebilirim". Adres anlamsız
+            // (0.0.0.0, port 0 kodlanamadığı için 3478); PROBE edilmez. Başlatan, yalnızca iki
+            // taraf da işaretliyse relay'e geçer.
+            c.push(Candidate {
+                kind: CandidateKind::Relay,
+                addr: SocketAddr::from(([0, 0, 0, 0], 3478)),
+            });
+        }
         Ok(c)
+    }
+
+    /// Sunucudan kısa ömürlü TURN kimlik bilgisi alır (relay modu için).
+    async fn relay_config(&self) -> Result<crate::driver::RelayConfig, WanError> {
+        let c = self
+            .inner
+            .sig
+            .turn_credentials()
+            .await
+            .map_err(|e| WanError::NoRelay(e.to_string()))?;
+        let server = c
+            .urls
+            .iter()
+            .find_map(|u| parse_turn_url(u))
+            .ok_or_else(|| WanError::NoRelay("sunucu UDP TURN adresi bildirmedi".into()))?;
+        Ok(crate::driver::RelayConfig {
+            server,
+            username: c.username,
+            password: c.password,
+        })
     }
 
     /// Bir arkadaşa sunucu üzerinden bağlanır (başlatan taraf).
@@ -367,17 +415,22 @@ impl Rendezvous {
         let theirs = decode_candidates(&est.signaling.decrypt(&self.expect(rx, ty::CANDS).await?)?)
             .map_err(|_| WanError::Malformed)?;
         tracing::debug!(?mine, ?theirs, "adaylar");
+        let (peer_relay, theirs) = split_relay(theirs);
 
         let key = ProbeKey::new(&est.secret);
         let mut prober = Prober::new(&socks, &key, est.local_index, theirs);
-        let deadline = Instant::now() + self.inner.opts.probe_timeout;
+        let deadline = if self.inner.opts.force_relay && self.inner.opts.relay && peer_relay {
+            Instant::now()
+        } else {
+            Instant::now() + self.inner.opts.probe_timeout
+        };
         let mut first_ack: Option<Instant> = None;
-        let chosen = loop {
+        let chosen: Option<SocketAddr> = loop {
             if let Some(best) = prober.best() {
                 let since = *first_ack.get_or_insert_with(Instant::now);
                 let top = Candidate::host(best).priority() == 1;
                 if top || since.elapsed() >= GRACE {
-                    break best;
+                    break Some(best);
                 }
             }
             if let Ok((ty::ABORT, reason)) = rx.try_recv() {
@@ -386,8 +439,30 @@ impl Rendezvous {
                 ));
             }
             if !prober.step(deadline).await {
-                return Err(WanError::NoPath);
+                if !self.inner.opts.relay {
+                    return Err(WanError::NoPath);
+                }
+                if !peer_relay {
+                    return Err(WanError::NoRelay("karşı tarafta relay kapalı".into()));
+                }
+                break None;
             }
+        };
+        // Doğrudan yol yok: relay (Faz 3.7).
+        let relay = match chosen {
+            Some(_) => None,
+            None => {
+                tracing::info!("doğrudan yol bulunamadı, relay'e geçiliyor");
+                Some(self.relay_config().await?)
+            }
+        };
+        let select = match (&relay, chosen) {
+            (Some(r), _) => Candidate {
+                kind: CandidateKind::Relay,
+                addr: r.server,
+            },
+            (None, Some(c)) => Candidate::host(c),
+            (None, None) => unreachable!("relay yoksa yukarıda döndü"),
         };
 
         // Adım 0: bizde start_delay sonra; karşıya, mesajın yolda geçireceği süre (RTT/2)
@@ -398,16 +473,17 @@ impl Rendezvous {
             .map(|c| u64::try_from(c.rtt_ms().max(0)).unwrap_or(0) / 2)
             .unwrap_or(0);
         let start_in = u32::try_from(delay.saturating_sub(half_rtt)).unwrap_or(0);
-        let mut body = encode_candidates(&[Candidate::host(chosen)]);
+        let mut body = encode_candidates(&[select]);
         body.extend_from_slice(&start_in.to_be_bytes());
         let ct = est.signaling.encrypt(&body)?;
         self.send(peer, ty::SELECT, &sid, &ct).await?;
         let epoch_ms = clock.now_ms() + delay;
-        tracing::debug!(%chosen, "sunucu üzerinden oturum kuruldu");
+        tracing::debug!(?select, "sunucu üzerinden oturum kuruldu");
         Ok(Connected {
             established: est,
-            peer_ip: chosen.ip(),
+            peer_ip: select.addr.ip(),
             epoch_ms,
+            relay,
         })
     }
 
@@ -474,6 +550,7 @@ impl Rendezvous {
         )
         .map_err(|_| WanError::Malformed)?;
         tracing::debug!(?mine, ?theirs, "adaylar");
+        let (_, theirs) = split_relay(theirs);
 
         let key = ProbeKey::new(&est.secret);
         let mut prober = Prober::new(&socks, &key, est.local_index, theirs);
@@ -497,11 +574,11 @@ impl Rendezvous {
             return Err(WanError::Malformed);
         }
         let (cands, start) = select.split_at(select.len() - 4);
-        let chosen: SocketAddr = match decode_candidates(cands)
+        let chosen: Candidate = match decode_candidates(cands)
             .map_err(|_| WanError::Malformed)?
             .as_slice()
         {
-            [c] => c.addr,
+            [c] => *c,
             _ => return Err(WanError::Malformed),
         };
         let start_in = u64::from(u32::from_be_bytes(start.try_into().expect("4 bayt")));
@@ -509,6 +586,22 @@ impl Rendezvous {
             return Err(WanError::Malformed);
         }
         let epoch_ms = clock.now_ms() + start_in;
+        if chosen.kind == CandidateKind::Relay {
+            // Başlatan doğrudan yol bulamadı: relay modu. Sunucu adresi bizim kimlik
+            // bilgisiyle gelen adrestir (başlatanınki yalnızca işaret).
+            if !self.inner.opts.relay {
+                return Err(WanError::NoRelay("bu cihazda relay kapalı".into()));
+            }
+            let relay = self.relay_config().await?;
+            tracing::debug!(server = %relay.server, "oturum relay modunda kabul edildi");
+            return Ok(Connected {
+                established: est,
+                peer_ip: relay.server.ip(),
+                epoch_ms,
+                relay: Some(relay),
+            });
+        }
+        let chosen = chosen.addr;
         // Başlatan bizim `chosen` adayımızdan ACK aldıysa biz de onun o ailedeki PROBE'unu
         // duymuşuzdur (ACK'i biz gönderdik).
         let peer = prober
@@ -519,8 +612,41 @@ impl Rendezvous {
             established: est,
             peer_ip: peer.ip(),
             epoch_ms,
+            relay: None,
         })
     }
+}
+
+/// Karşının adaylarından relay yetenek işaretini ayırır: (relay var mı, PROBE edilecekler).
+fn split_relay(c: Vec<Candidate>) -> (bool, Vec<Candidate>) {
+    let relay = c.iter().any(|x| x.kind == CandidateKind::Relay);
+    (
+        relay,
+        c.into_iter()
+            .filter(|x| x.kind != CandidateKind::Relay)
+            .collect(),
+    )
+}
+
+/// `turn:IP:PORT[?transport=udp]` → adres (yalnızca UDP ve IP; alan adı çözülmez).
+fn parse_turn_url(url: &str) -> Option<SocketAddr> {
+    let rest = url.strip_prefix("turn:")?;
+    let (hostport, query) = match rest.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (rest, None),
+    };
+    if query.is_some_and(|q| {
+        q.split('&')
+            .any(|kv| kv.starts_with("transport=") && kv != "transport=udp")
+    }) {
+        return None;
+    }
+    hostport.parse().ok().or_else(|| {
+        hostport
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, 3478))
+    })
 }
 
 fn parse(blob: &[u8]) -> Option<(u8, [u8; 8], &[u8])> {
@@ -580,5 +706,30 @@ impl SignalLink {
                 return Some(m);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_turn_url;
+
+    #[test]
+    fn turn_urls() {
+        let a = |s: &str| parse_turn_url(s).map(|x| x.to_string());
+        assert_eq!(
+            a("turn:188.132.198.43:3478?transport=udp").as_deref(),
+            Some("188.132.198.43:3478")
+        );
+        assert_eq!(
+            a("turn:188.132.198.43").as_deref(),
+            Some("188.132.198.43:3478")
+        );
+        assert_eq!(
+            a("turn:[2001:db8::1]:3478").as_deref(),
+            Some("[2001:db8::1]:3478")
+        );
+        assert_eq!(a("turn:1.2.3.4:3478?transport=tcp"), None);
+        assert_eq!(a("turns:1.2.3.4:5349"), None);
+        assert_eq!(a("turn:example.com:3478"), None);
     }
 }
