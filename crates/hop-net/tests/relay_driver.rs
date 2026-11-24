@@ -363,7 +363,11 @@ async fn dead_direct_path_upgrades_to_relay() {
     let (mut a_got, mut b_got) = (Vec::new(), Vec::new());
     let (mut need_relay, mut signals) = (0, 0);
     let mut sent = 0;
-    let end = tokio::time::Instant::now() + Duration::from_millis(20_000);
+    let secs: u64 = std::env::var("HOP_TEST_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    let end = tokio::time::Instant::now() + Duration::from_secs(secs);
     let mut tick = tokio::time::interval(Duration::from_millis(1_000));
     while tokio::time::Instant::now() < end {
         tokio::select! {
