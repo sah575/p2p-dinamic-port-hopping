@@ -79,13 +79,16 @@ Faz 1 tamamlandı. Şu an: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLA
 | 37 | ✅ Çevrimdışı mesaj kuyruğu ve teslim durumları (2.10) | §9 |
 
 ### Faz 3 — WAN
+Ayrıntılı plan: [FAZ3-PLAN.md](FAZ3-PLAN.md) (iş listesi 3.1–3.10).
+
 | # | Görev | Spec |
 |---|---|---|
 | 27 | STUN istemcisi ve NAT tipi tespiti | §10.4 |
 | 28 | Hole punching: aday toplama, PROBE, öncelikler, peer-reflexive | §10.2–10.3 |
 | 29 | TURN relay ve relay modunda hopping | §10.5 |
 | 30 | Acil durumun sinyal kanalı üzerinden koordinasyonu | §12 |
-| 31 | NAT simülasyon matrisi (Linux netns + iptables + tc netem) | §18 |
+| — | Bellekte NAT benzetimi (sans-io test altyapısı, 3.3) | §18 |
+| 31 | NAT simülasyon matrisi (Linux netns + iptables + tc netem, CI'da) | §18 |
 | 32 | Gerçek WAN testi: ev Wi-Fi ↔ mobil hotspot | §18 |
 
 ### Faz 4 — Masaüstü

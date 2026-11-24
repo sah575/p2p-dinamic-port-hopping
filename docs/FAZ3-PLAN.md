@@ -1,0 +1,192 @@
+# Faz 3 Planı — WAN: STUN, hole punching, TURN relay
+
+> Durum: **taslak** (2026-11-24). Faz 2 tamamlandı; bu belge Faz 3'ün kapsamını, tasarımını ve
+> iş sırasını tanımlar. Spec: [protocol-v2.md](protocol-v2.md) §10–§12, §18.
+
+## 1. Amaç
+
+İki cihaz **hangi ağda olursa olsun** (ev Wi-Fi, okul ağı, mobil veri, CGNAT) bağlanabilsin ve port
+hopping sürsün. Öncelik sırası değişmez: önce doğrudan yol, olmazsa sunucu üzerinden şifreli relay.
+
+| Bugün (Faz 2 sonu) | Faz 3 sonunda |
+|---|---|
+| Aynı LAN ✅ | ✅ |
+| İki tarafta global IPv6 ✅ | ✅ |
+| Biri ya da ikisi IPv4 NAT arkasında, IPv6 yok ❌ "yol bulunamadı" | ✅ hole punching (cone NAT) ya da relay |
+| İki taraf da simetrik NAT / CGNAT ❌ | ✅ TURN relay, relay'de de port hopping |
+| Oturum sırasında yol tamamen kesilirse: LAN acil durumu (seviye 1–2) | + sinyal kanalı üzerinden koordinasyon, relay'e geçiş, gerekirse yeni el sıkışma |
+
+### Kapsam dışı
+
+- **TCP ile NAT delme** (simultaneous open): güvenilir değil. WAN'da taşıma UDP'dir (K1, §9).
+- **QUIC** (K2): mevcut ARQ + Noise yeterli; eklenmez.
+- **UPnP / NAT-PMP / PCP** (§10.6): isteğe bağlı aday kaynağı; Faz 3 sonunda vakit kalırsa.
+- **Store-and-forward** (iki taraf hiç aynı anda çevrimiçi değilken sunucuda şifreli bekletme): ayrı karar.
+
+## 2. Temel kavramlar (kısa)
+
+Ev modemi içerideki `192.168.1.5:5000`'i dışarıya `203.0.113.157:40000` olarak çıkarır (**eşleme**)
+ve dışarıdan gelen paketi ancak belli koşullarda içeri alır (**filtreleme**).
+
+| NAT davranışı | Karşı taraf bizim adresimizi nasıl öğrenir | Doğrudan yol |
+|---|---|---|
+| Port koruyan, uç noktadan bağımsız (dış port = yerel port) | Hesaplanan port zaten doğru | ✅ STUN bile gerekmez |
+| Uç noktadan bağımsız (cone) | STUN ile öğrenilen dış adres, `HOP_ANNOUNCE` ile duyurulur | ✅ iki taraf aynı anda PROBE atınca |
+| Simetrik, karşı taraf cone | Simetrik taraf cone tarafın adresine atar; cone taraf gelen PROBE'un kaynağını öğrenir (peer-reflexive) | ✅ çoğunlukla |
+| İki taraf simetrik (çoğu CGNAT / mobil) | — | ❌ relay |
+
+Filtreleme davranışı ölçülmez: iki taraf aynı anda gönderdiğinde en katı filtre de açılır.
+
+## 3. Mimari değişiklikler
+
+### 3.1 STUN (sans-io, `hop-core::stun`)
+
+- RFC 8489 Binding isteği/cevabı, `XOR-MAPPED-ADDRESS`, `FINGERPRINT`; uzun süreli kimlik doğrulama
+  (`MESSAGE-INTEGRITY`, MD5(kullanıcı:realm:şifre)) TURN için ortak.
+- **Test vektörleri: RFC 5769** (resmî STUN örnek mesajları) + coturn'e karşı canlı test.
+- `hop-net`: aynı UDP soketinden STUN/TURN ve hop paketleri geçer. **Ayrıştırma kuralı:**
+  - hop paketinin ilk baytı `01xxxxxx` (`0x40–0x7F`, §8.1), STUN mesajınınki `00xxxxxx` (`0x00–0x3F`)
+    + magic cookie `0x2112A442`; ikisi karışmaz.
+  - **TURN ChannelData'nın ilk baytı da `0x40–0x7F`** (kanal numarası `0x4000–0x7FFF`), yani hop
+    paketiyle çakışır. Bu yüzden ayrım içerikle değil **kaynak adresle** yapılır: yapılandırılmış
+    STUN/TURN sunucusundan gelen her paket STUN/ChannelData olarak, diğerleri hop paketi olarak
+    işlenir. Kural birim testiyle sabitlenir.
+
+### 3.2 NAT davranışı tespiti
+
+Tek IP'li sunucuda (ikinci IP alınmadı) en önemli soru "simetrik mi?" sorusudur:
+
+- hop-server'a **ikinci bir UDP portunda küçük bir STUN Binding cevaplayıcı** eklenir (öneri: `3480/udp`).
+- İstemci aynı soketten coturn `3478`'e ve hop-server `3480`'e sorar; iki dış port farklıysa
+  **port/adres bağımlı (simetrik)** eşleme. Aynıysa ve dış port = yerel port ise **port koruyan**.
+- Sonuç ağ başına (yerel IP + ağ geçidi) önbelleğe alınır; ağ değişince yeniden ölçülür.
+- Kullanım: simetrikse adım başı STUN boşuna yapılmaz, relay adayı baştan hazırlanır; port koruyansa
+  adım başı STUN atlanır (gizlilik, §5).
+
+### 3.3 Oturumda adım başı yol (asıl iş, `hop-core::session`)
+
+Bugün karşının adresi her adımda `peer_ip + port(n, karşı)` olarak hesaplanıyor; NAT arkasında yanlış.
+Yeni yapı:
+
+1. **PREPARE** (`start(n+1) − L`): yeni soket açılır; gerekirse (§3.2) STUN ile dış adresi öğrenilir.
+2. `HOP_ANNOUNCE { step, adaylar, proto, config_id }` — aday listesi artık dolu: host v4/v6, srflx,
+   (relay modunda) relay adresi. Mevcut yoldan gider; mevcut yol yoksa sinyal kanalından (§3.6).
+3. **PUNCH:** karşının adaylarına PROBE (çekirdekte zaten var: `Frame::Probe/ProbeAck`, adım
+   anahtarıyla şifreli). Doğrulanan ilk aday o adımın karşı adresi olur; 200 ms içinde daha öncelikli
+   biri doğrulanırsa o. Beklenmeyen kaynaktan gelen doğrulanmış PROBE → peer-reflexive aday.
+4. **SWITCH / geç hop / CLOSE:** mevcut make-before-break mantığı aynen.
+
+Sürücü (`hop-net::driver`) tarafında: soketler `peer_ip`'ye göre değil adayların ailesine göre açılır;
+`Output::Transmit` hedefi oturumdan gelir (zaten öyle), STUN/TURN trafiği aynı soketten geçer.
+
+LAN ve IPv6'da davranış değişmez: aday = hesaplanan port, PROBE hemen doğrulanır.
+
+### 3.4 İlk bağlantı (2.7'deki rendezvous'un genişletilmesi)
+
+`CANDS` mesajına srflx (STUN) ve gerekirse relay adayı eklenir. Öncelik: IPv6 > LAN > srflx/prflx >
+relay. Doğrudan yol `probe_timeout` içinde doğrulanmazsa relay'e düşülür (bugünkü "yol bulunamadı"
+hatası yerine).
+
+### 3.5 TURN relay ve relay'de hopping (`hop-core::turn`, sans-io)
+
+- Allocate (401 → nonce/realm → yeniden), Refresh, CreatePermission, ChannelBind, ChannelData
+  (4 baytlık başlık, düşük ek yük). Kimlik bilgisi `turn_credentials` (10 dk) süresi dolmadan
+  yenilenir.
+- **Relay'de hopping** (§10.5): her adımda yeni yerel soket + yeni allocation → relay portu da
+  adım başı değişir. Eski allocation `lifetime=0` ile bırakılır. Make-before-break sırasında aynı anda
+  2 (acil durumda 3) allocation olur; coturn `user-quota=4` yeterli, gerekirse 6'ya çıkarılır.
+- Bir taraf relay, diğeri doğrudan olabilir (relay ↔ srflx); iki taraf da relay ise relay ↔ relay
+  (coturn aynı IP'de iki relay portu arasında iletir; `denied-peer-ip` sunucunun kendi IP'sini
+  engellemiyor, bilinçli).
+- Sunucu yalnızca Noise ile şifrelenmiş hop paketlerini görür.
+
+### 3.6 Sinyal kanalının oturum boyunca açık tutulması
+
+Bugün `SignalingChannel` oturum kurulunca atılıyor. Faz 3'te oturumla birlikte yaşar:
+
+- **Acil durum (#30, §12 WAN):** doğrudan yol sessizleşince `EMERGENCY { step, level, adaylar }`
+  sinyalden gider; karşı taraf beklemeden aynı seviyeye geçer. Seviye 3 = relay.
+- `HOP_ANNOUNCE` mevcut yol yoksa sinyalden gider.
+- Oturum tamamen ölürse (uyku, ağ değişimi) **otomatik yeniden el sıkışma** (yeni IK) ve kuyruktaki
+  mesajların teslimi (2.10 altyapısı).
+- Ağ değişimi (Wi-Fi → mobil): yerel adresler değişince adaylar yeniden toplanır, sinyalden duyurulur.
+
+### 3.7 Taşıma
+
+WAN yollarında (srflx, prflx, relay) **yalnızca UDP**. AUTO, TCP'yi yalnızca iki tarafın doğrudan
+eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) aday türüne bağlanır.
+
+## 4. Sunucu tarafı değişiklikler (VDS — her biri ayrıca onaya sunulacak)
+
+- hop-server: `3480/udp` STUN Binding cevaplayıcı (+ UFW kuralı).
+- coturn: gerekirse `user-quota` 4 → 6.
+- Değişiklik yok: hop-server protokolü (sinyal blob'ları zaten opak).
+
+## 5. Güvenlik ve gizlilik
+
+- **Adım başı STUN = sunucu her adımın dış portunu görür.** Port koruyan NAT'ta atlanır; cone NAT'ta
+  gerekli (yoksa karşı taraf portu bilemez). Bu, hopping'in "port tahmin edilemez" özelliğini yol
+  dışı saldırgana karşı korur ama sunucuya karşı korumaz; tehdit modelinde sunucu zaten bağlantı
+  meta verisini görür (§3).
+- PROBE'lar adım anahtarıyla doğrulanır; yanlış adrese PROBE_ACK gitmez, amplifikasyon yok.
+- TURN relay içeriği göremez; kimlik bilgisi yalnızca arkadaşı olan hesaba ve 10 dk için verilir.
+- STUN cevapları kimliksizdir (sahte cevap → yanlış aday); yanlış aday PROBE ile doğrulanamadığı için
+  zarar yok, en fazla gecikme.
+
+## 6. Test stratejisi
+
+1. **Birim:** STUN/TURN kodlayıcıları (RFC 5769 vektörleri, bozuk girdi), fuzz hedefleri (`stun`,
+   `turn`, `hop_announce` adayları).
+2. **Deterministik NAT benzetimi (yeni, sans-io):** test içinde bellekte çalışan bir NAT modeli
+   (port koruyan / cone / simetrik × filtreleme) iki `Session` arasına konur. Her senaryo
+   milisaniyeler içinde, root gerektirmeden ve CI'da çalışır. Beklenen yol (doğrudan / prflx / relay)
+   doğrulanır. Asıl güvence bu katmanda.
+3. **Gerçek NAT matrisi (#31):** Linux network namespace + iptables/nftables (MASQUERADE, `--random`
+   ile simetrik) + `tc netem` (gecikme/kayıp). **GitHub Actions'ta** çalışır (runner'da şifresiz sudo
+   var); Kali'de çalıştırmak root gerektirir (kullanıcı kendisi `sudo` ile başlatır).
+4. **Gerçek WAN (#32):** ev Wi-Fi ↔ telefondan paylaşılan mobil veri (çoğunlukla CGNAT). Senin
+   katılımın gerekir: Mac telefona bağlanır, Kali evde kalır. Ölçülecekler: hangi yol seçildi, kurulum
+   süresi, RTT, adım geçişlerinde kayıp, relay'de bant genişliği.
+5. **Benchmark:** WAN'da doğrudan / relay RTT ve hopping sırasında kayıp; v1 ile karşılaştırma
+   (BENCHMARK.md'ye ek).
+
+## 7. İş listesi (panoya işlenecek)
+
+| # | İş | Issue | Bağımlılık | Kaba süre |
+|---|---|---|---|---|
+| 3.1 | STUN kodlayıcı (sans-io) + RFC 5769 vektörleri + hop-net istemcisi | #27 | — | 1 gün |
+| 3.2 | hop-server ikinci port STUN cevaplayıcı; NAT davranışı tespiti ve önbelleği | #27 | 3.1 | 1 gün |
+| 3.3 | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
+| 3.4 | Oturumda adım başı adaylar: dolu `HOP_ANNOUNCE`, yol başına karşı adres, PROBE doğrulama, prflx | #28 | 3.1, 3.3 | 3 gün |
+| 3.5 | İlk bağlantıda srflx adayları ve hole punching (rendezvous) | #28 | 3.2, 3.4 | 1 gün |
+| 3.6 | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
+| 3.7 | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
+| 3.8 | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
+| 3.9 | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |
+| 3.10 | Gerçek WAN testi (ev ↔ mobil) + WAN benchmark + dokümanlar | #32 | hepsi | 1 gün |
+
+**Kaba toplam:** ~15 iş günü. Takvim değil, sıralama ve büyüklük tahmini. En riskli parça 3.4
+(çekirdekte yol yönetimi); 3.3 onu güvenle değiştirebilmek için önce gelir.
+
+## 8. Riskler
+
+| Risk | Etki | Önlem |
+|---|---|---|
+| Adım başı yeni soket + STUN + PROBE, kısa `interval`'da (ör. 2 sn) yetişmeyebilir | Geç hop'lar, gecikme | `L` (hazırlık süresi) WAN'da büyütülür; NAT tipine göre STUN atlanır; WAN'da önerilen en kısa aralık ölçülüp belgelenir |
+| Relay'de adım başı allocation | coturn yükü, kota | Eski allocation hemen bırakılır; kota ölçülür; gerekirse relay modunda daha uzun aralık |
+| CGNAT'ta hole punching neredeyse hiç tutmaz | Çoğu mobil bağlantı relay'e düşer | Beklenen davranış; IPv6 varsa (çoğu mobil operatör verir) IPv6 önce denenir |
+| STUN/hop paketlerinin aynı sokette karışması | Yanlış ayrıştırma | Ayırt etme kuralı 3.1'de testle sabitlenir |
+| NAT benzetimi gerçeği tam yansıtmaz | Sahada sürpriz | netns matrisi (#31) ve gerçek WAN testi (#32) ile kapatılır |
+
+## 9. Bu fazda netleşmesi gereken kararlar (#36)
+
+Faz 2'de ertelenen kararlardan üçü Faz 3'ü doğrudan etkiliyor. Öneriler:
+
+| Karar | Öneri | Neden |
+|---|---|---|
+| **K1** TCP kalsın mı? | **Kalsın, yalnızca doğrudan yolda** (LAN, global IPv6). WAN/relay'de UDP. | NAT'ta TCP delme güvenilir değil; doğrudan yolda TCP, UDP'nin engellendiği ağlarda işe yarıyor |
+| **K2** QUIC? | **Hayır** | Noise + ARQ zaten şifreli ve güvenilir; QUIC ikinci bir şifreleme katmanı ve büyük bağımlılık getirir, hopping ile uyumu zor |
+| **K3** Adım başı STUN | **NAT tipine göre**: port koruyanda atla, cone'da yap, simetrikte yapma (relay/prflx) | Hem gizlilik hem gereksiz trafik; tespit (3.2) bunu mümkün kılıyor |
+
+K4 (kapalı sunucu), K5 (kendinden imzalı sertifika + sabitleme) ve K6 (repo özel) Faz 3'ü etkilemiyor;
+bugünkü hâlleriyle kalabilir.
