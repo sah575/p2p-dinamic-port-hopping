@@ -131,6 +131,10 @@ hatası yerine).
   engellemiyor, bilinçli).
 - Sunucu yalnızca Noise ile şifrelenmiş hop paketlerini görür.
 
+**Yapıldı (3.6):** `hop_core::turn::TurnClient` (sans-io): allocate (401 → REALM/NONCE → uzun süreli kimlikle), 438'de yeni nonce, izin, kanal, ChannelData ↔ Send/Data göstergesi, allocation/izin/kanal yenileme zamanlayıcıları, katlanan yeniden gönderim (4 deneme), release; cevapların `MESSAGE-INTEGRITY`'si doğrulanır. `hop_net::turn::TurnSocket` (tanılama/test yardımcısı). 9 birim testi (coturn benzeri sahte sunucu: tam akış, 403 izin, eski nonce, yanlış şifre, sessiz sunucu, yenilemeler, bozulmuş cevap, çerçeveleme) + `turn` fuzz hedefi (1 dk, 9,3 milyon girdi).
+**Gerçek coturn (VDS), telefon hotspot'undan:** 3/3 — relay adresi 120–270 ms, kanal bağlandı, relay üzerinden iki yönde paket (toplam 0,4–0,65 sn).
+**Ölçümden çıkan:** mobil CGNAT **cone eşleme + port kısıtlı filtreleme** yapıyor (yalnızca konuşulan IP:port'tan gelen geçiyor). Benzetimdeki "port kısıtlı cone" modeli gerçekle uyumlu; bu NAT ile simetrik bir karşı arasında relay gerekir.
+
 ### 3.6 Sinyal kanalının oturum boyunca açık tutulması
 
 Bugün `SignalingChannel` oturum kurulunca atılıyor. Faz 3'te oturumla birlikte yaşar:
@@ -201,7 +205,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.3 ✅ | Bellekte NAT benzetimi (test altyapısı) | #49 | — | 1 gün |
 | 3.4 ✅ | Oturumda adım başı adaylar (`CANDIDATES`), yol başına karşı adres, PROBE doğrulama, prflx; sürücüde adım başı STUN | #28 | 3.1, 3.3 | 3 gün |
 | 3.5 ✅ | İlk bağlantıda srflx adayları ve hole punching (rendezvous), sinyal bağı | #28 | 3.2, 3.4 | 1 gün |
-| 3.6 | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
+| 3.6 ✅ | TURN istemcisi (sans-io): allocate/refresh/permission/channel | #29 | 3.1 | 2 gün |
 | 3.7 | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
 | 3.8 | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
 | 3.9 | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |

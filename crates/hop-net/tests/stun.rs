@@ -202,3 +202,58 @@ async fn live_nat() {
         r.behavior.describe()
     );
 }
+
+/// Gerçek coturn'e karşı TURN (elle):
+/// `HOP_TURN=IP:3478 HOP_TURN_USER=… HOP_TURN_PASS=… HOP_STUN=IP:3478 cargo test -p hop-net --test stun live_turn -- --ignored --nocapture`
+/// İkinci bir yerel soket "karşı taraf" olur: relay üzerinden iki yönde paket geçer.
+#[tokio::test]
+#[ignore]
+async fn live_turn() {
+    use hop_net::turn::TurnSocket;
+    let server: SocketAddr = std::env::var("HOP_TURN")
+        .expect("HOP_TURN")
+        .parse()
+        .unwrap();
+    let user = std::env::var("HOP_TURN_USER").expect("HOP_TURN_USER");
+    let pass = std::env::var("HOP_TURN_PASS").expect("HOP_TURN_PASS");
+    let stun: SocketAddr = std::env::var("HOP_STUN")
+        .expect("HOP_STUN")
+        .parse()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let (mut turn, relayed) = TurnSocket::allocate(server, &user, &pass, Duration::from_secs(5))
+        .await
+        .unwrap();
+    println!("relay adresi {relayed} ({:?})", t0.elapsed());
+
+    // Karşı taraf: ayrı soket, dış adresi STUN ile.
+    let peer_sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let peer = binding(&peer_sock, stun, Duration::from_secs(3))
+        .await
+        .unwrap();
+    turn.bind(peer, Duration::from_secs(5)).await.unwrap();
+    println!("kanal bağlandı → karşı {peer}");
+
+    // Karşı önce relay adresine gönderir: kendi NAT'ı o adresten geleni kabul etsin
+    // (mobil CGNAT port kısıtlı filtreleme yapıyor; gerçekte iki taraf da gönderir).
+    peer_sock.send_to(b"ac", relayed).await.unwrap();
+    let (_, opened) = turn.recv(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(opened, b"ac");
+    // Biz → relay → karşı.
+    turn.send_to(peer, b"relay uzerinden merhaba")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1500];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(3), peer_sock.recv_from(&mut buf))
+        .await
+        .expect("karşıya ulaşmadı")
+        .unwrap();
+    assert_eq!(&buf[..n], b"relay uzerinden merhaba");
+    assert_eq!(from, relayed, "karşı, paketi relay adresinden görür");
+    // Karşı → relay → biz.
+    peer_sock.send_to(b"cevap", relayed).await.unwrap();
+    let (got_from, data) = turn.recv(Duration::from_secs(3)).await.unwrap();
+    assert_eq!((got_from, data.as_slice()), (peer, &b"cevap"[..]));
+    println!("iki yön tamam ({:?})", t0.elapsed());
+    turn.release().await.unwrap();
+}

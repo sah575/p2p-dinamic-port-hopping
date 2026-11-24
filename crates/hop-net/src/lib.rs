@@ -14,6 +14,7 @@ pub mod punch;
 pub mod rendezvous;
 pub mod signaling;
 pub mod stun;
+pub mod turn;
 
 use std::time::{Duration, Instant};
 
