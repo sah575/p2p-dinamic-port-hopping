@@ -11,7 +11,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | Faz | Kapsam | Durum |
 |---|---|---|
 | **Faz 1** — Çekirdek ve LAN | Kriptografi, paket formatı, güvenilir kanal, LAN'da CLI | ✅ Tamamlandı: tüm görevler iki gerçek makinede doğrulandı |
-| **Faz 2** — Sunucu | Rendezvous + coturn, QR eşleştirme | 🟡 Sürüyor (2.1–2.9, 2.11, 2.12 bitti; 2.10 kaldı) |
+| **Faz 2** — Sunucu | Rendezvous + coturn, arkadaşlık, sunucu üzerinden oturum, çevrimdışı kuyruk | ✅ Tamamlandı (2.1–2.12); QR eşleştirme (#26) Faz 4'e taşındı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ⚪ Başlamadı |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ⚪ Başlamadı |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
@@ -55,6 +55,7 @@ _(şu an yok)_
 Faz 1 tamamlandı. Şu an: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLAN.md](FAZ2-PLAN.md).
 
 - ✅ **2.2 (#40)** hop-server iskeleti: TLS 1.3 (kendinden imzalı sertifika, istemcide parmak izi sabitleme), WebSocket `/v1`, Ed25519 meydan okumalı kimlik doğrulama (imza sunucu parmak izine bağlı), SQLite (WAL, şema sürümü), tek kullanımlık süreli davet kodları, oran sınırı ve zaman aşımları. Yeni `hop-proto` crate'i (ortak mesajlar, TLS, istemci bağlantısı). 7 uçtan uca test; Linux'ta sunucu ↔ Mac bağlantısı denendi.
+- ✅ **2.10 (#37)** Çevrimdışı kuyruk: kimlikli uygulama mesajları ve makbuzlar, ⏳ ✓ ✓✓, kişi başına giden/gelen kutusu (0600), tekrar gönderimde çift kayıt yok, `hop send` / `outbox` / `inbox`, `hop online` sürekli çalışır ve çevrimiçi olan arkadaşa kuyruğu kendiliğinden teslim eder. Mac ↔ Kali VDS üzerinden doğrulandı.
 - ✅ **2.12 (#48)** hop-server VDS'de systemd servisi (443, kapalı kayıt, TURN), CI'da Linux ikilisi, günlük yedek, tekrar çalıştırılabilir kurulum. Mac'ten tam akış ve TURN zinciri doğrulandı; 3 hata bulunup düzeltildi. Mac ↔ Kali VDS üzerinden: IPv6 (RTT 6 ms) ve LAN (RTT 14 ms) yolları.
 - ✅ **2.11 (#25)** coturn VDS'de: REST kimlik bilgileri, relay 49160–49200/udp, özel ağlara relay yasağı, kotalar, UFW. Dışarıdan STUN/TURN doğrulaması; ilk ayardaki IPv6 red kuralının tüm IPv4'ü engellediği bulunup düzeltildi.
 - ✅ **2.9 (#47)** Sunucu CLI'si: `hop server set/show`, `register`, `find`, `request`, `requests`, `accept`, `reject`, `friends`, `online`, `connect <ad>` (sunucu üzerinden). Gerçek `hop` ikilisiyle 2 uçtan uca test; Mac ↔ Kali'de tam akış, IPv6 üzerinden sohbet.
@@ -72,10 +73,10 @@ Faz 1 tamamlandı. Şu an: **Faz 2 — Sunucu** — ayrıntılı plan: [FAZ2-PLA
 ### Faz 2 — Sunucu
 | # | Görev | Spec |
 |---|---|---|
-| 24 | Rendezvous sunucusu (axum + WSS, kimlik doğrulama, blob iletimi, oran sınırı) | §6.1 |
-| 25 | coturn kurulumu (docker-compose, TURN REST kimlik bilgileri, TLS) | §5, §6.1 |
-| 26 | QR kod ile eşleştirme | §4.2 |
-| 37 | Çevrimdışı mesaj kuyruğu (gönderende) ve teslim durumları ⏳ ✓ ✓✓ — içerik sunucuya uğramaz | §9 |
+| 24 | ✅ Rendezvous sunucusu (2.2–2.5'te yapıldı) | §6.1 |
+| 25 | ✅ coturn kurulumu (2.11; systemd, TLS'siz) | §5, §6.1 |
+| 26 | QR kod ile eşleştirme → Faz 4 (arayüz) | §4.2 |
+| 37 | ✅ Çevrimdışı mesaj kuyruğu ve teslim durumları (2.10) | §9 |
 
 ### Faz 3 — WAN
 | # | Görev | Spec |

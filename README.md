@@ -111,6 +111,9 @@ hop verify bob                # numarayı telefonda/yüz yüze karşılaştır
 hop friends                   # ● çevrimiçi / ○ çevrimdışı
 hop online                    # (bob) bekler, arkadaşlardan gelen bağlantıyı kabul eder
 hop connect bob               # (alice) sunucu üzerinden doğrudan şifreli oturum
+hop send bob "akşam görüşürüz" # bob çevrimdışıysa ⏳ kuyruğa; çevrimiçi olunca teslim
+hop outbox                    # ⏳ kuyrukta · ✓ gönderildi · ✓✓ karşıya ulaştı
+hop inbox                     # gelen mesajlar
 ```
 
 Şu an doğrudan yollar kullanılır (aynı LAN ya da IPv6). İki taraf da IPv4 NAT arkasındaysa ve IPv6 yoksa bağlantı kurulamaz; hole punching ve TURN Faz 3'te.

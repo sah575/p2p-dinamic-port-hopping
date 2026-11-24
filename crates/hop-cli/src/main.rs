@@ -18,6 +18,7 @@
 //! hop connect <ad>                          # sunucu üzerinden bağlan
 //! ```
 
+mod messages;
 mod remote;
 mod store;
 
@@ -39,7 +40,9 @@ use hop_net::MonoClock;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 
+use crate::messages::{now_ms, Mailbox};
 use crate::store::{decode_public, encode_public, KeyStore, Source, Store};
+use hop_core::app::{AppMsg, MsgId};
 
 #[derive(Parser)]
 #[command(
@@ -154,10 +157,26 @@ enum Cmd {
         #[arg(long)]
         show_password: bool,
     },
-    /// Sunucuya bağlı bekler; arkadaşlardan gelen bağlantıyı kabul eder
+    /// Sunucuya bağlı kalır: arkadaşlardan gelen bağlantıları kabul eder, çevrimiçi olan
+    /// arkadaşlara kuyruktaki mesajları teslim eder
     Online {
         #[command(flatten)]
         session: SessionArgs,
+    },
+    /// Mesaj gönderir: karşı taraf çevrimiçiyse hemen, değilse kuyruğa (⏳) alır
+    Send {
+        /// Kişi adı
+        name: String,
+        /// Mesaj
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Giden mesajlar ve durumları: ⏳ kuyrukta, ✓ gönderildi, ✓✓ teslim edildi
+    Outbox,
+    /// Gelen mesajlar
+    Inbox {
+        /// Yalnızca bu kişiden
+        name: Option<String>,
     },
 }
 
@@ -201,7 +220,7 @@ impl From<KeyStoreTarget> for KeyStore {
 }
 
 #[derive(clap::Args, Clone, Copy)]
-struct SessionArgs {
+pub(crate) struct SessionArgs {
     /// Port değiştirme aralığı (saniye)
     #[arg(long, default_value_t = 10)]
     interval: u32,
@@ -220,8 +239,18 @@ enum ModeArg {
     Tcp,
 }
 
+impl Default for SessionArgs {
+    fn default() -> Self {
+        Self {
+            interval: 10,
+            mode: ModeArg::Auto,
+            rekey_interval: 1800,
+        }
+    }
+}
+
 impl SessionArgs {
-    fn hello(self) -> Result<LocalHello> {
+    pub(crate) fn hello(self) -> Result<LocalHello> {
         let mode = match self.mode {
             ModeArg::Auto => Mode::Auto,
             ModeArg::Udp => Mode::Udp,
@@ -387,7 +416,16 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
             let clock = MonoClock::new();
             let c = remote::dial(&store, &contact, session.hello()?, &clock).await?;
-            run_chat(c, contact.name, clock, session).await?;
+            let mailbox = Mailbox::new(store.dir());
+            run_chat(
+                c,
+                contact.name,
+                clock,
+                session,
+                &mailbox,
+                ChatMode::Interactive { close_on_eof: true },
+            )
+            .await?;
         }
         Cmd::Server { cmd } => match cmd {
             ServerCmd::Set { addr, pin } => {
@@ -413,11 +451,10 @@ async fn main() -> Result<()> {
         Cmd::Reject { who } => remote::respond(&store, &who, false).await?,
         Cmd::Friends => remote::friends(&store).await?,
         Cmd::Turn { show_password } => remote::turn(&store, show_password).await?,
-        Cmd::Online { session } => {
-            let clock = MonoClock::new();
-            let (c, name) = remote::online(&store, session.hello()?, &clock).await?;
-            run_chat(c, name, clock, session).await?;
-        }
+        Cmd::Online { session } => remote::online(&store, session).await?,
+        Cmd::Send { name, text } => remote::send(&store, &name, &text.join(" ")).await?,
+        Cmd::Outbox => print_outbox(&store)?,
+        Cmd::Inbox { name } => print_inbox(&store, name.as_deref())?,
     }
     Ok(())
 }
@@ -621,7 +658,17 @@ async fn listen(store: &Store, bind: SocketAddr, args: SessionArgs) -> Result<()
                     .find(|k| k.identity == c.established.remote)
                     .map(|k| k.name.clone())
                     .unwrap_or_default();
-                return run_chat(c, name, clock, args).await;
+                let mailbox = Mailbox::new(store.dir());
+                return run_chat(
+                    c,
+                    name,
+                    clock,
+                    args,
+                    &mailbox,
+                    ChatMode::Interactive { close_on_eof: true },
+                )
+                .await
+                .map(|_| ());
             }
             Err(LanError::UnknownPeer(id)) => {
                 tracing::warn!("tanınmayan cihaz reddedildi: {id}");
@@ -644,29 +691,54 @@ async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Re
     let c = lan::connect(addr, &identity, &contact.identity, args.hello()?, &clock)
         .await
         .with_context(|| format!("{addr} ile el sıkışma başarısız"))?;
-    run_chat(c, contact.name, clock, args).await
+    let mailbox = Mailbox::new(store.dir());
+    run_chat(
+        c,
+        contact.name,
+        clock,
+        args,
+        &mailbox,
+        ChatMode::Interactive { close_on_eof: true },
+    )
+    .await
+    .map(|_| ())
 }
 
-async fn run_chat(
+/// Oturumun nasıl yürütüleceği.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatMode {
+    /// Klavyeden sohbet. `close_on_eof`: stdin kapanınca oturumu kapat (`hop online`'da
+    /// stdin olmadan da çalışabilmek için `false`).
+    Interactive { close_on_eof: bool },
+    /// Yalnızca bekleyen mesajları teslim et; makbuzlar gelince kapat.
+    Deliver,
+}
+
+pub(crate) async fn run_chat(
     c: lan::Connected,
     peer_name: String,
     clock: MonoClock,
     args: SessionArgs,
+    mailbox: &Mailbox,
+    mode: ChatMode,
 ) -> Result<()> {
     let e = c.established;
     if e.params.mode == Mode::Tcp && !e.remote_caps.tcp_direct {
         bail!("TCP modu seçildi ama karşı taraf doğrudan TCP desteklemiyor");
     }
-    let mode = match e.params.mode {
+    let transport = match e.params.mode {
         Mode::Auto => "AUTO",
         Mode::Udp => "UDP",
         Mode::Tcp => "TCP",
     };
-    println!(
-        "Bağlandı: {peer_name} ({}) · {mode} · her {} sn'de port değişir · /help",
-        e.remote_peer_id.grouped(),
-        e.params.interval_ms / 1000
-    );
+    if let ChatMode::Interactive { .. } = mode {
+        println!(
+            "Bağlandı: {peer_name} ({}) · {transport} · her {} sn'de port değişir · /help",
+            e.remote_peer_id.grouped(),
+            e.params.interval_ms / 1000
+        );
+    }
+    let peer_id = e.remote_peer_id.to_string();
     let mut session = Session::new(
         &e.secret,
         e.local_index,
@@ -675,11 +747,10 @@ async fn run_chat(
         c.epoch_ms,
         clock.now_ms(),
     );
-    // Bu istemci LAN modunda her zaman doğrudan TCP'yi destekler (caps.tcp_direct).
     session.set_tcp_allowed(e.remote_caps.tcp_direct);
     session.set_rekey_interval(args.rekey_interval.saturating_mul(1000));
     let mut handle = driver::spawn(session, c.peer_ip, clock);
-    chat_loop(&mut handle, &peer_name).await
+    chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode).await
 }
 
 fn print_help() {
@@ -744,11 +815,57 @@ fn reject_text(r: RejectReason) -> &'static str {
     }
 }
 
-async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
+/// Teslim kipinde makbuzlar en fazla bu kadar beklenir.
+const DELIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn chat_loop(
+    h: &mut SessionHandle,
+    peer: &str,
+    peer_id: &str,
+    mailbox: &Mailbox,
+    mode: ChatMode,
+) -> Result<()> {
+    // Oturum başında bu kişi için bekleyen (makbuzu gelmemiş) mesajları gönder.
+    let pending = mailbox.undelivered(peer_id)?;
+    let mut awaiting: std::collections::HashSet<MsgId> = std::collections::HashSet::new();
+    for m in &pending {
+        let msg = AppMsg::Text {
+            id: m.id,
+            sent_at_ms: m.created_ms,
+            text: m.text.clone(),
+        };
+        h.commands.send(Command::Send(msg.encode())).await.ok();
+        awaiting.insert(m.id);
+    }
+    mailbox.mark_sent(peer_id, &pending.iter().map(|m| m.id).collect::<Vec<_>>())?;
+    if !pending.is_empty() {
+        println!(
+            "✓ {peer}: bekleyen {} mesaj gönderildi, makbuz bekleniyor",
+            pending.len()
+        );
+    }
+    let interactive = matches!(mode, ChatMode::Interactive { .. });
+    let close_on_eof = matches!(mode, ChatMode::Interactive { close_on_eof: true });
+    let deliver_deadline = tokio::time::Instant::now() + DELIVER_TIMEOUT;
+    // Teslim kipinde kendi makbuzlarımız bitince karşının da kuyruğunu göndermesi için kısa
+    // bir süre daha açık kalınır (karşı taraf da oturum başında kendi bekleyenlerini yollar).
+    let grace = std::time::Duration::from_millis(1500);
+    let mut close_at = (mode == ChatMode::Deliver && awaiting.is_empty())
+        .then(|| tokio::time::Instant::now() + grace);
+
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdin_open = true;
+    let mut stdin_open = interactive;
     loop {
         tokio::select! {
+            _ = async { tokio::time::sleep_until(close_at.expect("koşul")).await }, if close_at.is_some() => {
+                close_at = None;
+                h.commands.send(Command::Close).await.ok();
+            }
+            _ = tokio::time::sleep_until(deliver_deadline), if mode == ChatMode::Deliver && !awaiting.is_empty() => {
+                println!("… {peer}: {} mesajın makbuzu gelmedi; sonraki bağlantıda yeniden gönderilecek", awaiting.len());
+                awaiting.clear();
+                h.commands.send(Command::Close).await.ok();
+            }
             line = lines.next_line(), if stdin_open => match line? {
                 Some(l) => {
                     let l = l.trim();
@@ -816,16 +933,52 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                                 }
                             }
                         }
-                        text => { h.commands.send(Command::Send(text.as_bytes().to_vec())).await.ok(); }
+                        text => {
+                            // Makbuz gelene kadar giden kutusunda ✓ olarak kalır.
+                            let id = mailbox.record_sent(peer_id, text)?;
+                            let msg = AppMsg::Text { id, sent_at_ms: now_ms(), text: text.to_string() };
+                            h.commands.send(Command::Send(msg.encode())).await.ok();
+                        }
                     }
                 }
                 None => {
                     stdin_open = false;
-                    h.commands.send(Command::Close).await.ok();
+                    if close_on_eof {
+                        h.commands.send(Command::Close).await.ok();
+                    }
                 }
             },
             ev = h.events.recv() => match ev {
-                Some(Event::Message(m)) => println!("[{peer}] {}", String::from_utf8_lossy(&m)),
+                Some(Event::Message(m)) => match AppMsg::decode(&m) {
+                    Ok(AppMsg::Text { id, sent_at_ms, text }) => {
+                        let new = mailbox.receive(peer_id, &id, sent_at_ms, &text)?;
+                        h.commands.send(Command::Send(AppMsg::Receipt { id }.encode())).await.ok();
+                        if let Some(t) = close_at.as_mut() {
+                            *t = tokio::time::Instant::now() + grace;
+                        }
+                        if new {
+                            let age_s = now_ms().saturating_sub(sent_at_ms) / 1000;
+                            if age_s >= 60 {
+                                println!("[{peer}] {text}  ({} önce yazıldı)", ago(age_s));
+                            } else {
+                                println!("[{peer}] {text}");
+                            }
+                        }
+                    }
+                    Ok(AppMsg::Receipt { id }) => {
+                        let item = mailbox.mark_delivered(peer_id, &id)?;
+                        if awaiting.remove(&id) {
+                            if let Some(item) = item {
+                                println!("✓✓ {peer} aldı: {}", snippet(&item.text));
+                            }
+                            if mode == ChatMode::Deliver && awaiting.is_empty() {
+                                close_at = Some(tokio::time::Instant::now() + grace);
+                            }
+                        }
+                    }
+                    Ok(AppMsg::Legacy(t)) => println!("[{peer}] {t}"),
+                    Err(e) => tracing::warn!("{peer}: çözülemeyen uygulama mesajı ({e})"),
+                },
                 Some(Event::StepStarted { step, transport, local_port, peer_port }) => tracing::info!(
                     "↻ adım {step} · {transport:?} · yerel port {} · karşı port {peer_port}",
                     local_port.map_or("—".into(), |p| p.to_string())
@@ -854,7 +1007,9 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
                         CloseReason::ProtocolError => "karşı taraf protokol hatası yaptı",
                         CloseReason::Expired => "oturum süresi doldu",
                     };
-                    println!("Bağlantı bitti: {why}");
+                    if interactive {
+                        println!("Bağlantı bitti: {why}");
+                    }
                     return Ok(());
                 }
                 None => return Ok(()),
@@ -864,6 +1019,96 @@ async fn chat_loop(h: &mut SessionHandle, peer: &str) -> Result<()> {
             }
         }
     }
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} dk", s / 60),
+        s if s < 86_400 => format!("{} sa", s / 3600),
+        s => format!("{} gün", s / 86_400),
+    }
+}
+
+fn snippet(t: &str) -> String {
+    let mut s: String = t.chars().take(40).collect();
+    if t.chars().count() > 40 {
+        s.push('…');
+    }
+    s
+}
+
+fn print_outbox(store: &Store) -> Result<()> {
+    let mailbox = Mailbox::new(store.dir());
+    let contacts = store.load_contacts()?;
+    let mut any = false;
+    for peer in mailbox.outbox_peers()? {
+        let items = mailbox.outbox(&peer)?;
+        if items.is_empty() {
+            continue;
+        }
+        any = true;
+        let name = contacts
+            .iter()
+            .find(|c| c.peer_id().to_string() == peer)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| peer.clone());
+        println!("→ {name}");
+        let now = now_ms();
+        for i in items {
+            println!(
+                "  {:<3} {}  ({} önce)",
+                i.status.mark(),
+                snippet(&i.text),
+                ago(now.saturating_sub(i.created_ms) / 1000)
+            );
+        }
+    }
+    if !any {
+        println!("Giden kutusu boş.");
+    } else {
+        println!();
+        println!("⏳ kuyrukta · ✓ gönderildi, makbuz bekleniyor · ✓✓ karşıya ulaştı");
+    }
+    Ok(())
+}
+
+fn print_inbox(store: &Store, only: Option<&str>) -> Result<()> {
+    let mailbox = Mailbox::new(store.dir());
+    let contacts = store.load_contacts()?;
+    let only_peer = match only {
+        Some(n) => Some(
+            store
+                .contact(n)?
+                .with_context(|| format!("'{n}' adında kişi yok"))?
+                .peer_id()
+                .to_string(),
+        ),
+        None => None,
+    };
+    let mut any = false;
+    for peer in mailbox.inbox_peers()? {
+        if only_peer.as_ref().is_some_and(|p| p != &peer) {
+            continue;
+        }
+        let name = contacts
+            .iter()
+            .find(|c| c.peer_id().to_string() == peer)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| peer.clone());
+        let now = now_ms();
+        for i in mailbox.inbox(&peer)? {
+            any = true;
+            println!(
+                "[{name}] {}  ({} önce)",
+                i.text,
+                ago(now.saturating_sub(i.sent_ms) / 1000)
+            );
+        }
+    }
+    if !any {
+        println!("Gelen mesaj yok.");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -182,7 +182,16 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 - Kabul eden taraf: sunucunun bildirdiği gönderen el sıkışmadaki kimlikle aynı olmalı ve kimlik yerel kişi listesinde olmalı.
 - Gerçek deneme (Mac ↔ Kali, sunucu Kali'de): oturum 61 ms'de kuruldu, global IPv6 yolu seçildi, port değişimleri boyunca mesaj RTT 7–10 ms.
 
-**Çevrimdışı (#37):** B çevrimdışıysa mesaj A'da ⏳ olarak bekler. B çevrimiçi olunca (`presence`) A otomatik bağlanıp teslim eder (✓✓).
+**Çevrimdışı (#37, 2.10'da uygulandı):** B çevrimdışıysa mesaj A'da ⏳ olarak bekler. B çevrimiçi olunca (`presence`) A otomatik bağlanıp teslim eder (✓✓). İçerik sunucuya **hiç** uğramaz.
+
+- **Uygulama mesajı** (`hop_core::app`, oturumun güvenilir kanalında): `TEXT = 0xA1 ‖ 1 ‖ id[16] ‖ sent_at_ms u64 ‖ metin`, `RECEIPT = 0xA1 ‖ 2 ‖ id[16]`. `0xA1` ile başlamayan veri eski sürümün düz metni sayılır (geçerli UTF-8 `0xA1` ile başlayamaz).
+- **Durumlar:** ⏳ kuyrukta (karşı erişilemedi) → ✓ oturumda gönderildi → ✓✓ karşının uygulaması kaydedip makbuz döndü. (FCM ile "karşıya bildirim gitti" ara durumu Faz 5'te.) "Okundu" yok.
+- **Giden/gelen kutusu:** `~/.hop/outbox/<PeerId>`, `~/.hop/inbox/<PeerId>`; 0600, klasörler 0700, atomik yazma. Makbuzu gelmeyen her mesaj (canlı sohbettekiler dahil) sonraki oturumda yeniden gönderilir; alıcı kimliğe bakıp çift kaydetmez. Teslim edilmiş giden mesajlar 7 gün sonra silinir.
+- **Her oturumun başında** iki taraf da o kişi için bekleyenlerini gönderir; tek oturum iki yönü de boşaltır.
+- **Kim bağlanır:** `hop online` bir arkadaşın çevrimiçi olduğunu görünce, ona bekleyen mesaj varsa bağlanır. Karşılıklı bekleyen mesajda kilitlenmemek için `peer_id`'si küçük olan hemen, büyük olan 3 sn sonra bağlanır; bağlanırken aynı kişiden istek gelirse büyük olan kendi denemesini bırakıp gelen isteği kabul eder.
+- **Teslim kipi:** bekleyenleri gönder, makbuzları bekle (en fazla 20 sn; gelmezse ✓ kalır, sonra yeniden), karşının bekleyenleri için 1,5 sn daha açık kal, kapat.
+- **Kapsam dışı:** iki taraf hiç aynı anda çevrimiçi olamazsa sunucuda şifreli bekletme (prekey/X3DH gerektirir), birden fazla `hop` sürecinin aynı kutuya eşzamanlı yazması (dosya kilidi yok; son yazan kazanır).
+- **Gerçek deneme (VDS üzerinden):** Kali kapalıyken Mac'te 2 mesaj ⏳; Mac `hop online`; Kali `hop online` olunca Mac kuyruğu kendiliğinden teslim etti, ikisi ✓✓; Kali'den Mac'e `hop send` hemen ✓✓.
 
 ## 8. İstemci değişiklikleri (`hop`)
 
@@ -195,7 +204,9 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | `hop friends` | Arkadaşlar + çevrimiçi durumu; kabul edilmiş arkadaşları kişi listesine eşitler (2.9 ✅) |
 | `hop verify <ad>` | Güvenlik numarasını göster, doğrulandı işaretle (2.8 ✅) |
 | `hop remove <ad>` | Kişiyi sil (anahtarı değişen kişiyi yeniden eklemek için) (2.8 ✅) |
-| `hop online` | Sunucuya bağlı bekle; kişi listesindeki arkadaşlardan gelen bağlantıyı kabul et; istek/varlık bildirimlerini göster (2.9 ✅; kuyruk teslimi 2.10) |
+| `hop online` | Sunucuya bağlı kal; arkadaşlardan gelen bağlantıları kabul et (oturum bitince beklemeye devam), çevrimiçi olan arkadaşlara kuyruğu teslim et; istek/varlık bildirimleri (2.9, 2.10 ✅) |
+| `hop send <ad> <metin>` | Karşı çevrimiçiyse hemen teslim (✓✓), değilse ⏳ kuyruğa (2.10 ✅) |
+| `hop outbox` / `hop inbox [ad]` | Giden mesajlar ve durumları / gelen mesajlar (2.10 ✅) |
 | `hop connect <ad>` | Adres verilmezse sunucu üzerinden bağlan (arkadaş ve çevrimiçi olmalı) (2.9 ✅) |
 
 `HOP_CANDIDATES=ip,ip` ortam değişkeni aday adresleri elle verir (birden fazla ağ arayüzü, test).
@@ -289,7 +300,7 @@ WebSocket yolu `/v1`, mesaj boyu en fazla 8 KiB, ikili çerçeve kabul edilmez. 
 | 2.7 ✅ | Sunucu üzerinden oturum kurma: IK, START, aday değişimi (LAN + IPv6), PROBE | 2.5, 2.6 | 2 gün |
 | 2.8 ✅ | Anahtar güveni: sabitleme, değişim uyarısı, güvenlik numarası, `hop verify` | 2.4 | 1 gün |
 | 2.9 ✅ | CLI komutları (`server`, `register`, `find`, `request(s)`, `accept`, `friends`, `online`, `connect <nick>`) | 2.6–2.8 | 1,5 gün |
-| 2.10 | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
+| 2.10 ✅ | Çevrimdışı kuyruk ve teslim durumları (#37) | 2.9 | 1,5 gün |
 | 2.11 ✅ | coturn kurulumu ve doğrulaması (#25) | 2.1 | 0,5 gün |
 | 2.12 ✅ | Dağıtım (systemd), yedekleme, gerçek uçtan uca test | hepsi | 1 gün |
 | — | QR ile eşleştirme (#26) | Arayüze (Faz 4) taşınır | — |

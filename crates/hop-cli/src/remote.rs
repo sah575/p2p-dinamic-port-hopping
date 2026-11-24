@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use hop_core::identity::{safety_number, Identity, PublicIdentity};
 use hop_net::lan::Connected;
-use hop_net::rendezvous::{Rendezvous, WanError, WanOptions};
+use hop_net::rendezvous::{Incoming, Rendezvous, WanError, WanOptions};
 use hop_net::signaling::{
     verify_peer, Event as SigEvent, RequestResult, SignalClient, SignalConfig, StopReason,
 };
@@ -19,6 +19,7 @@ use hop_net::MonoClock;
 use hop_proto::msg::{ErrorCode, PeerInfo};
 use tokio::sync::mpsc;
 
+use crate::messages::Mailbox;
 use crate::store::{Contact, Store, Trust};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -348,6 +349,7 @@ fn spawn_pump(
     rv: Rendezvous,
     mut events: mpsc::UnboundedReceiver<SigEvent>,
     stop: mpsc::UnboundedSender<StopReason>,
+    came_online: Option<mpsc::UnboundedSender<String>>,
 ) {
     tokio::spawn(async move {
         while let Some(e) = events.recv().await {
@@ -369,6 +371,11 @@ fn spawn_pump(
                     Err(e) => println!("⚠ {e}"),
                 },
                 SigEvent::Presence { peer_id, online } => {
+                    if online {
+                        if let Some(tx) = &came_online {
+                            let _ = tx.send(peer_id.clone());
+                        }
+                    }
                     let name = store
                         .load_contacts()
                         .ok()
@@ -430,34 +437,97 @@ fn stop_text(r: &StopReason) -> String {
     }
 }
 
-/// Çevrimiçi bekler; kişi listesindeki arkadaşlardan gelen bağlantıyı kabul eder.
-/// İlk kurulan oturumu döner (kişi adıyla).
-pub async fn online(
-    store: &Store,
+/// `peer_id`'si büyük olan taraf, aynı anda karşılıklı bağlanma denemesinde geri çekilir;
+/// teslim için bağlanmadan önce de bu kadar bekler (karşıdan bağlantı gelirse onu kullanır).
+const YIELD_DELAY: Duration = Duration::from_secs(3);
+
+/// Bir arkadaşla oturum kurar. Bağlanırken aynı kişiden bağlantı isteği gelirse
+/// `peer_id`'si büyük olan taraf kendi denemesini bırakıp gelen isteği kabul eder; böylece
+/// iki taraf aynı anda bağlanmaya çalışınca kilitlenmez.
+async fn establish(
+    rv: &Rendezvous,
+    incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+    me: &str,
+    contact: &Contact,
     hello: hop_core::handshake::LocalHello,
     clock: &MonoClock,
-) -> Result<(Connected, String)> {
+) -> Result<Connected> {
+    let peer = contact.peer_id().to_string();
+    let yield_to_peer = me > peer.as_str();
+    let connect = rv.connect(&contact.identity, hello, clock);
+    tokio::pin!(connect);
+    loop {
+        tokio::select! {
+            r = &mut connect => {
+                return r.with_context(|| format!("{} ile oturum kurulamadı", contact.name));
+            }
+            inc = incoming.recv(), if yield_to_peer => {
+                let Some(inc) = inc else { continue };
+                if inc.from != peer {
+                    // Başka biri: bu oturum kurulurken beklemesi gerekmez, reddet.
+                    rv.reject(inc, "meşgul").await;
+                    continue;
+                }
+                let known = [contact.identity.clone()];
+                return rv
+                    .accept(inc, &known, hello, clock)
+                    .await
+                    .with_context(|| format!("{} ile oturum kurulamadı", contact.name));
+            }
+        }
+    }
+}
+
+fn contact_by_peer(store: &Store, peer_id: &str) -> Result<Option<Contact>> {
+    Ok(store
+        .load_contacts()?
+        .into_iter()
+        .find(|c| c.peer_id().to_string() == peer_id))
+}
+
+/// Sunucuya bağlı kalır: arkadaşlardan gelen bağlantıları kabul eder (sohbet), çevrimiçi
+/// olan arkadaşlara kuyruktaki mesajları teslim eder. Bir oturum bitince beklemeye devam eder.
+pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
+    let clock = MonoClock::new();
+    let hello = wan_hello(args.hello()?);
+    let mailbox = Mailbox::new(store.dir());
     let r = connect(store).await?;
+    let me = r.identity.peer_id().to_string();
     // Arkadaş listesini eşitle (kabul edilmiş ama henüz sabitlenmemiş olanlar).
-    for f in r.sig.friends().await? {
+    let friends = r.sig.friends().await?;
+    for f in &friends {
         if let Err(e) = pin(store, &f.info) {
             println!("⚠ {e}");
         }
     }
     let (rv, mut incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
     let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
-    spawn_pump(store.dir().to_path_buf(), rv.clone(), r.events, stop_tx);
-    let me = match r.sig.state() {
+    let (online_tx, mut online_rx) = mpsc::unbounded_channel::<String>();
+    spawn_pump(
+        store.dir().to_path_buf(),
+        rv.clone(),
+        r.events,
+        stop_tx,
+        Some(online_tx.clone()),
+    );
+    let nick = match r.sig.state() {
         hop_net::signaling::ConnState::Connected { nickname, .. } => {
             nickname.map(|n| format!("@{n}")).unwrap_or_default()
         }
         _ => String::new(),
     };
     println!(
-        "Çevrimiçi {me} (PeerId {}). Arkadaşlarından gelen bağlantılar kabul edilecek. Çıkış: Ctrl+C",
+        "Çevrimiçi {nick} (PeerId {}). Arkadaşlarından gelen bağlantılar kabul edilir, \
+         kuyruktaki mesajlar çevrimiçi olunca teslim edilir. Çıkış: Ctrl+C",
         r.identity.peer_id().grouped()
     );
-    let hello = wan_hello(hello);
+    // Şu an çevrimiçi olan arkadaşlar için teslim dene.
+    for f in friends.iter().filter(|f| f.online) {
+        let _ = online_tx.send(f.info.peer_id.clone());
+    }
+    // Geri çekilen tarafın gecikmeli teslim denemeleri.
+    let (later_tx, mut later_rx) = mpsc::unbounded_channel::<String>();
+
     loop {
         tokio::select! {
             inc = incoming.recv() => {
@@ -465,25 +535,172 @@ pub async fn online(
                 let contacts = store.load_contacts()?;
                 let known: Vec<PublicIdentity> = contacts.iter().map(|c| c.identity.clone()).collect();
                 let from = inc.from.clone();
-                match rv.accept(inc, &known, hello, clock).await {
+                match rv.accept(inc, &known, hello, &clock).await {
                     Ok(c) => {
                         let name = contacts
                             .iter()
                             .find(|k| k.peer_id() == c.established.remote_peer_id)
                             .map(|k| k.name.clone())
                             .unwrap_or_default();
-                        return Ok((c, name));
+                        crate::run_chat(c, name.clone(), clock, args, &mailbox, crate::ChatMode::Interactive { close_on_eof: false }).await?;
+                        println!("… beklemeye devam ({name} ile oturum bitti)");
                     }
                     Err(WanError::UnknownPeer(id)) => println!("✗ kişi listesinde olmayan {id} reddedildi"),
                     Err(e) => println!("✗ {from} ile bağlantı kurulamadı: {e}"),
                 }
             }
+            pid = online_rx.recv() => {
+                let Some(pid) = pid else { continue };
+                if mailbox.undelivered(&pid)?.is_empty() || contact_by_peer(store, &pid)?.is_none() {
+                    continue;
+                }
+                if me > pid {
+                    // Karşı taraf da teslim için bağlanacaksa ona fırsat ver.
+                    let tx = later_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(YIELD_DELAY).await;
+                        let _ = tx.send(pid);
+                    });
+                    continue;
+                }
+                deliver(store, &rv, &mut incoming, &me, &pid, hello, &clock, args, &mailbox).await;
+            }
+            pid = later_rx.recv() => {
+                let Some(pid) = pid else { continue };
+                if mailbox.undelivered(&pid)?.is_empty() {
+                    continue; // bu arada karşıdan gelen oturumda teslim edildi
+                }
+                deliver(store, &rv, &mut incoming, &me, &pid, hello, &clock, args, &mailbox).await;
+            }
             r = stop_rx.recv() => {
                 bail!("sunucu oturumu durdu: {}", r.map(|r| stop_text(&r)).unwrap_or_default());
             }
-            _ = tokio::signal::ctrl_c() => bail!("çıkılıyor"),
+            _ = tokio::signal::ctrl_c() => {
+                println!("çıkılıyor");
+                return Ok(());
+            }
         }
     }
+}
+
+/// Kuyruktaki mesajları teslim etmek için bağlanır (hata yalnızca ekrana yazılır).
+#[allow(clippy::too_many_arguments)]
+async fn deliver(
+    store: &Store,
+    rv: &Rendezvous,
+    incoming: &mut mpsc::UnboundedReceiver<Incoming>,
+    me: &str,
+    pid: &str,
+    hello: hop_core::handshake::LocalHello,
+    clock: &MonoClock,
+    args: crate::SessionArgs,
+    mailbox: &Mailbox,
+) {
+    let contact = match contact_by_peer(store, pid) {
+        Ok(Some(c)) => c,
+        _ => return,
+    };
+    let n = mailbox.undelivered(pid).map(|v| v.len()).unwrap_or(0);
+    println!(
+        "→ {} çevrimiçi; {n} bekleyen mesaj teslim ediliyor",
+        contact.name
+    );
+    let result = async {
+        let c = establish(rv, incoming, me, &contact, hello, clock).await?;
+        crate::run_chat(
+            c,
+            contact.name.clone(),
+            *clock,
+            args,
+            mailbox,
+            crate::ChatMode::Deliver,
+        )
+        .await
+    }
+    .await;
+    if let Err(e) = result {
+        println!(
+            "✗ {}: teslim edilemedi ({e:#}); sonra yeniden denenecek",
+            contact.name
+        );
+    }
+}
+
+/// Mesajı kuyruğa alır; karşı taraf çevrimiçiyse hemen teslim eder.
+pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
+    let contact = store
+        .contact(name)?
+        .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
+    anyhow::ensure!(!text.trim().is_empty(), "boş mesaj");
+    anyhow::ensure!(
+        text.len() <= hop_core::app::MAX_TEXT,
+        "mesaj en fazla {} bayt olabilir",
+        hop_core::app::MAX_TEXT
+    );
+    let peer = contact.peer_id().to_string();
+    let mailbox = Mailbox::new(store.dir());
+    mailbox.enqueue(&peer, text)?;
+    let queued = || {
+        println!(
+            "⏳ kuyrukta: {name} çevrimiçi olunca teslim edilecek (`hop online` açıkken otomatik; \
+             durum: `hop outbox`)"
+        )
+    };
+    let r = match connect(store).await {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Sunucuya bağlanılamadı ({e:#}).");
+            queued();
+            return Ok(());
+        }
+    };
+    let online = r
+        .sig
+        .friends()
+        .await?
+        .into_iter()
+        .any(|f| f.online && f.info.peer_id == peer);
+    if !online {
+        r.close().await;
+        queued();
+        return Ok(());
+    }
+    let me = r.identity.peer_id().to_string();
+    let (rv, mut incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
+    let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
+    spawn_pump(
+        store.dir().to_path_buf(),
+        rv.clone(),
+        r.events,
+        stop_tx,
+        None,
+    );
+    let clock = MonoClock::new();
+    let args = crate::SessionArgs::default();
+    let hello = wan_hello(args.hello()?);
+    let c = match establish(&rv, &mut incoming, &me, &contact, hello, &clock).await {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Bağlantı kurulamadı ({e:#}).");
+            queued();
+            return Ok(());
+        }
+    };
+    crate::run_chat(
+        c,
+        contact.name.clone(),
+        clock,
+        args,
+        &mailbox,
+        crate::ChatMode::Deliver,
+    )
+    .await?;
+    if mailbox.undelivered(&peer)?.is_empty() {
+        println!("✓✓ teslim edildi");
+    } else {
+        queued();
+    }
+    Ok(())
 }
 
 /// Kişi listesindeki bir arkadaşa sunucu üzerinden bağlanır.
@@ -494,9 +711,16 @@ pub async fn dial(
     clock: &MonoClock,
 ) -> Result<Connected> {
     let r = connect(store).await?;
-    let (rv, _incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
+    let me = r.identity.peer_id().to_string();
+    let (rv, mut incoming) = Rendezvous::new(r.sig.clone(), r.identity.clone(), wan_options()?);
     let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
-    spawn_pump(store.dir().to_path_buf(), rv.clone(), r.events, stop_tx);
+    spawn_pump(
+        store.dir().to_path_buf(),
+        rv.clone(),
+        r.events,
+        stop_tx,
+        None,
+    );
     if !contact.verified {
         println!(
             "Not: '{}' doğrulanmamış; `hop verify {}` ile güvenlik numarasını karşılaştır.",
@@ -516,7 +740,7 @@ pub async fn dial(
             contact.nickname.as_deref().unwrap_or(&contact.name)
         ),
         Some(f) if !f.online => bail!(
-            "'{}' şu an çevrimiçi değil (`hop online` çalıştırmalı)",
+            "'{}' şu an çevrimiçi değil (`hop online` çalıştırmalı; mesaj bırakmak için `hop send`)",
             contact.name
         ),
         Some(_) => {}
@@ -525,10 +749,7 @@ pub async fn dial(
         "{} ile sunucu üzerinden bağlantı kuruluyor...",
         contact.name
     );
-    let c = rv
-        .connect(&contact.identity, wan_hello(hello), clock)
-        .await
-        .with_context(|| format!("{} ile oturum kurulamadı", contact.name))?;
+    let c = establish(&rv, &mut incoming, &me, contact, wan_hello(hello), clock).await?;
     println!("  yol: {} (doğrudan)", c.peer_ip);
     Ok(c)
 }

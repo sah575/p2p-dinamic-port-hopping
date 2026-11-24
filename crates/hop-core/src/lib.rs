@@ -4,6 +4,7 @@
 //! Soket, zamanlayıcı veya thread kullanmaz; girdileri alır, çıktı üretir.
 //! Bu sayede deterministik test edilebilir ve mobil platformlara taşınabilir.
 
+pub mod app;
 pub mod arq;
 pub mod auto;
 pub mod clock;

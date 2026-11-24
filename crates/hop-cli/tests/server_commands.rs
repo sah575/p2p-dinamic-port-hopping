@@ -293,3 +293,139 @@ async fn connect_requires_friend_online_and_server_config() {
         std::fs::remove_dir_all(h).unwrap();
     }
 }
+
+/// İki profil: kayıtlı, arkadaş, sunucuya ayarlı.
+async fn friends_pair(tag: &str, server: &Server, addr: &str, pin: &str) -> (PathBuf, PathBuf) {
+    let (a, b) = (home(&format!("{tag}-a")), home(&format!("{tag}-b")));
+    for (h, n) in [(&a, "alice"), (&b, "bob")] {
+        ok(h, &["init", "--key-store", "file"]).await;
+        ok(h, &["server", "set", addr, "--pin", pin]).await;
+        let inv = server.db.create_invite(0, 4_000_000_000).unwrap();
+        ok(h, &["register", n, "--invite", &inv]).await;
+    }
+    ok(&a, &["request", "bob"]).await;
+    ok(&b, &["accept", "alice"]).await;
+    ok(&a, &["friends"]).await;
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_queue_and_delivery_receipts() {
+    let (addr, pin, server) = start_server().await;
+    let (a, b) = friends_pair("q", &server, &addr, &pin).await;
+
+    // Bob çevrimdışı: mesajlar Alice'te kuyruğa girer, içerik hiçbir yere gitmez.
+    for text in ["kuyruk bir", "kuyruk iki 👋"] {
+        let out = ok(&a, &["send", "bob", text]).await;
+        assert!(out.contains("⏳ kuyrukta"), "{out}");
+    }
+    let outbox = ok(&a, &["outbox"]).await;
+    let queued = outbox.lines().filter(|l| l.starts_with("  ⏳")).count();
+    assert_eq!(queued, 2, "{outbox}");
+    assert!(ok(&b, &["inbox"]).await.contains("Gelen mesaj yok"));
+
+    // Alice çevrimiçi bekler; Bob (çevrimdışı) ona mesaj gönderir: hemen teslim.
+    let mut alice = Proc::spawn(&a, &["online", "--interval", "2"]);
+    alice.wait_for("Çevrimiçi @alice").await;
+    let sent = ok(&b, &["send", "alice", "bob'dan hemen"]).await;
+    assert!(sent.contains("✓✓ teslim edildi"), "{sent}");
+    alice.wait_for("[bob] bob'dan hemen").await;
+    // Bu kısa oturumda Bob da çevrimiçi göründüğü için Alice kuyruğunu teslim edebilir;
+    // bekleyen mesajlar en geç Bob `hop online` olunca gider.
+    let mut bob = Proc::spawn(&b, &["online", "--interval", "2"]);
+    bob.wait_for("Çevrimiçi @bob").await;
+
+    // Bob'un tarafında iki kuyruk mesajı görünür (birinin gelmesi yetmez).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let inbox = ok(&b, &["inbox", "alice"]).await;
+        if inbox.contains("kuyruk bir") && inbox.contains("kuyruk iki 👋") {
+            // Her mesaj bir kez (yeniden gönderilse bile çift kayıt yok).
+            assert_eq!(inbox.matches("kuyruk bir").count(), 1, "{inbox}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "kuyruk teslim edilmedi:\n{inbox}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // Alice'in giden kutusunda hepsi ✓✓ olur.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = ok(&a, &["outbox"]).await;
+        // Yalnızca mesaj satırları (iki boşlukla başlar); açıklama satırı sayılmaz.
+        let marks: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("  "))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        if marks.len() == 2 && marks.iter().all(|m| *m == "✓✓") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "makbuzlar gelmedi:\n{out}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // Bob'un giden kutusundaki mesaj da teslim edildi.
+    assert!(ok(&b, &["outbox"]).await.contains("✓✓"));
+    assert!(ok(&a, &["inbox", "bob"]).await.contains("bob'dan hemen"));
+    drop(alice);
+    drop(bob);
+
+    // Mesaj dosyaları yalnızca sahibine açık.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [a.join("outbox"), b.join("inbox")] {
+            assert_eq!(
+                std::fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            for f in std::fs::read_dir(&d).unwrap() {
+                let mode = f.unwrap().metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+    }
+    for h in [a, b] {
+        std::fs::remove_dir_all(h).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_chat_messages_get_receipts_and_history() {
+    let (addr, pin, server) = start_server().await;
+    let (a, b) = friends_pair("live", &server, &addr, &pin).await;
+    let mut bob = Proc::spawn(&b, &["online", "--interval", "2"]);
+    bob.wait_for("Çevrimiçi @bob").await;
+    let mut alice = Proc::spawn(&a, &["connect", "bob", "--interval", "2"]);
+    alice.wait_for("Bağlandı: bob").await;
+    alice.send("canlı mesaj");
+    bob.wait_for("[alice] canlı mesaj").await;
+    // Canlı mesaj da makbuzla ✓✓ olur ve Bob'un gelen kutusunda kalır.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = ok(&a, &["outbox"]).await;
+        if out.contains("✓✓") && out.contains("canlı mesaj") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{out}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(ok(&b, &["inbox"]).await.contains("[alice] canlı mesaj"));
+    // Oturum bitince `hop online` kapanmaz, beklemeye devam eder.
+    alice.send("/quit");
+    bob.wait_for("beklemeye devam").await;
+    let mut alice2 = Proc::spawn(&a, &["connect", "bob", "--interval", "2"]);
+    alice2.wait_for("Bağlandı: bob").await;
+    alice2.send("ikinci oturum");
+    bob.wait_for("[alice] ikinci oturum").await;
+    drop(alice2);
+    drop(bob);
+    for h in [a, b] {
+        std::fs::remove_dir_all(h).unwrap();
+    }
+}
