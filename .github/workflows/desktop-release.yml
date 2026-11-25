@@ -54,8 +54,14 @@ jobs:
       - working-directory: desktop/ui-src
         run: npm ci
       # Arayüz derlemesi tauri.conf.json'daki beforeBuildCommand ile yapılır.
+      # Her derlemede sürüm artar (0.1.<çalıştırma no>); Ayarlar'da ve paket adında görünür,
+      # .deb güncellemesi apt'ye yeni sürüm olarak gelir.
       - working-directory: desktop
-        run: ./ui-src/node_modules/.bin/tauri build ${{ matrix.args }}
+        env:
+          HOP_BUILD: ${{ github.run_number }}
+        run: >
+          ./ui-src/node_modules/.bin/tauri build ${{ matrix.args }}
+          --config '{"version":"0.1.${{ github.run_number }}"}'
       - name: Özet (SHA-256)
         shell: bash
         run: |

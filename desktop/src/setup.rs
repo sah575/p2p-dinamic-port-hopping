@@ -371,6 +371,12 @@ pub async fn set_verified(state: St<'_>, peer_id: String, verified: bool) -> Res
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AppInfoDto {
+    /// Uygulama sürümü (CI'da her derlemede artar: 0.1.N).
+    pub version: String,
+    /// CI çalıştırma numarası ya da "yerel".
+    pub build: &'static str,
+    /// Kısa commit.
+    pub commit: &'static str,
     pub peer_id: Option<String>,
     pub nickname: Option<String>,
     pub server: Option<String>,
@@ -379,10 +385,13 @@ pub struct AppInfoDto {
 }
 
 #[tauri::command]
-pub async fn app_info(state: St<'_>) -> Result<AppInfoDto, String> {
+pub async fn app_info(app: tauri::AppHandle, state: St<'_>) -> Result<AppInfoDto, String> {
     let store = Store::new(state.home.clone());
     let s = state.status.lock().await.clone();
     Ok(AppInfoDto {
+        version: app.package_info().version.to_string(),
+        build: env!("HOP_BUILD"),
+        commit: env!("HOP_COMMIT"),
         peer_id: s.peer_id,
         nickname: s.nickname,
         server: store.server().ok().map(|(a, _)| a),

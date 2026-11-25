@@ -88,6 +88,10 @@ export interface Settings {
 }
 
 export interface AppInfo {
+  version: string;
+  /** CI çalıştırma numarası ya da "yerel". */
+  build: string;
+  commit: string;
   peer_id: string | null;
   nickname: string | null;
   server: string | null;

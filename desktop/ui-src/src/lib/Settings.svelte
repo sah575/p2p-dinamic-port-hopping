@@ -68,6 +68,8 @@
     {#if info}
       <div class="label">bu cihaz</div>
       <dl>
+        <dt class="label">sürüm</dt>
+        <dd class="mono small">{info.version} · derleme {info.build} · {info.commit}</dd>
         <dt class="label">kullanıcı</dt><dd>{info.nickname ? "@" + info.nickname : "—"}</dd>
         <dt class="label">peer id</dt><dd class="mono small">{info.peer_id ?? "—"}</dd>
         <dt class="label">sunucu</dt><dd class="mono small">{info.server ?? "—"}</dd>
