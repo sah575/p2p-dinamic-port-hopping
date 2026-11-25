@@ -102,7 +102,7 @@ Ekranlar:
 | 4.2 ✅ | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
 | 4.3 ✅ | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
 | 4.4 | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
-| 4.5 | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #33 | 4.3 | 4 gün |
+| 4.5 | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #54 | 4.3 | 4 gün |
 | 4.6 | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
 | 4.7 | Testler + gerçek deneme (Mac uygulaması ↔ Kali uygulaması, Mac ↔ CLI) + dokümanlar | yeni | hepsi | 1,5 gün |
 
