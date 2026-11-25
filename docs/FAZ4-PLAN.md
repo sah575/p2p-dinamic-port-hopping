@@ -99,7 +99,7 @@ Ekranlar:
 | # | Görev | Kayıt | Bağımlılık | Tahmin |
 |---|---|---|---|---|
 | 4.1 ✅ | `hop-app` çekirdeği: Store/Mailbox taşıma, çok oturumlu `Node`, komut/olay API'si; CLI'nin buna geçişi (davranış aynı, tüm testler geçer) | yeni | — | 3 gün |
-| 4.2 | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
+| 4.2 ✅ | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
 | 4.3 | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
 | 4.4 | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
 | 4.5 | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #33 | 4.3 | 4 gün |
@@ -137,6 +137,16 @@ Toplam ≈ 16 iş günü. Sıra: 4.1 → (4.2, 4.3, 4.4 paralel olabilir) → 4.
   çok oturum, eşzamanlı bağlanma, kuyruk/makbuz, anahtar değişimi testleri.
 
 ### 4.2 Uyku/uyanma ve ağ değişimi (ayrıntı)
+
+**Yapıldı (2026-11-25, #51):**
+- **Algılama (`hop_app::netwatch`), platforma özel API yerine taşınabilir yoklama** (macOS ve Linux'ta aynı kod; plandan sapma): 2 sn'de bir varsayılan çıkış adresleri (`local_ips`, paket göndermez) → değişirse `Addresses`; duvar saati monoton saatten ≥ 5 sn fazla ilerlediyse (monoton saat uykuda durur) → `Woke`. Bildirim API'si olan kabuk (masaüstü) aynı olayları `Node::network_changed` ile de verebilir.
+- **Ağ değişince:** sinyal bağlantısı 3 sn'de sınanır; her oturuma `Session::network_changed`: 3 heartbeat boyunca sessizlik 1,5 heartbeat'te acil durum sayılır (pakete bağlı kapanmaz: değişiklik anında yolda kalan paketler yanıltıyordu, testle bulundu) ve dış adres yeniden öğrenilir. Benzetim: acil durum 1505 → 755 ms; sağlam yolda yanlış alarm yok.
+- **Uyanınca:** sohbetler kapatılır (uykuda adım çizelgesi karşıdan kaymıştır) ve yeni el sıkışmayla kurulur.
+- **Kopan sohbetin yeniden kurulması:** boşta kalma / port / süre sebebiyle kapanan sohbet (kullanıcı ya da karşı kapattıysa değil) 1, 2, 4… 30 sn arayla, en çok 8 sayılan denemeyle yeniden kurulur. Yerel sebepli hatalar (ağ yok, sunucuya bağlı değil) sayılmaz; ağ değişince, sunucu bağlantısı geri gelince ya da karşı çevrimiçi olunca bekleyen yeniden kurma hemen denenir. Bu sırada ayrı "kuyruk teslimi" bağlantısı açılmaz (yeniden kurulan oturum kuyruğu gönderir). CLI `connect` sohbeti yeni oturumla sürer; kopukken yazılanlar kuyruğa girer.
+- **Gerçek denemenin bulduğu hata (ilk Wi‑Fi kesintisi):** ağ yokken her deneme anında "yerel adres yok" ile bitip sayılıyor, kesintide yazılan her mesaj ayrıca teslim bağlantısı açıp sayacı ilerletiyor ve üst üste binen zamanlayıcılar yüzünden 8 deneme saniyeler içinde tükeniyordu; Wi‑Fi gelince de yeniden denenmiyordu. Düzeltme yukarıdaki kurallar (zamanlayıcı kuşağı, yerel hataların sayılmaması, geri gelişte tetikleme).
+- **Gerçek deneme (Mac → Kali, VDS sunucusu, Wi‑Fi ~80 sn kapalı):** kesinti anında algılandı (adresler boş), sinyal bağlantısı 3 sn'de ölü bulundu, oturum 30 sn sonra kapandı, ilk deneme yerel hata olarak sayılmadı; **Wi‑Fi gelince 4,6 sn'de sohbet yeniden kuruldu ve kesintide yazılan 28 mesaj teslim edildi (✓✓)**, sonra canlı sohbet sürdü.
+- **Kapak kapatma (uyku) denemesi:** Kali tarafı doğru davrandı (3 sn'de sessizlik, relay denemesi, 30 sn'de kapanış); Mac tarafı ölçülemedi: Claude Code'un arka plan ortamı uykudan sonra yeniden başlayıp başlattığım işlemi ve geçici klasörü sildi. Uyanma yolu `wake_reconnects_chat` testiyle doğrulanıyor; gerçek uyku denemesi masaüstü uygulamasıyla (4.7) yapılacak.
+- Testler: `netwatch` algılayıcı, `network_change_speeds_up_emergency` (çekirdek), `wake_reconnects_chat`, `network_change_keeps_healthy_session`, `remote_close_does_not_reconnect`, `reconnect_waits_for_peer_to_return`. Mac ve Linux 263 test.
 
 Faz 3'te ağ değişimi yalnızca **sessizlikten** (≥ 3 sn) anlaşılıyor; dizüstünde kapak kapanıp
 açılınca oturum boşta kalma süresiyle ölüyor.
