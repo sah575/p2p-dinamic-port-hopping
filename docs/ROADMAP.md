@@ -15,7 +15,6 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ✅ Bitti (3.1–3.10) |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | 🟡 Sürüyor (4.1–4.6 tamam, 4.7 kaldı) |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
-| **Faz 6** — Web (öneri) | Tarayıcıdan kullanım: WASM çekirdek + WebRTC (#56) | ❔ Karar bekliyor |
 
 ---
 
@@ -105,11 +104,6 @@ Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ 
 | 34 | Android: foreground service, ağ değişimi, pil ayarları | §16 |
 | 38 | Android push ile uyandırma (FCM): sunucu içeriksiz "uyan" bildirimi gönderir, uygulama P2P bağlanıp mesajı alır | §16 |
 | 35 | iOS: arka plan davranışı, Keychain, local network izni — **opsiyonel** (belki yapılmayacak; APNs için Apple Developer hesabı gerekir) | §16 |
-
-### Faz 6 — Web (öneri, karar bekliyor)
-| # | Görev | Not |
-|---|---|---|
-| 56 | Tarayıcı istemcisi: `hop-core` WASM + WebRTC DataChannel (tarayıcı ham UDP açamaz; port değiştirme yerine dönemsel ICE yenileme). Güven sorunu: web kodunu sunucu verdiği için uçtan uca şifreleme sunucuya güvene dayanır | mobil sonrası |
 
 ### Açık teknik işler
 | # | Görev |
