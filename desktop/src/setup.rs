@@ -259,7 +259,15 @@ pub async fn send_request(state: St<'_>, nickname: String) -> Result<RequestDto,
         account::request(n.signal(), &store, nickname.trim().trim_start_matches('@'))
             .await
             .map_err(errc)?;
-    Ok(RequestDto { name, added })
+    if let Some(online) = added {
+        if let Some(c) = store.contact(&name).map_err(errc)? {
+            n.friend_added(&c.peer_id().to_string(), online).await;
+        }
+    }
+    Ok(RequestDto {
+        name,
+        added: added.is_some(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -294,9 +302,14 @@ pub async fn respond(
 ) -> Result<Option<String>, String> {
     let n = node(&state).await?;
     let store = Store::new(state.home.clone());
-    account::respond(n.signal(), &store, &peer_id, accept)
+    let r = account::respond(n.signal(), &store, &peer_id, accept)
         .await
-        .map_err(errc)
+        .map_err(errc)?;
+    // Sunucu yeni arkadaş için ayrı varlık bildirimi göndermez; düğüme biz söyleriz.
+    if let Some((_, online)) = &r {
+        n.friend_added(&peer_id, *online).await;
+    }
+    Ok(r.map(|(name, _)| name))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

@@ -166,6 +166,12 @@ enum NodeCmd {
         peer: String,
         reply: oneshot::Sender<bool>,
     },
+    /// Arkadaşlık bu düğümün sunucu bağlantısından yapılan bir istekle kuruldu
+    /// (kabul ya da karşılıklı istek); sunucunun bildirdiği çevrimiçi durumu.
+    FriendAdded {
+        peer: String,
+        online: bool,
+    },
     Network(NetChange),
     Shutdown,
 }
@@ -324,6 +330,19 @@ impl Node {
             .await
             .ok()?;
         rx.await.ok().flatten()
+    }
+
+    /// Bu düğümün sunucu bağlantısıyla kurulan arkadaşlığı bildirir (`account::respond` /
+    /// `account::request` sonrası). Sunucu bu durumda ayrıca varlık bildirimi göndermez;
+    /// bildirilmezse kişi yeniden başlatana kadar çevrimdışı sanılır, mesajlar kuyrukta kalır.
+    pub async fn friend_added(&self, peer: &str, online: bool) {
+        let _ = self
+            .cmds
+            .send(NodeCmd::FriendAdded {
+                peer: peer.to_string(),
+                online,
+            })
+            .await;
     }
 
     /// Kişi sunucuya göre çevrimiçi mi?
@@ -597,6 +616,11 @@ impl Core {
             }
             NodeCmd::Online { peer, reply } => {
                 let _ = reply.send(self.online.contains(&peer));
+            }
+            NodeCmd::FriendAdded { peer, online } => {
+                if online && !self.online.contains(&peer) {
+                    self.presence(peer, true);
+                }
             }
             NodeCmd::Network(c) => self.on_network(c),
             NodeCmd::Shutdown => {}
@@ -1045,6 +1069,29 @@ impl Core {
         });
     }
 
+    /// Bir arkadaşın çevrimiçi durumu değişti (sunucu bildirimi ya da yeni arkadaşlık).
+    fn presence(&mut self, peer_id: String, online: bool) {
+        if online {
+            self.online.insert(peer_id.clone());
+        } else {
+            self.online.remove(&peer_id);
+        }
+        self.emit(NodeEvent::Presence {
+            name: self.name_of(&peer_id),
+            peer: peer_id.clone(),
+            online,
+        });
+        if online {
+            if self.reconnect.contains_key(&peer_id) {
+                let _ = self
+                    .int
+                    .send(Internal::Reconnect(peer_id.clone(), u64::MAX));
+            } else {
+                self.maybe_deliver(&peer_id);
+            }
+        }
+    }
+
     /// Sunucu olayı. Düğüm bitmeliyse `true`.
     fn on_signal(&mut self, e: SigEvent) -> bool {
         match e {
@@ -1054,33 +1101,20 @@ impl Core {
             SigEvent::FriendRequestIn(p) => self.emit(NodeEvent::FriendRequest(p)),
             SigEvent::PairRequest { from, proof } => self.on_pair_request(from, proof),
             SigEvent::FriendAdded(f) => match wan::pin(&self.store(), &f.info) {
-                Ok(c) => self.emit(NodeEvent::FriendAdded {
-                    name: c.name,
-                    info: f.info,
-                }),
-                Err(e) => self.emit(NodeEvent::Warning(format!("{e:#}"))),
-            },
-            SigEvent::Presence { peer_id, online } => {
-                if online {
-                    self.online.insert(peer_id.clone());
-                } else {
-                    self.online.remove(&peer_id);
-                }
-                self.emit(NodeEvent::Presence {
-                    name: self.name_of(&peer_id),
-                    peer: peer_id.clone(),
-                    online,
-                });
-                if online {
-                    if self.reconnect.contains_key(&peer_id) {
-                        let _ = self
-                            .int
-                            .send(Internal::Reconnect(peer_id.clone(), u64::MAX));
-                    } else {
-                        self.maybe_deliver(&peer_id);
+                Ok(c) => {
+                    let peer = f.info.peer_id.clone();
+                    self.emit(NodeEvent::FriendAdded {
+                        name: c.name,
+                        info: f.info,
+                    });
+                    // Yeni arkadaş için ayrı bir varlık bildirimi gelmez; durum bu mesajda.
+                    if f.online {
+                        self.presence(peer, true);
                     }
                 }
-            }
+                Err(e) => self.emit(NodeEvent::Warning(format!("{e:#}"))),
+            },
+            SigEvent::Presence { peer_id, online } => self.presence(peer_id, online),
             SigEvent::Disconnected { error } => self.emit(NodeEvent::ServerLost(error)),
             SigEvent::Connected { .. } => {
                 self.emit(NodeEvent::ServerBack);

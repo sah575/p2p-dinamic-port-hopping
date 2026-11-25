@@ -574,7 +574,7 @@ async fn account_find_request_accept_verify() {
         .is_none());
 
     let (name, added) = account::request(&ra.sig, &sa, "banu").await.unwrap();
-    assert_eq!((name.as_str(), added), ("banu", false));
+    assert_eq!((name.as_str(), added), ("banu", None));
     let pend = account::requests(&rb.sig, &sb).await.unwrap();
     assert_eq!(pend.len(), 1);
     assert!(pend[0].incoming && pend[0].warning.is_none());
@@ -582,7 +582,8 @@ async fn account_find_request_accept_verify() {
     let got = account::respond(&rb.sig, &sb, &pend[0].peer_id, true)
         .await
         .unwrap();
-    assert_eq!(got.as_deref(), Some("ali"));
+    // ali'nin bağlantısı (ra) açık: kabul eden taraf onu çevrimiçi görür.
+    assert_eq!(got, Some(("ali".to_string(), true)));
 
     // Ayrıntı: iki tarafta aynı güvenlik numarası; doğrulama işareti.
     let idb = sb.load_identity().unwrap();
@@ -594,4 +595,53 @@ async fn account_find_request_accept_verify() {
     assert!(sa.contact("banu").unwrap().unwrap().verified);
     ra.close().await;
     rb.close().await;
+}
+
+/// İki düğüm de açıkken kurulan arkadaşlıkta (masaüstünden istek + kabul) taraflar
+/// birbirini hemen çevrimiçi görür ve mesaj kuyrukta kalmadan gider. Önceden yeni
+/// arkadaş yeniden başlatana kadar çevrimdışı sanılıyordu (gerçek kullanımda bulundu).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_friend_is_online_without_restart() {
+    use hop_app::account;
+    let (addr, pin) = start_server().await;
+    let a = user("newfr", "can", &addr, pin).await;
+    let b = user("newfr", "deniz", &addr, pin).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+
+    let (_, added) = account::request(na.signal(), &Store::new(a.clone()), "deniz")
+        .await
+        .unwrap();
+    assert_eq!(added, None);
+    let (_, online) = account::respond(nb.signal(), &Store::new(b.clone()), &pa, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(online);
+    nb.friend_added(&pa, online).await;
+
+    // İsteği gönderen taraf: sunucunun `friend_added` bildirimindeki durum.
+    wait(&mut ea, "can deniz'i çevrimiçi görür", |e| match e {
+        NodeEvent::Presence {
+            peer, online: true, ..
+        } if *peer == pb => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(na.is_online(&pb).await);
+    // Kabul eden taraf: `friend_added` ile.
+    assert!(nb.is_online(&pa).await);
+
+    assert_ne!(
+        nb.send(&pa, "merhaba").await.unwrap(),
+        SendOutcome::Queued { delivering: false }
+    );
+    assert_eq!(
+        wait(&mut ea, "mesaj", |e| message_from(e, &pb)).await,
+        "merhaba"
+    );
+    let _ = &mut eb;
+    na.shutdown().await;
+    nb.shutdown().await;
 }

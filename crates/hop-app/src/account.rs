@@ -86,8 +86,13 @@ pub async fn find(
     }))
 }
 
-/// Arkadaşlık isteği. Dönüş: (kişi listesindeki ad, karşı da istemişti ve arkadaş olundu).
-pub async fn request(sig: &SignalClient, store: &Store, nickname: &str) -> Result<(String, bool)> {
+/// Arkadaşlık isteği. Dönüş: kişi listesindeki ad ve karşı da istemişse (arkadaş olundu)
+/// onun çevrimiçi durumu — `Node::friend_added` ile düğüme bildirilmeli.
+pub async fn request(
+    sig: &SignalClient,
+    store: &Store,
+    nickname: &str,
+) -> Result<(String, Option<bool>)> {
     let f = sig
         .lookup(nickname)
         .await?
@@ -102,7 +107,11 @@ pub async fn request(sig: &SignalClient, store: &Store, nickname: &str) -> Resul
     wan::check(store, &info)?;
     let res = sig.friend_request(&f.peer_id).await?;
     let c = wan::pin(store, &info)?;
-    Ok((c.name, matches!(res, RequestResult::Added(_))))
+    let added = match res {
+        RequestResult::Added(f) => Some(f.online),
+        _ => None,
+    };
+    Ok((c.name, added))
 }
 
 /// Bekleyen bir istek.
@@ -133,13 +142,14 @@ pub async fn requests(sig: &SignalClient, store: &Store) -> Result<Vec<Pending>>
     Ok(out)
 }
 
-/// Gelen isteği kabul ya da reddeder. Kabulde kişi sabitlenir; dönüş: kişi listesindeki ad.
+/// Gelen isteği kabul ya da reddeder. Kabulde kişi sabitlenir; dönüş: kişi listesindeki ad
+/// ve karşının çevrimiçi durumu — `Node::friend_added` ile düğüme bildirilmeli.
 pub async fn respond(
     sig: &SignalClient,
     store: &Store,
     peer_id: &str,
     accept: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, bool)>> {
     let (incoming, _) = sig.requests().await?;
     let info = incoming
         .iter()
@@ -154,7 +164,7 @@ pub async fn respond(
         .respond(&info.peer_id, true)
         .await?
         .context("sunucu arkadaşı döndürmedi")?;
-    Ok(Some(wan::pin(store, &friend.info)?.name))
+    Ok(Some((wan::pin(store, &friend.info)?.name, friend.online)))
 }
 
 /// Kişi ayrıntısı (güvenlik numarasıyla).
