@@ -355,7 +355,8 @@ fn main() {
             setup::respond,
             setup::contact_detail,
             setup::set_verified,
-            setup::app_info
+            setup::app_info,
+            setup::set_nickname
         ])
         .setup(move |app| {
             // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.

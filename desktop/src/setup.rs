@@ -11,6 +11,7 @@ use hop_app::account;
 use hop_app::store::{KeyStore, Source, Store};
 use hop_core::config::Mode;
 use hop_net::signaling::ConnState;
+use hop_proto::msg::ErrorCode;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
@@ -369,6 +370,28 @@ pub async fn set_verified(state: St<'_>, peer_id: String, verified: bool) -> Res
     account::set_verified(&Store::new(state.home.clone()), &peer_id, verified).map_err(errc)
 }
 
+/// Kullanıcı adını değiştirir (sunucuda benzersiz; bırakılan ad 30 gün eski sahibine
+/// ayrılır). Dönüş: kaydedilen (küçük harfli) ad.
+#[tauri::command]
+pub async fn set_nickname(state: St<'_>, nickname: String) -> Result<String, String> {
+    let norm = hop_proto::nickname::normalize(nickname.trim().trim_start_matches('@'))
+        .map_err(|e| e.to_string().replace("nickname", "kullanıcı adı"))?;
+    let n = node(&state).await?;
+    let saved = n
+        .signal()
+        .set_nickname(&norm)
+        .await
+        .map_err(|e| match e.code() {
+            Some(ErrorCode::NicknameTaken) => {
+                format!("@{norm} alınmış (ya da son 30 gün içinde bırakıldı); başka bir ad dene")
+            }
+            Some(ErrorCode::InvalidNickname) => "bu kullanıcı adı kullanılamaz".to_string(),
+            _ => e.to_string(),
+        })?;
+    state.status.lock().await.nickname = Some(saved.clone());
+    Ok(saved)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AppInfoDto {
     /// Uygulama sürümü (CI'da her derlemede artar: 0.1.N).
@@ -385,7 +408,7 @@ pub struct AppInfoDto {
 }
 
 #[tauri::command]
-pub async fn app_info(app: tauri::AppHandle, state: St<'_>) -> Result<AppInfoDto, String> {
+pub async fn app_info(app: AppHandle, state: St<'_>) -> Result<AppInfoDto, String> {
     let store = Store::new(state.home.clone());
     let s = state.status.lock().await.clone();
     Ok(AppInfoDto {

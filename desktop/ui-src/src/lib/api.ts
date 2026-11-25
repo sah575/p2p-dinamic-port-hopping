@@ -150,6 +150,8 @@ export const api = {
   respond: (peerId: string, accept: boolean) => invoke<string | null>("respond", { peerId, accept }),
   contactDetail: (peerId: string) => invoke<Detail>("contact_detail", { peerId }),
   setVerified: (peerId: string, verified: boolean) => invoke<void>("set_verified", { peerId, verified }),
+  /** Dönüş: kaydedilen (küçük harfli) kullanıcı adı. */
+  setNickname: (nickname: string) => invoke<string>("set_nickname", { nickname }),
   getSettings: () => invoke<Settings>("get_settings"),
   /** Dönüş: yeni aralığın önerildiği açık oturum sayısı. */
   setSettings: (settings: Settings) => invoke<number>("set_settings", { settings }),

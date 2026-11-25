@@ -2,7 +2,6 @@
   // Arkadaş ekleme: kullanıcı adıyla arama ve istek, bekleyen istekler, QR göster / QR ile ekle.
   import { onMount } from "svelte";
   import { api, errText, type Found, type PairOffer, type Pending } from "./api";
-  import { groupSafety } from "./state";
 
   let { onClose, onToast }: { onClose: () => void; onToast: (t: string) => void } = $props();
 
@@ -55,7 +54,7 @@
     e.preventDefault();
     guard(async () => {
       const name = await api.pairJoin(link.trim());
-      onToast(`✓ ${name} doğrulanmış olarak eklendi; istek gönderildi`);
+      onToast(`✓ ${name} eklendi`);
       link = "";
       onClose();
     });
@@ -92,9 +91,6 @@
             {#if found.contact}<span class="muted">kişi listende: {found.contact}</span>
             {:else}<button disabled={busy} onclick={() => request(found!.nickname)}>İstek gönder</button>{/if}
           </div>
-          <div class="label">güvenlik numarası</div>
-          <div class="safety mono">{#each groupSafety(found.safety_number) as g}<span>{g}</span>{/each}</div>
-          <p class="muted small">Arkadaşınla bu numarayı (telefonda ya da yüz yüze) karşılaştırınca kişiyi doğrulanmış işaretleyebilirsin. Yan yanaysanız QR daha kolay.</p>
         </div>
       {/if}
 
@@ -117,7 +113,7 @@
         {/each}
       {/if}
     {:else if tab === "qr"}
-      <p class="muted small">Arkadaşın bu QR'ı okutsun ya da bağlantıyı “QR ile ekle”ye yapıştırsın. 10 dakika geçerli, tek kullanımlık. Okutunca ikiniz de birbirinizi doğrulanmış görürsünüz.</p>
+      <p class="muted small">Arkadaşın bu QR'ı okutsun ya da bağlantıyı “QR ile ekle”ye yapıştırsın. 10 dakika geçerli, tek kullanımlık. Okutunca ikiniz de birbirinizi kişi listesinde görürsünüz.</p>
       {#if offer}
         <img class="qr" src={offer.qr_data_url} alt="Eşleştirme QR kodu" />
         <input class="mono small" readonly value={offer.uri} onfocus={(e) => (e.currentTarget as HTMLInputElement).select()} aria-label="Eşleştirme bağlantısı" />
@@ -140,7 +136,6 @@
   .tabs button { flex: 1; background: transparent; color: var(--text2); padding: 6px; }
   .tabs button.on { background: var(--surface3); color: var(--text); }
   .card { background: var(--surface2); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-  .safety { display: flex; gap: 10px; font-size: 15px; letter-spacing: 1px; }
   .req { display: flex; gap: 8px; align-items: center; padding: 6px 0; flex-wrap: wrap; }
   .qr { width: 240px; height: 240px; align-self: center; background: #fff; border-radius: 10px; padding: 6px; }
   .small { font-size: 12px; }

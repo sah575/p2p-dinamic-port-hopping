@@ -69,7 +69,7 @@ export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
     case "friend_added":
       return [n, { kind: "refresh_contacts" }];
     case "paired":
-      return [n, { kind: "refresh_contacts", toast: `✓ ${e.name} ile QR eşleşmesi tamam (doğrulandı)` }];
+      return [n, { kind: "refresh_contacts", toast: `✓ ${e.name} ile QR eşleşmesi tamam` }];
     case "started": {
       const p = path(e.peer);
       p.kind = e.path; p.peerIp = e.peer_ip; p.relay = e.relay; p.intervalMs = e.interval_ms;

@@ -7,14 +7,35 @@
   let s = $state<Settings | null>(null);
   let info = $state<AppInfo | null>(null);
   let error = $state<string | null>(null);
+  let nick = $state("");
+  let nickBusy = $state(false);
+  let nickError = $state<string | null>(null);
 
   onMount(async () => {
     try {
       [s, info] = await Promise.all([api.getSettings(), api.appInfo()]);
+      nick = info.nickname ?? "";
     } catch (e) {
       error = errText(e);
     }
   });
+
+  async function changeNick(e: SubmitEvent) {
+    e.preventDefault();
+    if (!info) return;
+    nickBusy = true;
+    nickError = null;
+    try {
+      const saved = await api.setNickname(nick);
+      info = { ...info, nickname: saved };
+      nick = saved;
+      onToast(`Kullanıcı adın artık @${saved}`);
+    } catch (err) {
+      nickError = errText(err);
+    } finally {
+      nickBusy = false;
+    }
+  }
 
   async function save() {
     if (!s) return;
@@ -66,10 +87,20 @@
       <button onclick={save}>Kaydet</button>
     {/if}
     {#if info}
+      <form class="nick" onsubmit={changeNick}>
+        <span class="label">kullanıcı adı</span>
+        <div class="row">
+          <span class="at">@</span>
+          <input bind:value={nick} maxlength="20" autocomplete="off" aria-label="Kullanıcı adı" />
+          <button disabled={nickBusy || !nick.trim() || nick.trim().toLowerCase() === info.nickname}>Değiştir</button>
+        </div>
+        <span class="hint muted">3–20 karakter: a–z, 0–9 ve _. Her ad tek bir kişiye ait; bıraktığın ad 30 gün boyunca başkasına verilmez. Arkadaşların seni yeni adınla görür.</span>
+        {#if nickError}<span class="error" role="alert">{nickError}</span>{/if}
+      </form>
       <div class="label">bu cihaz</div>
       <dl>
         <dt class="label">sürüm</dt>
-        <dd class="mono small">{info.version} · derleme {info.build} · {info.commit}</dd>
+        <dd class="mono">v{info.version} <span class="muted small">· derleme {info.build} · {info.commit}</span></dd>
         <dt class="label">kullanıcı</dt><dd>{info.nickname ? "@" + info.nickname : "—"}</dd>
         <dt class="label">peer id</dt><dd class="mono small">{info.peer_id ?? "—"}</dd>
         <dt class="label">sunucu</dt><dd class="mono small">{info.server ?? "—"}</dd>
@@ -82,6 +113,10 @@
 </div>
 
 <style>
+  .nick { display: flex; flex-direction: column; gap: 6px; }
+  .nick .row { display: flex; gap: 6px; align-items: center; }
+  .nick input { flex: 1; }
+  .at { color: var(--muted, #888); }
   label { display: flex; flex-direction: column; gap: 6px; }
   label.check { flex-direction: row; align-items: center; gap: 8px; }
   label.check input { width: auto; }

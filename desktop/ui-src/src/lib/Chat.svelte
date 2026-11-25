@@ -73,8 +73,6 @@
       <div>
         <div class="name">
           {contact.name}
-          {#if contact.verified}<span class="verified" title="Güvenlik numarası doğrulandı">✓ doğrulandı</span>
-          {:else}<span class="unverified">doğrulanmamış</span>{/if}
         </div>
         <div class="label">{online ? "çevrimiçi" : "çevrimdışı"}{contact.nickname ? " · @" + contact.nickname : ""}</div>
       </div>
@@ -117,8 +115,6 @@
   .big { font-size: 48px; color: var(--surface3); }
   header { display: flex; align-items: center; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--surface); }
   .name { font-weight: 600; font-size: 15px; display: flex; gap: 8px; align-items: center; }
-  .verified { font: 600 10px var(--mono); color: #4ade80; }
-  .unverified { font: 600 10px var(--mono); color: #fbbf24; }
   ol { flex: 1; overflow: auto; list-style: none; margin: 0; padding: 16px 18px; display: flex; flex-direction: column; gap: 6px; }
   li { max-width: 72%; padding: 7px 11px; border-radius: 12px; background: var(--surface3); display: flex; flex-direction: column; gap: 2px; }
   li.out { align-self: flex-end; background: var(--accent); color: #fff; }

@@ -54,7 +54,6 @@
         <button class="contact" class:sel={c.peer_id === model.selected} onclick={() => onSelect(c.peer_id)}>
           <span class="dot" class:on={online}></span>
           <span class="name">{c.name}</span>
-          {#if !c.verified}<span class="unverified" title="Güvenlik numarası karşılaştırılmadı">!</span>{/if}
           {#if path}<span class="path" class:relay={path.kind === "relay"}>{path.kind === "relay" ? "relay" : "P2P"}</span>{/if}
           {#if model.unread[c.peer_id]}<span class="badge">{model.unread[c.peer_id]}</span>{/if}
         </button>
@@ -83,7 +82,6 @@
   .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--surface3); flex: none; }
   .dot.on { background: var(--ok); box-shadow: 0 0 6px rgba(22, 163, 74, 0.7); }
-  .unverified { color: var(--amber); font-weight: 700; }
   .path { font: 600 9px var(--mono); padding: 2px 5px; border-radius: 5px; background: rgba(22, 163, 74, 0.15); color: #4ade80; }
   .path.relay { background: rgba(217, 119, 6, 0.15); color: #fbbf24; }
   .badge { min-width: 18px; padding: 1px 6px; border-radius: 9px; background: var(--red); color: #fff; font-size: 11px; text-align: center; }
