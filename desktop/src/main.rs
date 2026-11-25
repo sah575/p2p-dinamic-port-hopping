@@ -138,6 +138,29 @@ async fn path_status(state: St<'_>, peer: String) -> Result<Option<PathDto>, Str
     Ok(ctl.status().await.map(PathDto::from))
 }
 
+/// QR eşleştirme daveti (Faz 4.4): 10 dk, tek kullanımlık.
+#[tauri::command]
+async fn pair_offer(state: St<'_>) -> Result<ipc::PairOfferDto, String> {
+    let n = node(&state).await?;
+    let offer = n.pair_offer().map_err(|e| format!("{e:#}"))?;
+    let svg = hop_app::pair::qr_svg(&offer.uri).map_err(|e| format!("{e:#}"))?;
+    Ok(ipc::PairOfferDto {
+        qr_data_url: format!(
+            "data:image/svg+xml;base64,{}",
+            data_encoding::BASE64.encode(svg.as_bytes())
+        ),
+        uri: offer.uri,
+        expires_ms: offer.expires_ms,
+    })
+}
+
+/// QR davet bağlantısıyla eşleşir; dönüş: kişi listesindeki ad.
+#[tauri::command]
+async fn pair_join(state: St<'_>, link: String) -> Result<String, String> {
+    let n = node(&state).await?;
+    n.pair_join(&link).await.map_err(|e| format!("{e:#}"))
+}
+
 // ---------------------------------------------------------------- düğüm
 
 /// Düğümü başlatır ve olaylarını arayüze iletir.
@@ -271,7 +294,9 @@ fn main() {
             history,
             send,
             connect,
-            path_status
+            path_status,
+            pair_offer,
+            pair_join
         ])
         .setup(move |app| {
             // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.

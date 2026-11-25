@@ -80,6 +80,11 @@ pub enum ClientMsg {
     /// göndermişse doğrudan arkadaş olunur (`friend_added`).
     FriendRequest {
         to: String,
+        /// QR eşleştirme kanıtı (Faz 4.4): `HMAC(tek kullanımlık kod, gönderenin kimliği)`,
+        /// en çok 64 bayt. Sunucu yalnızca karşı tarafa iletir (saklamaz). Eski sunucu ve
+        /// istemciler alanı yok sayar.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<B64>,
     },
     /// Bekleyen gelen ve giden istekler → `requests_list`.
     Requests,
@@ -139,6 +144,9 @@ pub enum ServerMsg {
     /// Bildirim (`id` yok): biri arkadaşlık isteği gönderdi.
     FriendRequestIn {
         from: PeerInfo,
+        /// İstekle gelen QR eşleştirme kanıtı (yalnızca çevrimiçiyken iletilir).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<B64>,
     },
     RequestsList {
         incoming: Vec<PeerInfo>,

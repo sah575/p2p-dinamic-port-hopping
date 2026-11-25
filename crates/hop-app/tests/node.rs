@@ -432,3 +432,113 @@ async fn reconnect_waits_for_peer_to_return() {
     na.shutdown().await;
     nb.shutdown().await;
 }
+
+/// Faz 4.4: QR ile eşleştirme. A daveti gösterir, B okur: istek kendiliğinden kabul edilir,
+/// iki taraf birbirini doğrulanmış kaydeder (önceden arkadaş değiller) ve konuşabilirler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qr_pairing_end_to_end() {
+    let (addr, pin) = start_server().await;
+    let a = user("qr", "asya", &addr, pin).await;
+    let b = user("qr", "baran", &addr, pin).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+
+    let offer = na.pair_offer().unwrap();
+    assert!(offer.uri.starts_with("hop2://pair?"), "{}", offer.uri);
+    let name = nb.pair_join(&offer.uri).await.unwrap();
+    assert_eq!(name, "asya", "nickname QR'dan");
+    let paired = wait(&mut ea, "A'da eşleşme", |e| match e {
+        NodeEvent::Paired { peer, name } => Some((peer.clone(), name.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(paired, (pb.clone(), "baran".to_string()));
+    wait(&mut eb, "B'de arkadaşlık", |e| {
+        matches!(e, NodeEvent::FriendAdded { .. }).then_some(())
+    })
+    .await;
+    // İki tarafta da doğrulanmış kişi.
+    let ca = Store::new(a.clone())
+        .contact("baran")
+        .unwrap()
+        .expect("A'da kişi");
+    let cb = Store::new(b.clone())
+        .contact("asya")
+        .unwrap()
+        .expect("B'de kişi");
+    assert!(ca.verified && cb.verified);
+    assert_eq!(cb.source, hop_app::store::Source::Qr);
+    // Konuşabilirler.
+    let s = nb.connect(&pa, ChatMode::Chat).await.unwrap();
+    s.send("QR'la geldim").await.unwrap();
+    assert_eq!(
+        wait(&mut ea, "mesaj", |e| message_from(e, &pb)).await,
+        "QR'la geldim"
+    );
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
+/// Kod tek kullanımlık; değiştirilmiş kod kendiliğinden kabul edilmez (normal istek olur);
+/// başka sunucunun QR'ı reddedilir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qr_pairing_rejects_reuse_tampering_and_other_server() {
+    let (addr, pin) = start_server().await;
+    let a = user("qrbad", "aksel", &addr, pin).await;
+    let b = user("qrbad", "begum", &addr, pin).await;
+    let c = user("qrbad", "canan", &addr, pin).await;
+    let d = user("qrbad", "deniz", &addr, pin).await;
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, _eb) = Node::start(b.clone(), opts()).await.unwrap();
+    let (nc, _ec) = Node::start(c.clone(), opts()).await.unwrap();
+    let (nd, _ed) = Node::start(d.clone(), opts()).await.unwrap();
+    let offer = na.pair_offer().unwrap();
+
+    // B kullanır: eşleşme.
+    nb.pair_join(&offer.uri).await.unwrap();
+    wait(&mut ea, "B ile eşleşme", |e| {
+        matches!(e, NodeEvent::Paired { .. }).then_some(())
+    })
+    .await;
+    // C aynı QR'ı okur: kod harcanmış → kendiliğinden kabul yok, normal istek.
+    nc.pair_join(&offer.uri).await.unwrap();
+    let from = wait(&mut ea, "C'nin isteği", |e| match e {
+        NodeEvent::FriendRequest(p) => Some(p.nickname.clone()),
+        NodeEvent::Paired { name, .. } => panic!("ikinci kullanım eşleşmemeli: {name}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(from.as_deref(), Some("canan"));
+
+    // D yeni bir davetin kodunu değiştirir: normal istek.
+    let offer2 = na.pair_offer().unwrap();
+    let t = offer2
+        .uri
+        .split("&t=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let mut bytes = data_encoding::BASE64URL_NOPAD.decode(t.as_bytes()).unwrap();
+    bytes[0] ^= 1;
+    let forged = offer2
+        .uri
+        .replace(t, &data_encoding::BASE64URL_NOPAD.encode(&bytes));
+    nd.pair_join(&forged).await.unwrap();
+    wait(&mut ea, "D'nin isteği", |e| match e {
+        NodeEvent::FriendRequest(p) if p.nickname.as_deref() == Some("deniz") => Some(()),
+        NodeEvent::Paired { name, .. } => panic!("değiştirilmiş kod eşleşmemeli: {name}"),
+        _ => None,
+    })
+    .await;
+
+    // Başka sunucu.
+    let other = offer2.uri.replace(&addr, "203.0.113.9:443");
+    let err = nd.pair_join(&other).await.unwrap_err();
+    assert!(err.to_string().contains("başka bir sunucu"), "{err}");
+    for n in [&na, &nb, &nc, &nd] {
+        n.shutdown().await;
+    }
+}

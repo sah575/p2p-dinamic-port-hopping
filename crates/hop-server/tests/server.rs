@@ -648,6 +648,7 @@ async fn req(ws: &mut ClientStream, msg: ClientMsg) -> Option<ServerMsg> {
 fn friend_request(to: &Identity) -> ClientMsg {
     ClientMsg::FriendRequest {
         to: to.peer_id().to_string(),
+        proof: None,
     }
 }
 
@@ -675,7 +676,8 @@ async fn friend_request_accept_with_live_notifications() {
     ));
     // Bob çevrimiçi: istek anında gelir, gönderenin kimliğiyle.
     match recv(&mut b).await {
-        Some(ServerMsg::FriendRequestIn { from }) => {
+        Some(ServerMsg::FriendRequestIn { from, proof }) => {
+            assert!(proof.is_none());
             assert_eq!(from.peer_id, alice.peer_id().to_string());
             assert_eq!(from.nickname.as_deref(), Some("alice"));
             assert_eq!(from.identity.0, alice.public().encode());
@@ -1043,6 +1045,35 @@ async fn turn_credentials_rules() {
                 Duration::from_secs(600),
             );
             assert_eq!(password, want);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Faz 4.4: QR eşleştirme kanıtı karşıya olduğu gibi iletilir; 64 bayttan uzunu reddedilir.
+#[tokio::test]
+async fn pair_proof_is_relayed_and_bounded() {
+    let ts = start(open()).await;
+    let (alice, bob) = (Identity::generate(1), Identity::generate(1));
+    let mut a = registered(&ts, &alice, Some("alice")).await;
+    let mut b = registered(&ts, &bob, Some("bob")).await;
+    let long = ClientMsg::FriendRequest {
+        to: bob.peer_id().to_string(),
+        proof: Some(hop_proto::msg::B64(vec![1; 65])),
+    };
+    assert_eq!(error_code(req(&mut a, long).await), ErrorCode::BadRequest);
+    let ok = ClientMsg::FriendRequest {
+        to: bob.peer_id().to_string(),
+        proof: Some(hop_proto::msg::B64(vec![7; 32])),
+    };
+    assert!(matches!(
+        req(&mut a, ok).await,
+        Some(ServerMsg::RequestSent { .. })
+    ));
+    match recv(&mut b).await {
+        Some(ServerMsg::FriendRequestIn { from, proof }) => {
+            assert_eq!(from.peer_id, alice.peer_id().to_string());
+            assert_eq!(proof.map(|p| p.0), Some(vec![7; 32]));
         }
         other => panic!("{other:?}"),
     }

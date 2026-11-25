@@ -137,6 +137,8 @@ pub enum Source {
     Server,
     /// `hop add` ile elle
     Manual,
+    /// QR ile eşleştirme (Faz 4.4; anahtar QR'dan alındı, doğrulanmış)
+    Qr,
     /// Eski biçimdeki satır
     Unknown,
 }
@@ -147,6 +149,7 @@ impl Source {
             Self::Pair => "pair",
             Self::Server => "server",
             Self::Manual => "manual",
+            Self::Qr => "qr",
             Self::Unknown => "unknown",
         }
     }
@@ -156,6 +159,7 @@ impl Source {
             "pair" => Self::Pair,
             "server" => Self::Server,
             "manual" => Self::Manual,
+            "qr" => Self::Qr,
             _ => Self::Unknown,
         }
     }

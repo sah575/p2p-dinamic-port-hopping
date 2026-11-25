@@ -210,6 +210,9 @@ pub fn print_node_event(ev: &NodeEvent) {
         NodeEvent::Reconnecting { name, attempt, .. } => {
             println!("↻ {name} ile yeniden bağlanılıyor (deneme {attempt})")
         }
+        NodeEvent::Paired { name, .. } => {
+            println!("✓ QR ile eşleşildi: '{name}' (doğrulandı)")
+        }
         NodeEvent::ReconnectGaveUp { name, .. } => {
             println!("✗ {name} ile bağlantı yeniden kurulamadı; mesajlar kuyrukta bekleyecek")
         }

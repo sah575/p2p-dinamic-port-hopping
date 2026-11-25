@@ -574,3 +574,95 @@ async fn chat_loop(
         }
     }
 }
+
+fn quiet_opts() -> Result<NodeOpts> {
+    Ok(NodeOpts {
+        watch_network: false,
+        ..node_opts(crate::SessionArgs::default())?
+    })
+}
+
+/// QR eşleştirme daveti gösterir ve kullanılmasını bekler (Faz 4.4).
+pub async fn qr(store: &Store) -> Result<()> {
+    let (node, mut events) = Node::start(store.dir().to_path_buf(), quiet_opts()?).await?;
+    let _ = events.try_recv(); // "Çevrimiçi" satırı
+    let offer = node.pair_offer()?;
+    println!("{}", hop_app::pair::qr_text(&offer.uri)?);
+    println!("Bağlantı (QR okutulamıyorsa karşı tarafa gönder):");
+    println!("  {}", offer.uri);
+    println!();
+    println!(
+        "Karşı taraf `hop scan <bağlantı>` ile kullanınca eşleşilir. 10 dk geçerli, tek \
+         kullanımlık. Çıkış: Ctrl+C"
+    );
+    let left = offer.expires_ms.saturating_sub(hop_app::messages::now_ms());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(left);
+    let result = loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Some(NodeEvent::Paired { name, .. }) => {
+                    println!("✓ '{name}' ile eşleşildi: arkadaş olundu, kimlik doğrulandı (güvenlik numarası gerekmez)");
+                    break Ok(());
+                }
+                Some(NodeEvent::FriendRequest(p)) => println!(
+                    "⚠ {} geçersiz ya da kullanılmış bir kodla istek gönderdi; kendiliğinden kabul edilmedi \
+                     (`hop requests`)",
+                    p.nickname.clone().map(|n| format!("@{n}")).unwrap_or(p.peer_id)
+                ),
+                Some(NodeEvent::Stopped(r)) => break Err(anyhow::anyhow!("sunucu oturumu durdu: {r}")),
+                Some(_) => {}
+                None => break Err(anyhow::anyhow!("sunucu bağlantısı kapandı")),
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                println!("… davetin süresi doldu");
+                break Ok(());
+            }
+            _ = tokio::signal::ctrl_c() => break Ok(()),
+        }
+    };
+    node.shutdown().await;
+    result
+}
+
+/// QR eşleştirme davetini kullanır (Faz 4.4).
+pub async fn scan(store: &Store, link: &str) -> Result<()> {
+    // Bağlantıyı sunucuya bağlanmadan önce denetle (bozuksa ağa çıkma).
+    hop_app::pair::parse_uri(link)?;
+    let (node, mut events) = Node::start(
+        store.dir().to_path_buf(),
+        NodeOpts {
+            accept_incoming: false,
+            ..quiet_opts()?
+        },
+    )
+    .await?;
+    let name = match node.pair_join(link).await {
+        Ok(n) => n,
+        Err(e) => {
+            node.shutdown().await;
+            return Err(e);
+        }
+    };
+    println!("✓ '{name}' kişi listene doğrulanmış olarak eklendi; arkadaşlık isteği gönderildi");
+    // Karşı taraf daveti gösteriyorsa istek hemen kabul edilir.
+    let added = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(e) = events.recv().await {
+            if matches!(e, NodeEvent::FriendAdded { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if added {
+        println!("✓ eşleşildi: {name} ile artık arkadaşsınız");
+    } else {
+        println!(
+            "… {name} henüz kabul etmedi (davet süresi dolmuş, kullanılmış ya da `hop qr` kapalı olabilir); \
+             istek bekliyor"
+        );
+    }
+    node.shutdown().await;
+    Ok(())
+}

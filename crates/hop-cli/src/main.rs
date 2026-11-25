@@ -150,6 +150,12 @@ enum Cmd {
     Reject { who: String },
     /// Arkadaş listesi ve çevrimiçi durumu
     Friends,
+    /// QR eşleştirme daveti gösterir (10 dk, tek kullanımlık); karşı taraf `hop scan` ile
+    /// kullanınca istek kendiliğinden kabul edilir ve iki taraf doğrulanmış olur.
+    /// (`hop online` açıksa önce kapat: aynı hesapla iki bağlantı olmaz.)
+    Qr,
+    /// QR eşleştirme davetini kullanır (`hop2://pair?...` bağlantısı)
+    Scan { link: String },
     /// Tanılama: bu ağın NAT türünü ölçer (doğrudan bağlantı şansı)
     Nat,
     /// Tanılama: sunucudan kısa ömürlü TURN kimlik bilgisi alır
@@ -447,6 +453,8 @@ async fn main() -> Result<()> {
         Cmd::Friends => remote::friends(&store).await?,
         Cmd::Turn { show_password } => remote::turn(&store, show_password).await?,
         Cmd::Nat => remote::nat(&store).await?,
+        Cmd::Qr => remote::qr(&store).await?,
+        Cmd::Scan { link } => remote::scan(&store, &link).await?,
         Cmd::Online { session } => remote::online(&store, session).await?,
         Cmd::Send { name, text } => remote::send(&store, &name, &text.join(" ")).await?,
         Cmd::Outbox => print_outbox(&store)?,
@@ -460,6 +468,7 @@ fn source_text(s: Source) -> &'static str {
         Source::Pair => "eşleşme",
         Source::Server => "sunucu",
         Source::Manual => "elle",
+        Source::Qr => "QR",
         Source::Unknown => "eski",
     }
 }

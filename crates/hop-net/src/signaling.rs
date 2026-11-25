@@ -95,6 +95,11 @@ pub enum Event {
         error: String,
     },
     FriendRequestIn(PeerInfo),
+    /// QR eşleştirme kanıtıyla gelen arkadaşlık isteği (Faz 4.4; kanıtı uygulama doğrular).
+    PairRequest {
+        from: PeerInfo,
+        proof: Vec<u8>,
+    },
     FriendAdded(Friend),
     Presence {
         peer_id: String,
@@ -330,8 +335,20 @@ impl SignalClient {
     }
 
     pub async fn friend_request(&self, to: &str) -> Result<RequestResult, SignalError> {
+        self.friend_request_with(to, None).await
+    }
+
+    /// QR eşleştirme kanıtıyla arkadaşlık isteği (Faz 4.4).
+    pub async fn friend_request_with(
+        &self,
+        to: &str,
+        proof: Option<Vec<u8>>,
+    ) -> Result<RequestResult, SignalError> {
         match self
-            .request(ClientMsg::FriendRequest { to: to.into() })
+            .request(ClientMsg::FriendRequest {
+                to: to.into(),
+                proof: proof.map(hop_proto::msg::B64),
+            })
             .await?
         {
             ServerMsg::RequestSent { .. } => Ok(RequestResult::Sent),
@@ -691,7 +708,14 @@ impl Actor {
     /// `id`'siz sunucu mesajı. Bağlantı bitmeliyse sonunu döner.
     fn notification(&self, msg: ServerMsg) -> Option<End> {
         let ev = match msg {
-            ServerMsg::FriendRequestIn { from } => Event::FriendRequestIn(from),
+            ServerMsg::FriendRequestIn {
+                from,
+                proof: Some(proof),
+            } => Event::PairRequest {
+                from,
+                proof: proof.0,
+            },
+            ServerMsg::FriendRequestIn { from, proof: None } => Event::FriendRequestIn(from),
             ServerMsg::FriendAdded { friend } => Event::FriendAdded(friend),
             ServerMsg::Presence { peer_id, online } => Event::Presence { peer_id, online },
             ServerMsg::SignalIn { from, blob } => Event::SignalIn { from, blob: blob.0 },

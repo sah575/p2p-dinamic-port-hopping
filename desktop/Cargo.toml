@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1.0.105"
+data-encoding = "2.11.1"
 hop-app = { path = "../crates/hop-app" }
 hop-core = { path = "../crates/hop-core" }
 serde = { version = "1", features = ["derive"] }

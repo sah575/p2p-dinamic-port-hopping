@@ -33,6 +33,9 @@ use crate::turn::TurnConfig;
 use hop_proto::msg::MAX_SIGNAL_BYTES;
 use tokio::sync::mpsc;
 
+/// QR eşleştirme kanıtının en büyük boyu (HMAC-SHA256 = 32 bayt; pay bırakılır).
+const MAX_PAIR_PROOF: usize = 64;
+
 /// Sunucu ayarları.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -478,9 +481,12 @@ impl Conn {
                 | ClientMsg::Signal { .. }
                 | ClientMsg::TurnCredentials,
             ) => reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı")),
-            (State::Authenticated { peer_id, .. }, ClientMsg::FriendRequest { to }) => {
+            (State::Authenticated { peer_id, .. }, ClientMsg::FriendRequest { to, proof }) => {
                 if !self.request_limiter.allow() {
                     return close(ErrorCode::RateLimited, "çok fazla arkadaşlık isteği");
+                }
+                if proof.as_ref().is_some_and(|p| p.0.len() > MAX_PAIR_PROOF) {
+                    return reply(error(ErrorCode::BadRequest, "eşleştirme kanıtı çok uzun"));
                 }
                 let me = peer_id.clone();
                 let t = now();
@@ -490,7 +496,7 @@ impl Conn {
                             Ok(info) => {
                                 self.server
                                     .online
-                                    .deliver(&to, ServerMsg::FriendRequestIn { from: info });
+                                    .deliver(&to, ServerMsg::FriendRequestIn { from: info, proof });
                             }
                             Err(e) => return internal(e),
                         }

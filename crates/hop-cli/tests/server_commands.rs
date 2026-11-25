@@ -473,3 +473,38 @@ async fn nat_diagnostic_uses_server_stun() {
     assert_eq!(out.matches("dış adres").count(), 2, "{out}");
     std::fs::remove_dir_all(h).unwrap();
 }
+
+/// Faz 4.4: `hop qr` daveti gösterir, `hop scan` kullanır; arkadaş olunur ve iki taraf
+/// birbirini doğrulanmış görür (önceden arkadaş değiller).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qr_and_scan_pair_two_strangers() {
+    let (addr, pin, server) = start_server().await;
+    let (a, b) = (home("qr-a"), home("qr-b"));
+    for (h, n) in [(&a, "alice"), (&b, "bob")] {
+        ok(h, &["init", "--key-store", "file"]).await;
+        ok(h, &["server", "set", &addr, "--pin", &pin]).await;
+        let inv = server.db.create_invite(0, 4_000_000_000).unwrap();
+        ok(h, &["register", n, "--invite", &inv]).await;
+    }
+    let mut qr = Proc::spawn(&a, &["qr"]);
+    let seen = qr.wait_for("hop2://pair?").await;
+    let link = seen
+        .iter()
+        .find_map(|l| l.split_whitespace().find(|w| w.starts_with("hop2://pair?")))
+        .unwrap()
+        .to_string();
+    let out = ok(&b, &["scan", &link]).await;
+    assert!(
+        out.contains("doğrulanmış olarak eklendi") && out.contains("eşleşildi"),
+        "{out}"
+    );
+    qr.wait_for("ile eşleşildi").await;
+    // İki tarafta da doğrulanmış.
+    assert!(ok(&a, &["contacts"]).await.contains("✓ bob"));
+    assert!(ok(&b, &["contacts"]).await.contains("✓ alice"));
+    assert!(ok(&a, &["friends"]).await.contains("bob"));
+    // Bozuk bağlantı ağa çıkmadan reddedilir. (Kodun tek kullanımlık olması ve değiştirilmiş
+    // kod `hop-app/tests/node.rs` içinde sınanıyor.)
+    let (ok2, text) = run(&b, &["scan", "hop2://pair?k=bozuk"]).await;
+    assert!(!ok2 && text.contains("kimlik"), "{text}");
+}

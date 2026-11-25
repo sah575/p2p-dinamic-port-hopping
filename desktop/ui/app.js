@@ -92,6 +92,37 @@ $("connect").addEventListener("click", async () => {
   catch (err) { log("✗ " + err); }
 });
 
+// ---- QR eşleştirme (Faz 4.4)
+function openPair(which) {
+  $("pair").hidden = false;
+  $("pair-offer").hidden = which !== "offer";
+  $("pair-join").hidden = which !== "join";
+}
+$("pair-close").addEventListener("click", () => { $("pair").hidden = true; });
+$("qr-show").addEventListener("click", async () => {
+  try {
+    const o = await invoke("pair_offer");
+    $("qr-img").src = o.qr_data_url; // yalnızca data:image/svg+xml (CSP img-src data:)
+    $("qr-link").value = o.uri;
+    $("pair-status").textContent = "Bekleniyor… (" + new Date(o.expires_ms).toLocaleTimeString() + "'e kadar)";
+    openPair("offer");
+  } catch (err) { log("✗ QR üretilemedi: " + err); }
+});
+$("qr-link").addEventListener("focus", (e) => e.target.select());
+$("qr-join-open").addEventListener("click", () => { $("join-status").textContent = ""; openPair("join"); });
+$("pair-join").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const link = $("join-link").value.trim();
+  if (!link) return;
+  $("join-status").textContent = "Eşleşiliyor…";
+  try {
+    const name = await invoke("pair_join", { link });
+    $("join-status").textContent = "✓ " + name + " doğrulanmış olarak eklendi; istek gönderildi.";
+    $("join-link").value = "";
+    refreshContacts();
+  } catch (err) { $("join-status").textContent = "✗ " + err; }
+});
+
 listen("hop://event", (ev) => {
   const e = ev.payload;
   log(JSON.stringify(e));
@@ -99,6 +130,9 @@ listen("hop://event", (ev) => {
     case "online": case "server_lost": case "server_back": case "stopped":
       refreshStatus(); break;
     case "presence": case "friend_added":
+      refreshContacts(); break;
+    case "paired":
+      $("pair-status").textContent = "✓ " + e.name + " ile eşleşildi (doğrulandı)";
       refreshContacts(); break;
     case "started":
       pathInfo.set(e.peer, { kind: e.path, peer_ip: e.peer_ip });

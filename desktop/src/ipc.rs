@@ -239,6 +239,20 @@ pub enum UiEvent {
         peer: String,
         name: String,
     },
+    /// QR ile eşleşildi (Faz 4.4).
+    Paired {
+        peer: String,
+        name: String,
+    },
+}
+
+/// Gösterilecek QR daveti (`pair_offer` komutu).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PairOfferDto {
+    pub uri: String,
+    /// `<img src>` için `data:image/svg+xml;base64,...`
+    pub qr_data_url: String,
+    pub expires_ms: u64,
 }
 
 fn close_reason(r: CloseReason) -> &'static str {
@@ -322,6 +336,10 @@ impl UiEvent {
                 attempt: *attempt,
             },
             NodeEvent::ReconnectGaveUp { peer, name } => UiEvent::ReconnectGaveUp {
+                peer: peer.clone(),
+                name: name.clone(),
+            },
+            NodeEvent::Paired { peer, name } => UiEvent::Paired {
                 peer: peer.clone(),
                 name: name.clone(),
             },

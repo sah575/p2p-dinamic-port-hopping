@@ -12,7 +12,24 @@
     <strong>hop</strong>
     <span id="me">bağlanılıyor…</span>
     <span id="server" class="pill">sunucu: —</span>
+    <button id="qr-show">QR göster</button>
+    <button id="qr-join-open">QR ile ekle</button>
   </header>
+  <div id="pair" hidden>
+    <div id="pair-offer" hidden>
+      <p>Karşı taraf bu QR'ı okutsun ya da bağlantıyı “QR ile ekle”ye yapıştırsın. 10 dk geçerli, tek kullanımlık.</p>
+      <img id="qr-img" alt="Eşleştirme QR kodu">
+      <input id="qr-link" readonly>
+      <p id="pair-status"></p>
+    </div>
+    <form id="pair-join" hidden>
+      <p>Karşı tarafın gösterdiği QR bağlantısını yapıştır:</p>
+      <input id="join-link" autocomplete="off" placeholder="hop2://pair?...">
+      <button id="join-go">Eşleş</button>
+      <p id="join-status"></p>
+    </form>
+    <button id="pair-close">Kapat</button>
+  </div>
   <main>
     <aside>
       <h2>Kişiler</h2>

@@ -130,6 +130,12 @@ pub enum NodeEvent {
         peer: String,
         name: String,
     },
+    /// QR ile eşleşildi (Faz 4.4): karşı taraf kodumuzu kullandı, istek kendiliğinden kabul
+    /// edildi ve kişi doğrulanmış kaydedildi.
+    Paired {
+        peer: String,
+        name: String,
+    },
 }
 
 /// [`Node::send`] sonucu.
@@ -170,6 +176,16 @@ pub struct Node {
     cmds: mpsc::Sender<NodeCmd>,
     sig: SignalClient,
     identity: Arc<Identity>,
+    home: PathBuf,
+}
+
+/// Gösterilecek QR eşleştirme daveti.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairOffer {
+    /// QR'ın içeriği (`hop2://pair?...`).
+    pub uri: String,
+    /// Geçerlilik sonu (ms, Unix).
+    pub expires_ms: u64,
 }
 
 impl Node {
@@ -179,6 +195,7 @@ impl Node {
         opts: NodeOpts,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NodeEvent>)> {
         let store = Store::new(home.clone());
+        let home_copy = home.clone();
         let r = wan::connect(&store).await?;
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let friends = r.sig.friends().await?;
@@ -242,6 +259,7 @@ impl Node {
                 cmds: cmd_tx,
                 sig: r.sig,
                 identity: r.identity,
+                home: home_copy,
             },
             ev_rx,
         ))
@@ -318,6 +336,75 @@ impl Node {
             return false;
         }
         rx.await.unwrap_or(false)
+    }
+
+    /// QR eşleştirme daveti üretir (10 dk geçerli, tek kullanımlık). Davet, bu düğüm
+    /// çalışırken kullanılırsa istek kendiliğinden kabul edilir.
+    pub fn pair_offer(&self) -> Result<PairOffer> {
+        let store = Store::new(self.home.clone());
+        let (server, pin) = store.server()?;
+        let (token, expires_ms) =
+            crate::pair::Offers::new(&self.home).create(crate::messages::now_ms())?;
+        let nickname = match self.sig.state() {
+            ConnState::Connected { nickname, .. } => nickname,
+            _ => None,
+        };
+        Ok(PairOffer {
+            uri: crate::pair::make_uri(
+                self.identity.public(),
+                &server,
+                &pin,
+                &token,
+                nickname.as_deref(),
+            ),
+            expires_ms,
+        })
+    }
+
+    /// QR'dan okunan davetle eşleşir: karşının kimliği QR'dan alınır ve doğrulanmış
+    /// kaydedilir, arkadaşlık isteği kanıtla gönderilir. Dönüş: kişi listesindeki ad.
+    pub async fn pair_join(&self, uri: &str) -> Result<String> {
+        let inv = crate::pair::parse_uri(uri)?;
+        let store = Store::new(self.home.clone());
+        let (server, pin) = store.server()?;
+        crate::pair::check_server(&inv, &server, &pin)?;
+        let peer = inv.identity.peer_id();
+        anyhow::ensure!(peer != self.identity.peer_id(), "bu senin kendi QR'ın");
+        let name = match store.contact_name_for(&inv.identity)? {
+            Some(n) => {
+                store.set_verified(&n, true)?;
+                n
+            }
+            None => {
+                let base = inv.nickname.clone().unwrap_or_else(|| {
+                    format!("peer-{}", peer.to_string()[..6].to_ascii_lowercase())
+                });
+                let name = (1..100)
+                    .map(|i| {
+                        if i == 1 {
+                            base.clone()
+                        } else {
+                            format!("{base}{i}")
+                        }
+                    })
+                    .find(|n| store.check_new_name(n).is_ok())
+                    .context("kişi adı bulunamadı")?;
+                store.add_contact_with(
+                    &name,
+                    &inv.identity,
+                    crate::store::Source::Qr,
+                    true,
+                    inv.nickname.as_deref(),
+                )?;
+                name
+            }
+        };
+        let proof = crate::pair::proof(&inv.token, self.identity.public());
+        self.sig
+            .friend_request_with(&peer.to_string(), Some(proof.to_vec()))
+            .await
+            .context("arkadaşlık isteği gönderilemedi")?;
+        Ok(name)
     }
 
     /// Ağ değişikliği ya da uyanma bildirir (izleyici kapalıysa kabuk, ya da testler).
@@ -908,6 +995,51 @@ impl Core {
         }
     }
 
+    /// QR kanıtıyla gelen istek: kanıt geçerli bir koda uyuyorsa kabul et ve doğrulanmış
+    /// kaydet; uymuyorsa sıradan bir istek gibi kullanıcıya bırak.
+    fn on_pair_request(&mut self, from: PeerInfo, proof: Vec<u8>) {
+        let identity = match hop_net::signaling::verify_peer(&from.peer_id, &from.identity.0) {
+            Ok(i) => i,
+            Err(e) => {
+                self.emit(NodeEvent::Warning(format!(
+                    "geçersiz eşleştirme isteği: {e}"
+                )));
+                return;
+            }
+        };
+        let ok = crate::pair::Offers::new(&self.home)
+            .take_matching(&identity, &proof, crate::messages::now_ms())
+            .unwrap_or(false);
+        if !ok {
+            // Eski/yanlış kod: otomatik kabul yok, normal istek.
+            self.emit(NodeEvent::FriendRequest(from));
+            return;
+        }
+        let store = self.store();
+        let name = match wan::pin(&store, &from) {
+            Ok(c) => {
+                if let Err(e) = store.set_verified(&c.name, true) {
+                    self.emit(NodeEvent::Warning(format!("{e:#}")));
+                }
+                c.name
+            }
+            Err(e) => {
+                self.emit(NodeEvent::Warning(format!("{e:#}")));
+                return;
+            }
+        };
+        let (sig, peer) = (self.sig.clone(), from.peer_id.clone());
+        tokio::spawn(async move {
+            if let Err(e) = sig.respond(&peer, true).await {
+                tracing::warn!("eşleştirme isteği kabul edilemedi: {e}");
+            }
+        });
+        self.emit(NodeEvent::Paired {
+            peer: from.peer_id,
+            name,
+        });
+    }
+
     /// Sunucu olayı. Düğüm bitmeliyse `true`.
     fn on_signal(&mut self, e: SigEvent) -> bool {
         match e {
@@ -915,6 +1047,7 @@ impl Core {
                 self.rv.handle_signal(&from, &blob);
             }
             SigEvent::FriendRequestIn(p) => self.emit(NodeEvent::FriendRequest(p)),
+            SigEvent::PairRequest { from, proof } => self.on_pair_request(from, proof),
             SigEvent::FriendAdded(f) => match wan::pin(&self.store(), &f.info) {
                 Ok(c) => self.emit(NodeEvent::FriendAdded {
                     name: c.name,
