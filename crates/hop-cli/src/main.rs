@@ -713,6 +713,9 @@ pub(crate) fn print_help() {
     println!("    /status                 anlık adım, port, RTT, ağ durumu");
     println!("    /mode auto|udp|tcp      taşıma modunu iki tarafta değiştir");
     println!("    /set port-range MIN-MAX port aralığını iki tarafta değiştir (örn. 40000-45000)");
+    println!(
+        "    /set interval SANİYE    port değiştirme aralığını iki tarafta değiştir (örn. 15)"
+    );
     println!("    /quit                   çıkış");
 }
 
@@ -729,7 +732,7 @@ pub(crate) fn parse_config_command(cmd: &str) -> std::result::Result<ConfigChang
             };
             Ok(ConfigChanges {
                 mode: Some(mode),
-                port_range: None,
+                ..ConfigChanges::default()
             })
         }
         ["/set", "port-range", r] => {
@@ -741,8 +744,19 @@ pub(crate) fn parse_config_command(cmd: &str) -> std::result::Result<ConfigChang
             );
             let range = PortRange::new(a, b).map_err(|e| e.to_string())?;
             Ok(ConfigChanges {
-                mode: None,
                 port_range: Some(range),
+                ..ConfigChanges::default()
+            })
+        }
+        ["/set", "interval", v] => {
+            let usage = "Kullanım: /set interval SANİYE (2–3600)";
+            let secs = v.trim_end_matches('s').parse::<u32>().map_err(|_| usage)?;
+            if !(2..=3600).contains(&secs) {
+                return Err(usage.into());
+            }
+            Ok(ConfigChanges {
+                interval_ms: Some(secs * 1000),
+                ..ConfigChanges::default()
             })
         }
         _ => Err("Bilinmeyen komut. /help yazın.".into()),
@@ -756,6 +770,9 @@ pub(crate) fn changes_text(c: &ConfigChanges) -> String {
     }
     if let Some(r) = c.port_range {
         parts.push(format!("port aralığı {}-{}", r.min(), r.max()));
+    }
+    if let Some(i) = c.interval_ms {
+        parts.push(format!("port değiştirme aralığı {} sn", i / 1000));
     }
     parts.join(", ")
 }

@@ -64,7 +64,7 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    fn save(&self, home: &Path) -> Result<(), String> {
+    pub(crate) fn save(&self, home: &Path) -> Result<(), String> {
         std::fs::create_dir_all(home).map_err(err)?;
         let body = serde_json::to_vec_pretty(self).map_err(err)?;
         std::fs::write(home.join("desktop.json"), body).map_err(err)
@@ -82,7 +82,7 @@ impl Settings {
         if !matches!(self.mode.as_str(), "auto" | "udp" | "tcp") {
             return Err("mod auto, udp ya da tcp olmalı".into());
         }
-        if !(5..=60).contains(&self.interval_s) {
+        if !(MIN_INTERVAL_S..=MAX_INTERVAL_S).contains(&self.interval_s) {
             return Err("port değiştirme aralığı 5–60 sn olmalı".into());
         }
         Ok(())
@@ -94,12 +94,28 @@ pub async fn get_settings(state: St<'_>) -> Result<Settings, String> {
     Ok(state.settings.lock().await.clone())
 }
 
+/// Ayarlardaki port değiştirme aralığı sınırları (sn).
+pub const MIN_INTERVAL_S: u32 = 5;
+pub const MAX_INTERVAL_S: u32 = 60;
+
+/// Ayarları kaydeder. Aralık değiştiyse açık oturumlara da önerilir (son değiştiren
+/// kazanır); taşıma tercihi yeni oturumlarda geçerli. Dönüş: aralık önerisi giden oturum
+/// sayısı.
 #[tauri::command]
-pub async fn set_settings(state: St<'_>, settings: Settings) -> Result<(), String> {
+pub async fn set_settings(state: St<'_>, settings: Settings) -> Result<usize, String> {
     settings.validate()?;
     settings.save(&state.home)?;
-    *state.settings.lock().await = settings;
-    Ok(())
+    let old = std::mem::replace(&mut *state.settings.lock().await, settings.clone());
+    let mut sent = 0;
+    if let Some(n) = state.node.lock().await.clone() {
+        if old.mode() != settings.mode() {
+            n.set_mode(settings.mode()).await;
+        }
+        if old.interval_s != settings.interval_s {
+            sent = n.set_interval(settings.interval_s * 1000).await;
+        }
+    }
+    Ok(sent)
 }
 
 // ---------------------------------------------------------------- kurulum

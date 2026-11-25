@@ -117,6 +117,8 @@ export type UiEvent =
   | { type: "emergency"; peer: string; step: number; level: number }
   | { type: "relay"; peer: string; state: "requested" | "active" | "error"; detail: string | null }
   | { type: "closed"; peer: string; reason: string }
+  | { type: "interval"; peer: string; interval_ms: number }
+  | { type: "peer_interval"; peer: string; name: string; interval_ms: number }
   | { type: "network_changed" }
   | { type: "woke"; slept_s: number }
   | { type: "reconnecting"; peer: string; name: string; attempt: number }
@@ -145,7 +147,8 @@ export const api = {
   contactDetail: (peerId: string) => invoke<Detail>("contact_detail", { peerId }),
   setVerified: (peerId: string, verified: boolean) => invoke<void>("set_verified", { peerId, verified }),
   getSettings: () => invoke<Settings>("get_settings"),
-  setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
+  /** Dönüş: yeni aralığın önerildiği açık oturum sayısı. */
+  setSettings: (settings: Settings) => invoke<number>("set_settings", { settings }),
   appInfo: () => invoke<AppInfo>("app_info"),
 };
 

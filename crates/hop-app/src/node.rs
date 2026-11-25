@@ -34,7 +34,8 @@ use crate::netwatch::NetChange;
 use crate::store::Store;
 use crate::wan::{self, NatPlan, Wan};
 use hop_core::app::MsgId;
-use hop_core::session::CloseReason;
+use hop_core::control::ConfigChanges;
+use hop_core::session::{CloseReason, ConfigEvent, ProposeError};
 
 /// Düğüm seçenekleri.
 #[derive(Clone, Copy)]
@@ -166,6 +167,13 @@ enum NodeCmd {
         peer: String,
         reply: oneshot::Sender<bool>,
     },
+    /// Taşıma tercihi (yeni oturumlar için).
+    SetMode(hop_core::config::Mode),
+    /// Port değiştirme aralığı: yeni oturumlar için varsayılan + açık oturumlara öneri.
+    SetInterval {
+        interval_ms: u32,
+        reply: oneshot::Sender<usize>,
+    },
     /// Arkadaşlık bu düğümün sunucu bağlantısından yapılan bir istekle kuruldu
     /// (kabul ya da karşılıklı istek); sunucunun bildirdiği çevrimiçi durumu.
     FriendAdded {
@@ -240,6 +248,7 @@ impl Node {
             out: ev_tx,
             int: int_tx,
             sessions: HashMap::new(),
+            want_interval: HashMap::new(),
             dialing: HashMap::new(),
             accepting: HashSet::new(),
             online,
@@ -330,6 +339,30 @@ impl Node {
             .await
             .ok()?;
         rx.await.ok().flatten()
+    }
+
+    /// Taşıma tercihini değiştirir; yeni oturumlarda geçerli.
+    pub async fn set_mode(&self, mode: hop_core::config::Mode) {
+        let _ = self.cmds.send(NodeCmd::SetMode(mode)).await;
+    }
+
+    /// Port değiştirme aralığını değiştirir: yeni oturumlar bununla kurulur, açık
+    /// oturumlara öneri gider (karşı kabul edince iki tarafta aynı adımda geçerli; sonuç
+    /// `SessionEvent::Config` olaylarıyla gelir). Dönüş: öneri giden oturum sayısı.
+    pub async fn set_interval(&self, interval_ms: u32) -> usize {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmds
+            .send(NodeCmd::SetInterval {
+                interval_ms,
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
+            return 0;
+        }
+        rx.await.unwrap_or(0)
     }
 
     /// Bu düğümün sunucu bağlantısıyla kurulan arkadaşlığı bildirir (`account::respond` /
@@ -500,6 +533,9 @@ struct Core {
     int: mpsc::UnboundedSender<Internal>,
     /// Açık oturumlar: peer_id → (tutamaç, kip).
     sessions: HashMap<String, (SessionCtl, ChatMode)>,
+    /// Kullanıcının istediği, henüz uygulanmamış aralık (oturum başına). Öneri reddedilirse
+    /// (ör. iki taraf aynı anda değiştirdi) yeniden denenir.
+    want_interval: HashMap<String, (u32, u8)>,
     /// Kurulmakta olan giden bağlantılar.
     dialing: HashMap<String, Dial>,
     /// Kabul edilmekte olan gelen bağlantılar.
@@ -616,6 +652,15 @@ impl Core {
             }
             NodeCmd::Online { peer, reply } => {
                 let _ = reply.send(self.online.contains(&peer));
+            }
+            NodeCmd::SetMode(m) => self.opts.hello.params.mode = m,
+            NodeCmd::SetInterval { interval_ms, reply } => {
+                self.opts.hello.params.interval_ms = interval_ms;
+                let _ = reply.send(self.sessions.len());
+                for (peer, (ctl, _)) in &self.sessions {
+                    self.want_interval.insert(peer.clone(), (interval_ms, 0));
+                    tokio::spawn(propose_interval(ctl.clone(), interval_ms, 0));
+                }
             }
             NodeCmd::FriendAdded { peer, online } => {
                 if online && !self.online.contains(&peer) {
@@ -877,6 +922,37 @@ impl Core {
                 self.established(peer, result, mode, waiters, true);
             }
             Internal::Session { peer, event } => {
+                // Bir oturumda aralık değişti (bizim ya da karşının önerisi): son değiştiren
+                // kazanır, yeni oturumlar da bu değerle kurulur.
+                if let SessionEvent::Config(ConfigEvent::Applied {
+                    changes:
+                        ConfigChanges {
+                            interval_ms: Some(i),
+                            ..
+                        },
+                    ..
+                }) = &event
+                {
+                    self.opts.hello.params.interval_ms = *i;
+                    if self.want_interval.get(&peer).map(|w| w.0) == Some(*i) {
+                        self.want_interval.remove(&peer);
+                    }
+                }
+                if let SessionEvent::Config(ConfigEvent::Rejected { .. }) = &event {
+                    if let (Some(want), Some((ctl, _))) =
+                        (self.want_interval.get_mut(&peer), self.sessions.get(&peer))
+                    {
+                        want.1 += 1;
+                        if want.1 <= MAX_INTERVAL_RETRIES {
+                            tokio::spawn(propose_interval(ctl.clone(), want.0, jitter_ms()));
+                        } else {
+                            self.want_interval.remove(&peer);
+                        }
+                    }
+                }
+                if matches!(event, SessionEvent::Closed(_)) {
+                    self.want_interval.remove(&peer);
+                }
                 let reason = match &event {
                     SessionEvent::Closed(r) => Some(*r),
                     _ => None,
@@ -1127,4 +1203,32 @@ impl Core {
         }
         false
     }
+}
+
+/// Açık bir oturuma aralık önerir. Bekleyen başka bir değişiklik varsa (ör. iki taraf aynı
+/// anda değiştirdi) kısa aralarla yeniden dener; böylece en son istenen değer uygulanır.
+async fn propose_interval(ctl: SessionCtl, interval_ms: u32, delay_ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    let changes = ConfigChanges {
+        interval_ms: Some(interval_ms),
+        ..ConfigChanges::default()
+    };
+    for _ in 0..10 {
+        match ctl.propose(changes).await {
+            Some(Err(ProposeError::Busy | ProposeError::QueueFull)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(jitter_ms())).await;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Reddedilen aralık önerisi en çok bu kadar yeniden denenir.
+const MAX_INTERVAL_RETRIES: u8 = 6;
+
+/// 0,5–2,5 sn rastgele bekleme: iki taraf aynı anda yeniden denerse yine çakışmasın.
+fn jitter_ms() -> u64 {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    500 + u64::from(u16::from_le_bytes(b)) % 2_000
 }

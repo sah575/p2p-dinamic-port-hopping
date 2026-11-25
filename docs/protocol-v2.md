@@ -293,7 +293,7 @@ Bir pakette birden fazla frame olabilir. `tip (u8)` + alanlar:
 | 0x01 | HOP_ANNOUNCE | `step u64`, `n u8`, `aday × n`, `proto u8` (0 UDP, 1 TCP), `config_id u32` |
 | 0x02 | PATH_STATS | `step u64`, `rtt_ms u16` (0xFFFF = ölçüm yok), `loss_permille u16` (≤ 1000), `samples u16` |
 | 0x03 | CANDIDATES | `step u64`, `n u8`, `aday × n` — o adımın yerel adayları (ör. STUN ile öğrenilen dış adres). Karşı taraf o adımın karşı adresini bundan alır (henüz doğrulanmış paket gelmediyse) ve doğrulanana kadar 100 ms arayla PROBE atar. AUTO müzakeresini etkilememesi için `HOP_ANNOUNCE`'tan ayrıdır (Faz 3.4) |
-| 0x10 | CONFIG_PROPOSE | `config_id u32`, `effective_step u64`, `bayraklar u8` (bit0 mod, bit1 port aralığı; en az biri), [`mode u8`], [`port_min u16`, `port_max u16`] |
+| 0x10 | CONFIG_PROPOSE | `config_id u32`, `effective_step u64`, `bayraklar u8` (bit0 mod, bit1 port aralığı, bit2 port değiştirme aralığı; en az biri), [`mode u8`], [`port_min u16`, `port_max u16`], [`interval_ms u32`, 2000–3600000] |
 | 0x11 | CONFIG_ACCEPT | `config_id u32`, `kabul u8` (0/1), `sebep u8` |
 | 0x20 | EMERGENCY | `step u64`, `seviye u8` (1–3), `n u8`, `aday × n` |
 | 0x30 | REKEY_INIT | `id u32`, `effective_step u64`, `epk [32]` (X25519 geçici açık anahtar) |
@@ -478,7 +478,8 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 **Test benzetimi:** `HOP_DEBUG_BLOCK_STEPS=3,4` ortam değişkeni, sürücünün bu adımların **ana** yoluna gelen paketleri düşürmesini sağlar (güvenlik duvarı engeli benzetimi, root gerektirmez). Bir tarafta verilirse tek yönlü, iki tarafta verilirse iki yönlü engel olur.
 
 ## 13. Çalışırken konfigürasyon değişikliği
-- Sadece `mode` ve `port_min/max` değiştirilebilir. `interval` değişikliği yeni oturum gerektirir (v2.0). CLI'da `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` komutlarıyla yapılır.
+- `mode`, `port_min/max` ve `interval` (port değiştirme aralığı, Faz 4.7) değiştirilebilir. CLI'da `/mode auto|udp|tcp`, `/set port-range MIN-MAX` ve `/set interval SANİYE`; masaüstünde Ayarlar → aralık (açık sohbetlere önerilir).
+- **Aralık değişikliği:** etkin adım `e`'nin başlangıcı eski takvimle hesaplanır ve sabit kalır; `e` ve sonrası yeni aralıkla ilerler (`start(k) = start(e) + (k − e)·T_yeni`). İki taraf da takvimi anlaşılan `e`'ye bağlar (uyku sonrası adım atlansa bile aynı). Takvim epoch'a göre tutulduğu için saat düzeltmesi bozmaz. **Son değiştiren kazanır:** sırayla yapılan değişikliklerde en son kabul edilen geçerlidir; iki taraf aynı anda önerirse ikisi de "meşgul" ile reddedilir ve uygulama rastgele 0,5–2,5 sn bekleyip yeniden dener (biri önce geçer, diğeri sonra uygulanır). Uygulama yeni değeri sonraki oturumlar için de varsayılan yapar (el sıkışmadaki "büyük olan" kuralı iki taraf aynı değerdeyken etkisizdir). Eski sürümler bit2'yi bozuk mesaj sayıp oturumu kapatır: iki taraf da güncel olmalı.
 - Aynı anda en fazla **bir** bekleyen değişiklik olabilir (iki tarafta toplam).
 - **Akış:**
   1. Öneren `CONFIG_PROPOSE { config_id, effective_step = n+3, değişiklikler }` gönderir (`n` mevcut adım).

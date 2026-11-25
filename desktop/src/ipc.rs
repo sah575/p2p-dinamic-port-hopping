@@ -12,7 +12,8 @@ use hop_app::messages::{id_hex, InItem, OutItem, Status as OutStatus};
 use hop_app::node::{NodeEvent, SendOutcome};
 use hop_app::store::Contact;
 use hop_app::wan::WanNotice;
-use hop_core::session::{CloseReason, Status};
+use hop_core::control::ConfigChanges;
+use hop_core::session::{CloseReason, ConfigEvent, Status};
 use serde::Serialize;
 
 /// Arayüze giden olay adı.
@@ -179,6 +180,17 @@ pub enum UiEvent {
         peer: String,
         name: String,
         error: String,
+    },
+    /// Port değiştirme aralığı bu oturumda değişti (iki tarafta aynı adımdan itibaren).
+    Interval {
+        peer: String,
+        interval_ms: u32,
+    },
+    /// Karşı taraf aralığı değiştirdi (birkaç adım sonra geçerli; son değiştiren kazanır).
+    PeerInterval {
+        peer: String,
+        name: String,
+        interval_ms: u32,
     },
     /// Oturum başladı: yol türü (`"direct"` / `"relay"`), karşı IP, adım aralığı.
     Started {
@@ -426,6 +438,29 @@ impl UiEvent {
                 peer,
                 reason: close_reason(*r),
             },
+            SessionEvent::Config(ConfigEvent::Applied {
+                changes:
+                    ConfigChanges {
+                        interval_ms: Some(i),
+                        ..
+                    },
+                ..
+            }) => UiEvent::Interval {
+                peer,
+                interval_ms: *i,
+            },
+            SessionEvent::Config(ConfigEvent::PeerProposed {
+                changes:
+                    ConfigChanges {
+                        interval_ms: Some(i),
+                        ..
+                    },
+                ..
+            }) => UiEvent::PeerInterval {
+                peer,
+                name: name.to_string(),
+                interval_ms: *i,
+            },
             // Tekrar gelen mesaj, kuyruk bilgisi, anahtar yenileme vb.: arayüz göstermez.
             SessionEvent::Message { new: false, .. }
             | SessionEvent::PendingResent(_)
@@ -484,6 +519,21 @@ mod tests {
                 reason: close_reason(CloseReason::IdleTimeout),
             }),
             json!({"type": "closed", "peer": "P", "reason": "idle_timeout"})
+        );
+        assert_eq!(
+            j(&UiEvent::Interval {
+                peer: "P".into(),
+                interval_ms: 15_000,
+            }),
+            json!({"type": "interval", "peer": "P", "interval_ms": 15000})
+        );
+        assert_eq!(
+            j(&UiEvent::PeerInterval {
+                peer: "P".into(),
+                name: "ali".into(),
+                interval_ms: 5_000,
+            }),
+            json!({"type": "peer_interval", "peer": "P", "name": "ali", "interval_ms": 5000})
         );
     }
 

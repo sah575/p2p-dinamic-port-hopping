@@ -19,8 +19,12 @@
   async function save() {
     if (!s) return;
     try {
-      await api.setSettings(s);
-      onToast("Ayarlar kaydedildi (taşıma ve aralık yeni oturumlarda geçerli)");
+      const sent = await api.setSettings(s);
+      onToast(
+        sent > 0
+          ? `Kaydedildi; yeni aralık açık ${sent} sohbete de önerildi (birkaç adım sonra iki tarafta geçerli)`
+          : "Ayarlar kaydedildi",
+      );
       onClose();
     } catch (e) {
       error = errText(e);
@@ -52,6 +56,10 @@
       <label>
         <span class="label">port değiştirme aralığı: {s.interval_s} sn</span>
         <input type="range" min="5" max="60" step="1" bind:value={s.interval_s} />
+        <span class="hint muted">
+          Açık sohbetlerde iki tarafta da değişir; son değiştiren kazanır. Karşı taraf değiştirirse bu ayar da onun değerine geçer.
+          Taşıma tercihi yeni oturumlarda geçerli.
+        </span>
       </label>
       <label class="check"><input type="checkbox" bind:checked={s.notifications} /> Pencere arkadayken gelen mesaja bildirim</label>
       <label class="check"><input type="checkbox" bind:checked={s.preview} disabled={!s.notifications} /> Bildirimde mesaj içeriğini göster</label>

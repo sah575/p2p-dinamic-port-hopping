@@ -30,6 +30,16 @@ describe("olaylardan model", () => {
     expect(m.paths.P).toBeUndefined();
   });
 
+  it("aralık değişimi panele yansır; karşı değiştirince bildirim", () => {
+    let m = emptyModel();
+    [m] = apply(m, { type: "started", peer: "P", path: "direct", peer_ip: "1.2.3.4", relay: null, interval_ms: 10000 });
+    const [m2, fx] = apply(m, { type: "peer_interval", peer: "P", name: "ali", interval_ms: 15000 });
+    expect(fx).toEqual({ kind: "toast", text: expect.stringContaining("ali port değiştirme aralığını 15 sn") });
+    expect(m2.paths.P!.intervalMs).toBe(10000); // henüz uygulanmadı
+    [m] = apply(m2, { type: "interval", peer: "P", interval_ms: 15000 });
+    expect(m.paths.P!.intervalMs).toBe(15000);
+  });
+
   it("seçili olmayan kişinin mesajı okunmamış sayılır; seçince sıfırlanır", () => {
     let m = emptyModel();
     m = select(m, "A", []);

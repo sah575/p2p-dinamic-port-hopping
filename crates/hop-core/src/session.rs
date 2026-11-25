@@ -291,6 +291,8 @@ pub enum ProposeError {
     Busy,
     #[error("TCP modu bu bağlantıda kullanılamıyor")]
     Unsupported,
+    #[error("aralık sınırların dışında")]
+    BadInterval,
     #[error("kontrol kanalı dolu")]
     QueueFull,
 }
@@ -494,6 +496,13 @@ pub struct Session {
     peer_ip: IpAddr,
     /// Adım 0'ın başladığı an (yerel monotonik ms).
     epoch_ms: u64,
+    /// Aralık değişikliği sonrası takvim: `seg_step` adımı epoch'tan `seg_off_ms` sonra
+    /// başlar; ondan sonraki adımlar `params.interval_ms`, öncekiler `prev_interval_ms`
+    /// sürer. Değişiklik yoksa (0, 0, aralık). Epoch'a göre tutulur, saat düzeltmesi
+    /// (epoch kaydırma) takvimi bozmaz.
+    seg_step: u64,
+    seg_off_ms: u64,
+    prev_interval_ms: u32,
     chain: KeyChain,
     current: StepState,
     next: Option<StepState>,
@@ -565,6 +574,9 @@ impl Session {
             params,
             peer_ip,
             epoch_ms,
+            seg_step: 0,
+            seg_off_ms: 0,
+            prev_interval_ms: params.interval_ms,
             current: StepState::new(
                 &chain.keys(),
                 local,
@@ -994,12 +1006,41 @@ impl Session {
     }
 
     fn start_of(&self, step: u64) -> u64 {
-        self.epoch_ms + step * u64::from(self.params.interval_ms)
+        self.epoch_ms + self.offset_of(step)
+    }
+
+    /// `step`'in epoch'a göre başlangıcı (parçalı takvim).
+    fn offset_of(&self, step: u64) -> u64 {
+        if step >= self.seg_step {
+            self.seg_off_ms + (step - self.seg_step) * u64::from(self.params.interval_ms)
+        } else {
+            self.seg_off_ms
+                .saturating_sub((self.seg_step - step) * u64::from(self.prev_interval_ms))
+        }
     }
 
     /// `now`'da hangi adımda olunmalı (epoch'tan önce 0).
     fn step_at(&self, now_ms: u64) -> u64 {
-        now_ms.saturating_sub(self.epoch_ms) / u64::from(self.params.interval_ms)
+        let t = now_ms.saturating_sub(self.epoch_ms);
+        if t >= self.seg_off_ms {
+            self.seg_step + (t - self.seg_off_ms) / u64::from(self.params.interval_ms)
+        } else {
+            let back = (self.seg_off_ms - t).div_ceil(u64::from(self.prev_interval_ms));
+            self.seg_step.saturating_sub(back)
+        }
+    }
+
+    /// Aralığı `step`'ten itibaren değiştirir; `step`'in başlangıcı aynı kalır (iki taraf
+    /// da aynı etkin adımla çağırır, takvimler ayrışmaz).
+    fn set_interval_from(&mut self, step: u64, interval_ms: u32) {
+        if interval_ms == self.params.interval_ms {
+            return;
+        }
+        let off = self.offset_of(step);
+        self.prev_interval_ms = self.params.interval_ms;
+        self.seg_step = step;
+        self.seg_off_ms = off;
+        self.params.interval_ms = interval_ms;
     }
 
     fn idle_timeout_ms(&self) -> u64 {
@@ -1145,6 +1186,12 @@ impl Session {
         if changes.mode == Some(Mode::Tcp) && !self.tcp_allowed {
             return Err(ProposeError::Unsupported);
         }
+        if changes
+            .interval_ms
+            .is_some_and(|i| !crate::config::limits::INTERVAL_MS.contains(&i))
+        {
+            return Err(ProposeError::BadInterval);
+        }
         self.config_counter += 1;
         // Kimlikler iki taraf arasında çakışmasın: sayaç × 2 + indeks.
         let id = self.config_counter * 2 + u32::from(self.local.as_u8());
@@ -1251,7 +1298,7 @@ impl Session {
     /// Hazırlanan `step` için yürürlüğe giren config değişikliklerini uygular.
     fn apply_config_for(&mut self, step: u64) {
         if let Some(late) = self.late_config.take() {
-            self.apply_changes(late.id, step, late.changes);
+            self.apply_changes(late.id, step, late.effective_step, late.changes);
         }
         let Some(p) = self.pending_config else {
             return;
@@ -1262,7 +1309,7 @@ impl Session {
         self.pending_config = None;
         match p.role {
             ConfigRole::Acceptor | ConfigRole::Proposer { accepted: true } => {
-                self.apply_changes(p.id, step, p.changes);
+                self.apply_changes(p.id, step, p.effective_step, p.changes);
             }
             ConfigRole::Proposer { accepted: false } => {
                 // Kabul zamanında gelmedi: değiştirmiyoruz (§13).
@@ -1276,12 +1323,17 @@ impl Session {
         }
     }
 
-    fn apply_changes(&mut self, id: u32, step: u64, changes: ConfigChanges) {
+    /// `step`: hazırlanan adım; `effective_step`: anlaşılan adım (aralık takvimi bundan
+    /// bağlanır — uyku sonrası atlamada bile iki tarafta aynı).
+    fn apply_changes(&mut self, id: u32, step: u64, effective_step: u64, changes: ConfigChanges) {
         if let Some(m) = changes.mode {
             self.params.mode = m;
         }
         if let Some(r) = changes.port_range {
             self.params.port_range = r;
+        }
+        if let Some(i) = changes.interval_ms {
+            self.set_interval_from(effective_step, i);
         }
         self.outputs
             .push_back(Output::Config(ConfigEvent::Applied { id, step, changes }));
@@ -2842,6 +2894,101 @@ mod tests {
             .collect()
     }
 
+    fn starts(n: &Net, a: bool) -> Vec<(u64, u64)> {
+        n.step_times
+            .iter()
+            .filter(|t| t.0 == a)
+            .map(|t| (t.1, t.2))
+            .collect()
+    }
+
+    /// Aralık değişikliği (Faz 4.7): etkin adımın başlangıcı aynı kalır, sonraki adımlar
+    /// yeni aralıkla ilerler; iki taraf aynı anlarda adım değiştirir. Sonra karşı taraf
+    /// başka bir değer önerir: son değiştiren kazanır.
+    #[test]
+    fn config_interval_change_last_writer_wins() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        let (id, eff) =
+            n.a.propose_config(
+                ConfigChanges {
+                    interval_ms: Some(5_000),
+                    ..ConfigChanges::default()
+                },
+                n.now,
+            )
+            .unwrap();
+        assert_eq!(eff, 3);
+        // Adım 3 eski takvimle 500 + 3·2000 = 6500'de başlar; sonrası 5 sn arayla.
+        n.run_until(17_000);
+        assert_eq!(applied(&n, true), vec![(id, 3)]);
+        assert_eq!(applied(&n, false), vec![(id, 3)]);
+        for a in [true, false] {
+            let st = starts(&n, a);
+            let at = |step| st.iter().find(|s| s.0 == step).map(|s| s.1).unwrap();
+            assert!((6_500..6_600).contains(&at(3)), "{a} {st:?}");
+            assert!((11_500..11_600).contains(&at(4)), "{a} {st:?}");
+            assert!((16_500..16_600).contains(&at(5)), "{a} {st:?}");
+        }
+        for s in [&n.a, &n.b] {
+            assert_eq!(s.params.interval_ms, 5_000);
+        }
+
+        // B 3 sn'ye çeker (adım 5'te): 5 + 3 = adım 8, başlangıcı 16500 + 3·5000 = 31500.
+        let (bid, beff) =
+            n.b.propose_config(
+                ConfigChanges {
+                    interval_ms: Some(3_000),
+                    ..ConfigChanges::default()
+                },
+                n.now,
+            )
+            .unwrap();
+        assert_eq!(beff, 8);
+        n.run_until(38_000);
+        assert_eq!(applied(&n, false).last(), Some(&(bid, 8)));
+        for a in [true, false] {
+            let st = starts(&n, a);
+            let at = |step| st.iter().find(|s| s.0 == step).map(|s| s.1).unwrap();
+            assert!((31_500..31_600).contains(&at(8)), "{a} {st:?}");
+            assert!((34_500..34_600).contains(&at(9)), "{a} {st:?}");
+            assert!((37_500..37_600).contains(&at(10)), "{a} {st:?}");
+        }
+        for s in [&n.a, &n.b] {
+            assert_eq!(s.params.interval_ms, 3_000);
+            assert_eq!(s.step_at(n.now), 10);
+            // Değişiklik öncesi adımların takvimi de tutarlı.
+            assert_eq!(s.start_of(3) - s.epoch_ms, 6_000);
+            assert_eq!(s.step_at(s.epoch_ms + 6_000 + 4_999), 3);
+        }
+        n.a.send_message(CHANNEL_CHAT, b"yeni aralik", n.now)
+            .unwrap();
+        n.pump();
+        n.run_until(38_300);
+        assert_eq!(n.b_msgs, vec![b"yeni aralik".to_vec()]);
+        assert!(n.emergencies.is_empty());
+        assert!(n.closed.is_empty());
+    }
+
+    /// Sınır dışı aralık önerilmez.
+    #[test]
+    fn config_interval_out_of_limits_is_refused() {
+        let mut n = Net::new();
+        n.run_until(1_000);
+        let bad = |ms| ConfigChanges {
+            interval_ms: Some(ms),
+            ..ConfigChanges::default()
+        };
+        assert_eq!(
+            n.a.propose_config(bad(1_000), n.now),
+            Err(ProposeError::BadInterval)
+        );
+        assert_eq!(
+            n.a.propose_config(bad(4_000_000), n.now),
+            Err(ProposeError::BadInterval)
+        );
+    }
+
     /// Port aralığı değişikliği iki tarafta aynı adımda uygulanır; sonra portlar yeni
     /// aralıkta ve trafik akmaya devam eder.
     #[test]
@@ -2854,6 +3001,7 @@ mod tests {
                 ConfigChanges {
                     mode: None,
                     port_range: Some(range),
+                    ..ConfigChanges::default()
                 },
                 n.now,
             )
@@ -2902,6 +3050,7 @@ mod tests {
             ConfigChanges {
                 mode: Some(Mode::Tcp),
                 port_range: None,
+                ..ConfigChanges::default()
             },
             n.now,
         )
@@ -2932,6 +3081,7 @@ mod tests {
                 ConfigChanges {
                     mode: Some(Mode::Tcp),
                     port_range: None,
+                    ..ConfigChanges::default()
                 },
                 n.now,
             )
@@ -2954,6 +3104,7 @@ mod tests {
         let range = ConfigChanges {
             mode: None,
             port_range: Some(crate::schedule::PortRange::new(30_000, 31_000).unwrap()),
+            ..ConfigChanges::default()
         };
         n.a.propose_config(range, n.now).unwrap();
         assert_eq!(n.a.propose_config(range, n.now), Err(ProposeError::Busy));
@@ -2987,6 +3138,7 @@ mod tests {
             ConfigChanges {
                 mode: None,
                 port_range: Some(range),
+                ..ConfigChanges::default()
             },
             n.now,
         )

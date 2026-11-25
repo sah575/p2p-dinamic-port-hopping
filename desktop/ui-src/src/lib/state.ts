@@ -95,6 +95,11 @@ export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
         p.kind = "relay"; p.relay = e.detail;
       }
       return [n, null];
+    case "interval":
+      path(e.peer).intervalMs = e.interval_ms;
+      return [n, null];
+    case "peer_interval":
+      return [n, { kind: "toast", text: `${e.name} port değiştirme aralığını ${e.interval_ms / 1000} sn yaptı (birkaç adım sonra geçerli)` }];
     case "reconnecting":
       path(e.peer).reconnecting = e.attempt;
       return [n, null];

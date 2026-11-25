@@ -10,8 +10,10 @@ use hop_app::node::{Node, NodeEvent, NodeOpts, SendOutcome};
 use hop_app::store::{KeyStore, Store};
 use hop_app::wan;
 use hop_core::config::{Mode, SessionParams};
+use hop_core::control::ConfigChanges;
 use hop_core::handshake::{Capabilities, LocalHello};
 use hop_core::identity::Identity;
+use hop_core::session::ConfigEvent;
 use hop_proto::tls;
 use hop_server::db::Db;
 use hop_server::server::{serve, Options, Server};
@@ -642,6 +644,116 @@ async fn new_friend_is_online_without_restart() {
         "merhaba"
     );
     let _ = &mut eb;
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
+fn applied_interval(e: &NodeEvent, from: &str) -> Option<u32> {
+    match e {
+        NodeEvent::Session {
+            peer,
+            event:
+                SessionEvent::Config(ConfigEvent::Applied {
+                    changes:
+                        ConfigChanges {
+                            interval_ms: Some(i),
+                            ..
+                        },
+                    ..
+                }),
+            ..
+        } if peer == from => Some(*i),
+        _ => None,
+    }
+}
+
+/// Faz 4.7 (gerçek denemede bulundu): açık oturumda port değiştirme aralığı değiştirilir;
+/// son değiştiren kazanır, iki taraf da yeni değeri sonraki oturumlar için de tutar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interval_change_last_writer_wins() {
+    let (addr, pin) = start_server().await;
+    let a = user("intv", "ece", &addr, pin).await;
+    let b = user("intv", "ferhat", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    na.connect(&pb, ChatMode::Chat).await.unwrap();
+
+    // A 3 sn yapar → iki tarafta uygulanır.
+    assert_eq!(na.set_interval(3_000).await, 1);
+    assert_eq!(
+        wait(&mut ea, "A'da 3 sn", |e| applied_interval(e, &pb)).await,
+        3_000
+    );
+    assert_eq!(
+        wait(&mut eb, "B'de 3 sn", |e| applied_interval(e, &pa)).await,
+        3_000
+    );
+    // Sonra B 2 sn yapar → son değiştiren kazanır.
+    assert_eq!(nb.set_interval(2_000).await, 1);
+    assert_eq!(
+        wait(&mut eb, "B'de 2 sn", |e| applied_interval(e, &pa)).await,
+        2_000
+    );
+    assert_eq!(
+        wait(&mut ea, "A'da 2 sn", |e| applied_interval(e, &pb)).await,
+        2_000
+    );
+    // Oturum yeni aralıkla çalışmaya devam eder.
+    nb.send(&pa, "2 sn").await.unwrap();
+    assert_eq!(
+        wait(&mut ea, "mesaj", |e| message_from(e, &pb)).await,
+        "2 sn"
+    );
+
+    // Yeni oturum da 2 sn ile kurulur: A kendi 3 sn'sini bıraktı (yoksa büyük olan, 3 sn,
+    // seçilirdi).
+    na.session(&pb).await.unwrap().close().await;
+    wait(&mut eb, "oturum kapandı", |e| {
+        matches!(e, NodeEvent::SessionDown { peer, .. } if *peer == pa).then_some(())
+    })
+    .await;
+    na.connect(&pb, ChatMode::Chat).await.unwrap();
+    let started = wait(&mut ea, "yeni oturum", |e| match e {
+        NodeEvent::Session {
+            peer,
+            event: SessionEvent::Started { interval_ms, .. },
+            ..
+        } if *peer == pb => Some(*interval_ms),
+        _ => None,
+    })
+    .await;
+    assert_eq!(started, 2_000);
+
+    // İki taraf aynı anda farklı değer ister: ikisi de aynı değerde buluşur.
+    let (x, y) = tokio::join!(na.set_interval(2_500), nb.set_interval(3_000));
+    assert_eq!((x, y), (1, 1));
+    let mut last = (0, 0);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                Some(e) = ea.recv() => if let Some(i) = applied_interval(&e, &pb) { last.0 = i },
+                Some(e) = eb.recv() => if let Some(i) = applied_interval(&e, &pa) { last.1 = i },
+            }
+            if last.0 != 0 && last.0 == last.1 {
+                // Bir sonraki öneri hâlâ yolda olabilir: kısa süre daha bekle.
+                let settle = tokio::time::sleep(Duration::from_secs(15));
+                tokio::pin!(settle);
+                loop {
+                    tokio::select! {
+                        _ = &mut settle => return,
+                        Some(e) = ea.recv() => if let Some(i) = applied_interval(&e, &pb) { last.0 = i },
+                        Some(e) = eb.recv() => if let Some(i) = applied_interval(&e, &pa) { last.1 = i },
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("aralık iki tarafta aynı değere oturmadı");
+    assert_eq!(last.0, last.1);
+    assert!([2_500, 3_000].contains(&last.0), "{last:?}");
     na.shutdown().await;
     nb.shutdown().await;
 }

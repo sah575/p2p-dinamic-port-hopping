@@ -254,6 +254,18 @@ async fn run_node(app: AppHandle, state: Arc<AppState>) {
         let Some(ui) = UiEvent::from_node(&e) else {
             continue;
         };
+        // Aralık bir oturumda değişti (kim değiştirdiyse): son değer ayar olarak kalır,
+        // yeni oturumlar da onunla kurulur.
+        if let UiEvent::Interval { interval_ms, .. } = &ui {
+            let mut s = state.settings.lock().await;
+            let secs = (interval_ms / 1000).clamp(setup::MIN_INTERVAL_S, setup::MAX_INTERVAL_S);
+            if s.interval_s != secs {
+                s.interval_s = secs;
+                if let Err(err) = s.save(&state.home) {
+                    tracing::warn!("ayar kaydedilemedi: {err}");
+                }
+            }
+        }
         if let UiEvent::Message { name, text, .. } = &ui {
             let s = state.settings.lock().await.clone();
             if s.notifications {

@@ -127,11 +127,14 @@ pub struct Candidate {
 pub struct ConfigChanges {
     pub mode: Option<Mode>,
     pub port_range: Option<PortRange>,
+    /// Port değiştirme aralığı (ms, [`crate::config::limits::INTERVAL_MS`] içinde). Etkin
+    /// adımdan itibaren adımlar bu süreyle ilerler; etkin adımın başlangıcı değişmez.
+    pub interval_ms: Option<u32>,
 }
 
 impl ConfigChanges {
     pub fn is_empty(&self) -> bool {
-        self.mode.is_none() && self.port_range.is_none()
+        self.mode.is_none() && self.port_range.is_none() && self.interval_ms.is_none()
     }
 }
 
@@ -265,7 +268,8 @@ impl ControlMsg {
                 changes,
             } => {
                 let flags = u8::from(changes.mode.is_some())
-                    | (u8::from(changes.port_range.is_some()) << 1);
+                    | (u8::from(changes.port_range.is_some()) << 1)
+                    | (u8::from(changes.interval_ms.is_some()) << 2);
                 w.u8(kind::CONFIG_PROPOSE)
                     .u32(*config_id)
                     .u64(*effective_step)
@@ -275,6 +279,9 @@ impl ControlMsg {
                 }
                 if let Some(r) = changes.port_range {
                     w.u16(r.min()).u16(r.max());
+                }
+                if let Some(i) = changes.interval_ms {
+                    w.u32(i);
                 }
             }
             ControlMsg::ConfigAccept {
@@ -345,7 +352,7 @@ impl ControlMsg {
                 let config_id = r.u32()?;
                 let effective_step = r.u64()?;
                 let flags = r.u8()?;
-                if flags & !0b11 != 0 || flags == 0 {
+                if flags & !0b111 != 0 || flags == 0 {
                     return Err(DecodeError::InvalidValue("config flags").into());
                 }
                 let mode = if flags & 1 != 0 {
@@ -358,10 +365,23 @@ impl ControlMsg {
                 } else {
                     None
                 };
+                let interval_ms = if flags & 4 != 0 {
+                    let i = r.u32()?;
+                    if !crate::config::limits::INTERVAL_MS.contains(&i) {
+                        return Err(DecodeError::InvalidValue("interval").into());
+                    }
+                    Some(i)
+                } else {
+                    None
+                };
                 ControlMsg::ConfigPropose {
                     config_id,
                     effective_step,
-                    changes: ConfigChanges { mode, port_range },
+                    changes: ConfigChanges {
+                        mode,
+                        port_range,
+                        interval_ms,
+                    },
                 }
             }
             kind::CONFIG_ACCEPT => {
@@ -457,6 +477,7 @@ mod tests {
                 changes: ConfigChanges {
                     mode: Some(Mode::Udp),
                     port_range: Some(PortRange::new(15000, 25000).unwrap()),
+                    interval_ms: None,
                 },
             },
             ControlMsg::ConfigPropose {
@@ -465,6 +486,16 @@ mod tests {
                 changes: ConfigChanges {
                     mode: None,
                     port_range: Some(PortRange::new(40000, 41000).unwrap()),
+                    interval_ms: None,
+                },
+            },
+            ControlMsg::ConfigPropose {
+                config_id: 7,
+                effective_step: 30,
+                changes: ConfigChanges {
+                    mode: Some(Mode::Auto),
+                    port_range: None,
+                    interval_ms: Some(15_000),
                 },
             },
             ControlMsg::ConfigAccept {
