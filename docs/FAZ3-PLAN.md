@@ -222,6 +222,26 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 4. **Gerçek WAN (#32):** ev Wi-Fi ↔ telefondan paylaşılan mobil veri (çoğunlukla CGNAT). Senin
    katılımın gerekir: Mac telefona bağlanır, Kali evde kalır. Ölçülecekler: hangi yol seçildi, kurulum
    süresi, RTT, adım geçişlerinde kayıp, relay'de bant genişliği.
+
+   **Yapıldı (3.10, 2026-11-25):** Kali evde (ev NAT'ı: port koruyan, IPv6 var), Mac telefon hotspot'unda (CGNAT, cone, IPv6 yok), 3 sn aralık. Her ölçüm: 3 sn arayla 20 mesaj + hızlı 200 × 1 KB.
+
+   | Ölçüm | Yol | Kurulum | RTT | 20 mesaj | 200 × 1 KB | Kayıp |
+   |---|---|---|---|---|---|---|
+   | Ev LAN (karşılaştırma) | IPv6 doğrudan | 0,28 sn | 11–32 ms | 20/20 | 0,12 sn | ‰0 |
+   | **Hotspot (CGNAT) ↔ ev** | **doğrudan (UDP delme)** | 0,88 sn | 52–62 ms | 20/20 | 0,38 sn (~4 Mbit/sn) | ‰0 |
+   | Hotspot ↔ ev, relay (zorlanmış) | coturn | 0,77 sn | 67–84 ms | 20/20 | 0,59 sn (~2,7 Mbit/sn) | ‰0 |
+   | Ev ağından relay (zorlanmış) | coturn | 0,25 sn | 37–60 ms | 20/20 | 0,26 sn | ‰0 |
+
+   - İlk gerçek NAT ↔ NAT: 30 adım, hepsi UDP (K1 tuttu), acil durum yok. Daha önce gözlenen ‰166 kayıp tekrarlanmadı (K1 düzeltmesinden önceki sürüme, NAT'lı yolda TCP adımlarına aitti).
+   - Mesaj gecikmesi iki makinenin saatiyle ölçüldü (saat farkı onlarca ms); esas ölçü RTT. Bant genişliği kaba: sınırı ARQ penceresi belirliyor.
+   - CGNAT'ın dış IP'si gün içinde değişti (178.243… → 178.241…); ikincisinde kurulumda doğrudan yol bazen 5 sn'de bulunamadı ve oturum kendiliğinden relay ile açıldı (3.7 tasarlandığı gibi).
+   - **Gerçek ağ değişimi (oturum ortasında Wi‑Fi → hotspot, 10 dk oturum):** IPv6/LAN yolu kayboldu → sessizlik → sinyal bağlantısı sınanıp yeni ağdan yeniden kuruldu (4 sn) → relay'e yükselme, IPv6 soketlerin yerine IPv4 → **~6,5 sn sonra yol geri geldi**; oturum relay'de 82 adım daha sürdü. **200/200 mesaj**, yalnızca geçiş anındaki 2 mesaj 4–7 sn gecikti. Kısa Wi‑Fi kopmaları (1–3 sn) da kapanmadan atlatıldı.
+   - **Bu denemelerin bulduğu ve düzeltilen üç hata** (her biri önce testle yeniden üretildi):
+     1. Relay allocation reddi (486 kota: eski ağın bırakılamayan allocation'ları) oturumu kapatıyordu → artık `RelayFailed`, yeni TURN kimlik bilgisiyle (yeni kota) yeniden deneme (`relay_quota_rejection_recovers_with_fresh_credentials`).
+     2. Sinyal bağlantısı ağ değişiminde sessizce ölüyor, ancak 25 sn'lik ping'de fark ediliyordu → `SignalClient::check`: sessizlikte/relay reddinde 3 sn'lik sınama, cevap yoksa hemen yeniden bağlanma (`check_detects_silently_dead_connection`).
+     3. IPv6 ile kurulmuş oturum IPv4 TURN'e yükselemiyordu (soketler IPv6) → relay modunda ana soketler sunucunun ailesinde, yükselmede uymayan soketler değiştirilir (`ipv6_session_upgrades_to_ipv4_relay`; düzeltme kapalıyken başarısız olduğu doğrulandı).
+   - Linux test turu (Kali): 250 test geçti, clippy temiz (3.4–3.9 commit'leri).
+   - Ağ değişimini `networksetup` ile otomatikleştirme denendi; macOS şifresiz katılmayı reddetti (-3900), geçişler elle yapıldı.
 5. **Benchmark:** WAN'da doğrudan / relay RTT ve hopping sırasında kayıp; v1 ile karşılaştırma
    (BENCHMARK.md'ye ek).
 
@@ -238,7 +258,7 @@ eriştiği yollarda (LAN, global IPv6) seçebilir — bugünkü kural (§11.1) a
 | 3.7 ✅ | Relay modunda hopping + ilk bağlantıda relay'e düşme | #29 | 3.4, 3.6 | 2 gün |
 | 3.8 ✅ | Sinyal kanalı oturumda: WAN acil durumu, relay'e yükselme, yeniden el sıkışma, ağ değişimi | #30 | 3.7 | 2 gün |
 | 3.9 ✅ | netns NAT matrisi (CI) | #31 | 3.7 | 1,5 gün |
-| 3.10 | Gerçek WAN testi (ev ↔ mobil) + WAN benchmark + dokümanlar | #32 | hepsi | 1 gün |
+| 3.10 ✅ | Gerçek WAN testi (ev ↔ mobil) + WAN benchmark + dokümanlar | #32 | hepsi | 1 gün |
 
 **Kaba toplam:** ~15 iş günü. Takvim değil, sıralama ve büyüklük tahmini. En riskli parça 3.4
 (çekirdekte yol yönetimi); 3.3 onu güvenle değiştirebilmek için önce gelir.

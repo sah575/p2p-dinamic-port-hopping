@@ -102,6 +102,9 @@ pub enum Event {
     /// Doğrudan yol kurtarılamadı: uygulama TURN kimlik bilgisini alıp
     /// [`Command::EnableRelay`] göndermeli.
     NeedRelay,
+    /// Bir relay allocation'ı reddedildi (kota, eskimiş kimlik…): uygulama sunucudan yeni
+    /// kimlik bilgisi alıp [`Command::RelayCredentials`] göndermeli; sürücü yeniden dener.
+    RelayFailed,
     Closed(CloseReason),
 }
 
@@ -246,6 +249,9 @@ async fn run(
     // Relay modu: ana yol başına bir TURN istemcisi.
     let mut relay = opts.relay.clone();
     let mut turns: HashMap<PathId, TurnClient> = HashMap::new();
+    // Allocation'ı başarısız olan relay yolları: yeni kimlik bilgisiyle yeniden denenir.
+    let mut relay_failed: Vec<PathId> = Vec::new();
+    let mut relay_failed_told = 0usize;
     if relay.is_some() {
         session.set_relay(true);
     }
@@ -264,6 +270,11 @@ async fn run(
     }
 
     loop {
+        relay_failed.retain(|p| paths.contains_key(p) && !turns.contains_key(p));
+        if relay_failed.len() > relay_failed_told {
+            let _ = events.send(Event::RelayFailed).await;
+        }
+        relay_failed_told = relay_failed.len();
         // Oturumun ürettiği işleri uygula.
         let mut closed = false;
         while let Some(out) = session.poll_output() {
@@ -273,7 +284,17 @@ async fn run(
                     candidates,
                     kind,
                 } => match kind {
-                    PathKind::Udp => match bind_udp(unspecified, &candidates).await {
+                    // Relay modunda ana soket TURN sunucusunun ailesinde (oturum IPv6 ile
+                    // kurulmuş olabilir; sunucu IPv4).
+                    PathKind::Udp => match bind_udp(
+                        match (&relay, path.slot) {
+                            (Some(r), Slot::Main) => unspecified_for(r.server),
+                            _ => unspecified,
+                        },
+                        &candidates,
+                    )
+                    .await
+                    {
                         Some(sock) => {
                             let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
                             let sock = Arc::new(sock);
@@ -286,8 +307,11 @@ async fn run(
                                 turns.insert(path, t);
                                 paths.insert(path, Path::Udp { sock, task });
                                 tracing::debug!(?path, port, "UDP soketi açıldı, relay isteniyor");
-                                pump_turn(path, &mut turns, &paths, &mut session, clock.now_ms())
-                                    .await;
+                                if pump_turn(path, &mut turns, &paths, &mut session, clock.now_ms())
+                                    .await
+                                {
+                                    relay_failed.push(path);
+                                }
                                 continue;
                             }
                             if let (Some(stun), Slot::Main) = (opts.stun, path.slot) {
@@ -478,7 +502,9 @@ async fn run(
                     if let Some((peer, data)) = t.handle_packet(&packet, now) {
                         session.handle_packet(path, peer, &data, now);
                     }
-                    pump_turn(path, &mut turns, &paths, &mut session, now).await;
+                    if pump_turn(path, &mut turns, &paths, &mut session, now).await {
+                        relay_failed.push(path);
+                    }
                     continue;
                 }
                 // STUN cevabı: kaynak adresle ayrılır (ChannelData hop paketiyle aynı bayt
@@ -543,19 +569,38 @@ async fn run(
                         let now = clock.now_ms();
                         session.upgrade_to_relay(now);
                         let mains: Vec<PathId> = paths
-                            .iter()
-                            .filter(|(p, path)| {
-                                p.slot == Slot::Main
-                                    && matches!(path, Path::Udp { .. })
-                                    && !turns.contains_key(p)
-                            })
-                            .map(|(p, _)| *p)
+                            .keys()
+                            .filter(|p| p.slot == Slot::Main && !turns.contains_key(p))
+                            .copied()
                             .collect();
+                        let family = unspecified_for(cfg.server);
                         for path in mains {
+                            // TCP yolu ya da başka aileden UDP soketi (ör. IPv6 oturumu, ağ
+                            // IPv4'e döndü): TURN'e ulaşamaz, yerine yeni UDP soketi.
+                            let fits = matches!(
+                                paths.get(&path),
+                                Some(Path::Udp { sock, .. })
+                                    if sock.local_addr().is_ok_and(|a| a.is_ipv4() == family.is_ipv4())
+                            );
+                            if !fits {
+                                let Some(sock) = bind_udp(family, &[0]).await else {
+                                    tracing::warn!(?path, "relay için soket açılamadı");
+                                    continue;
+                                };
+                                let sock = Arc::new(sock);
+                                let task =
+                                    tokio::spawn(udp_read_loop(path, sock.clone(), chans.clone()));
+                                if let Some(old) = paths.insert(path, Path::Udp { sock, task }) {
+                                    old.close();
+                                }
+                                tracing::debug!(?path, "relay için yeni soket (aile/taşıma değişti)");
+                            }
                             let mut t = TurnClient::new(cfg.server, &cfg.username, &cfg.password);
                             t.allocate(now);
                             turns.insert(path, t);
-                            pump_turn(path, &mut turns, &paths, &mut session, now).await;
+                            if pump_turn(path, &mut turns, &paths, &mut session, now).await {
+                        relay_failed.push(path);
+                    }
                         }
                         relay = Some(cfg);
                     }
@@ -567,6 +612,21 @@ async fn run(
                     if let Some(r) = relay.as_mut() {
                         r.username = username;
                         r.password = password;
+                        // Başarısız allocation'ları yeni kimlikle (yeni kota) yeniden dene.
+                        let now = clock.now_ms();
+                        for path in std::mem::take(&mut relay_failed) {
+                            if !paths.contains_key(&path) {
+                                continue;
+                            }
+                            tracing::debug!(?path, "relay yeniden isteniyor (yeni kimlik)");
+                            let mut t = TurnClient::new(r.server, &r.username, &r.password);
+                            t.allocate(now);
+                            turns.insert(path, t);
+                            if pump_turn(path, &mut turns, &paths, &mut session, now).await {
+                                relay_failed.push(path);
+                            }
+                        }
+                        relay_failed_told = relay_failed.len();
                     }
                 }
                 Some(Command::Close) => session.close(clock.now_ms()),
@@ -586,7 +646,9 @@ async fn run(
                     if let Some(t) = turns.get_mut(&path) {
                         t.handle_timeout(now);
                     }
-                    pump_turn(path, &mut turns, &paths, &mut session, now).await;
+                    if pump_turn(path, &mut turns, &paths, &mut session, now).await {
+                        relay_failed.push(path);
+                    }
                 }
                 session.handle_timeout(now);
             }
@@ -607,16 +669,17 @@ async fn run(
 }
 
 /// Bir relay yolunun TURN istemcisini işletir: sunucuya gidecekleri yazar, olayları oturuma
-/// iletir (relay adresi geldi → yol hazır + yerel aday; kalıcı hata → yol kurulamadı).
+/// iletir (relay adresi geldi → yol hazır + yerel aday). Allocation kalıcı olarak
+/// başarısızsa `true` döner.
 async fn pump_turn(
     path: PathId,
     turns: &mut HashMap<PathId, TurnClient>,
     paths: &HashMap<PathId, Path>,
     session: &mut Session,
     now: u64,
-) {
+) -> bool {
     let (Some(t), Some(Path::Udp { sock, .. })) = (turns.get_mut(&path), paths.get(&path)) else {
-        return;
+        return false;
     };
     while let Some(p) = t.poll_transmit() {
         if let Err(e) = sock.send_to(&p, t.server()).await {
@@ -647,12 +710,23 @@ async fn pump_turn(
         }
     }
     if failed {
+        // Oturum kapatılmaz: yol hazır olmaz, uygulama yeni kimlik bilgisi verince yeniden
+        // denenir (ör. ağ değişiminde eski ağın bırakılamayan allocation'ları kotayı
+        // doldurur: 486; yeni kullanıcı adı yeni kota demektir).
         turns.remove(&path);
-        session.on_bind_failed(path);
     }
+    failed
 }
 
 // ---------------------------------------------------------------- UDP
+
+/// `addr`'ın ailesinden "her adres" (0.0.0.0 ya da ::).
+fn unspecified_for(addr: SocketAddr) -> IpAddr {
+    match addr {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }
+}
 
 async fn bind_udp(ip: IpAddr, candidates: &[u16]) -> Option<UdpSocket> {
     for &port in candidates {

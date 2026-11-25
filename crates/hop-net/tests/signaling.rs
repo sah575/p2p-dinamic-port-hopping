@@ -424,3 +424,94 @@ async fn wait_reconnect(ev: &mut UnboundedReceiver<Event>) -> bool {
         }
     }
 }
+
+/// Bağlantıları istendiğinde **sessizce** donduran vekil: soketler açık kalır ama veri
+/// geçmez (ağ değişiminde eski adresle kalan TCP bağlantısı gibi; FIN/RST gelmez).
+async fn freezing_proxy(target: String) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let frozen: Arc<AtomicBool> = Arc::default();
+    let f = frozen.clone();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            // Yeni bağlantı her zaman çalışır (yeni ağ); yalnızca o andaki eskiler donar.
+            let gen_frozen = Arc::new(AtomicBool::new(false));
+            let (fc, target) = (f.clone(), target.clone());
+            tokio::spawn(async move {
+                let f = fc;
+                let Ok(out) = TcpStream::connect(&target).await else {
+                    return;
+                };
+                let (mut ir, mut iw) = inbound.into_split();
+                let (mut or, mut ow) = out.into_split();
+                let mine = gen_frozen.clone();
+                let watch = async {
+                    loop {
+                        if f.load(Ordering::SeqCst) {
+                            mine.store(true, Ordering::SeqCst);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                let up = async {
+                    let mut b = [0u8; 4096];
+                    while let Ok(n) = ir.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !gen_frozen.load(Ordering::SeqCst)
+                            && ow.write_all(&b[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
+                let down = async {
+                    let mut b = [0u8; 4096];
+                    while let Ok(n) = or.read(&mut b).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !gen_frozen.load(Ordering::SeqCst)
+                            && iw.write_all(&b[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
+                tokio::join!(watch, up, down);
+            });
+            // Donma isteği yeni bağlantılara uygulanmaz.
+            f.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (addr, frozen)
+}
+
+/// Faz 3.10'da bulunan: ağ değişiminde sinyal bağlantısı sessizce ölür; `check` ile birkaç
+/// saniyede fark edilip yeniden bağlanılır (düzenli ping'i, ≥ 25 sn, beklemeden).
+#[tokio::test]
+async fn check_detects_silently_dead_connection() {
+    let (addr, pin) = start_server(open()).await;
+    let (paddr, frozen) = freezing_proxy(addr).await;
+    let (c, mut ev, _) = client(fast(&paddr, pin)).await;
+    c.register(None, Some("donmus")).await.unwrap();
+    // Canlı bağlantıda sınama bir şey değiştirmez.
+    c.check(Duration::from_millis(500));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(ev.try_recv().is_err(), "canlı bağlantı koparılmamalı");
+    // Bağlantı sessizce donar (FIN/RST yok).
+    frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t0 = std::time::Instant::now();
+    c.check(Duration::from_millis(500));
+    assert!(matches!(next(&mut ev).await, Event::Disconnected { .. }));
+    assert!(matches!(next(&mut ev).await, Event::Connected { .. }));
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // Yeni bağlantı çalışıyor.
+    assert!(c.friends().await.unwrap().is_empty());
+}

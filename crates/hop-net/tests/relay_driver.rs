@@ -41,6 +41,7 @@ fn hello() -> LocalHello {
 #[derive(Default)]
 struct Alloc {
     relay: Option<Arc<UdpSocket>>,
+    user: String,
     perms: HashSet<IpAddr>,
     /// karşı → kanal
     channels: HashMap<SocketAddr, u16>,
@@ -52,11 +53,18 @@ struct Stats {
     max_live: usize,
     total: usize,
     released: usize,
+    rejected: usize,
 }
 
 type Allocs = Arc<Mutex<HashMap<SocketAddr, Alloc>>>;
 
 async fn fake_turn() -> (SocketAddr, Arc<Mutex<Stats>>) {
+    fake_turn_with(usize::MAX).await
+}
+
+/// `quota`: kullanıcı adı başına en çok açık allocation (coturn `user-quota`; aşılırsa 486).
+/// İstekler önce 401 ile kimlik ister (kullanıcı adı ancak böyle öğrenilir).
+async fn fake_turn_with(quota: usize) -> (SocketAddr, Arc<Mutex<Stats>>) {
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = sock.local_addr().unwrap();
     let stats = Arc::new(Mutex::new(Stats::default()));
@@ -103,9 +111,36 @@ async fn fake_turn() -> (SocketAddr, Arc<Mutex<Stats>>) {
                 let _ = relay.send_to(d, peer).await;
                 continue;
             }
+            let err = |code: u16, auth: bool| {
+                let mut m = Message::new(Class::Error, req.method, req.txid);
+                m.add(
+                    attr::ERROR_CODE,
+                    vec![0, 0, (code / 100) as u8, (code % 100) as u8],
+                );
+                if auth {
+                    m.add(attr::REALM, &b"hop"[..]).add(attr::NONCE, &b"n1"[..]);
+                }
+                m.encode(None, false)
+            };
+            let Some(user) = req.text(attr::USERNAME) else {
+                let _ = sock.send_to(&err(401, true), client).await;
+                continue;
+            };
             let mut resp = Message::new(Class::Success, req.method, req.txid);
             match req.method {
                 method::ALLOCATE => {
+                    let fresh = !allocs.lock().unwrap().contains_key(&client);
+                    let used = allocs
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter(|a| a.user == user)
+                        .count();
+                    if fresh && used >= quota {
+                        st.lock().unwrap().rejected += 1;
+                        let _ = sock.send_to(&err(486, false), client).await;
+                        continue;
+                    }
                     let exists = allocs
                         .lock()
                         .unwrap()
@@ -119,6 +154,7 @@ async fn fake_turn() -> (SocketAddr, Arc<Mutex<Stats>>) {
                                 client,
                                 Alloc {
                                     relay: Some(r.clone()),
+                                    user: user.clone(),
                                     ..Alloc::default()
                                 },
                             );
@@ -333,6 +369,18 @@ fn start_direct(c: Connected, clock: MonoClock) -> SessionHandle {
 /// Sessizlik sinyal bağından koordine edilir, iki taraf relay'e yükselir ve mesajlar sürer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dead_direct_path_upgrades_to_relay() {
+    upgrade_case("127.0.0.1:0").await;
+}
+
+/// Gerçek ağ değişiminde (3.10) bulunan: oturum IPv6 ile kurulmuş (Wi‑Fi), yeni ağda IPv6
+/// yok ve TURN sunucusu IPv4. Relay'e yükselirken IPv6 soketleri TURN'e ulaşamaz; sürücü
+/// ana yolları sunucunun ailesinde yeni soketlerle değiştirmeli.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_session_upgrades_to_ipv4_relay() {
+    upgrade_case("[::1]:0").await;
+}
+
+async fn upgrade_case(listen: &str) {
     // Engel doğrudan (TURN'süz) ana ve acil yollara uygulanır; relay yolları etkilenmez.
     let blocked: Vec<String> = (3..40).map(|s| s.to_string()).collect();
     // Süreç geneli: öbür test (relay_mode_hops_through_turn) yalnızca relay yolu kullanır,
@@ -343,9 +391,7 @@ async fn dead_direct_path_upgrades_to_relay() {
     let alice = Identity::generate(1);
     let bob = Identity::generate(1);
     let clock = MonoClock::new();
-    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let listener = LanListener::bind(listen.parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let contacts = vec![alice.public().clone()];
     let (ca, cb) = tokio::join!(
@@ -409,6 +455,112 @@ async fn dead_direct_path_upgrades_to_relay() {
     // Kesinti sırasında gönderilenler ARQ ile sonradan gelir (son saniyedeki hariç).
     assert!(
         b_got.len() + 1 >= sent && a_got.len() + 1 >= sent,
+        "{} {} / {sent}",
+        b_got.len(),
+        a_got.len()
+    );
+    let _ = timeout(Duration::from_secs(1), ha.commands.send(Command::Close)).await;
+}
+
+fn start_relay(c: Connected, clock: MonoClock, turn: SocketAddr, user: &str) -> SessionHandle {
+    let e = c.established;
+    let session = Session::new(
+        &e.secret,
+        e.local_index,
+        e.params,
+        turn.ip(),
+        c.epoch_ms,
+        clock.now_ms(),
+    );
+    driver::spawn_with(
+        session,
+        turn.ip(),
+        clock,
+        DriverOptions {
+            relay: Some(RelayConfig {
+                server: turn,
+                username: user.into(),
+                password: "p".into(),
+            }),
+            ..DriverOptions::default()
+        },
+    )
+}
+
+/// Gerçek WAN denemesinde (3.10) bulunan: ağ değişiminde eski ağın allocation'ları
+/// bırakılamaz, coturn kotası (kullanıcı adı başına) dolar ve yeni allocation 486 alır.
+/// Oturum kapanmamalı: sürücü `RelayFailed` bildirir, yeni kimlik bilgisiyle (yeni kullanıcı
+/// adı = yeni kota) yeniden dener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_quota_rejection_recovers_with_fresh_credentials() {
+    // Taraf başına aynı anda 3 allocation gerekir; kota 2 → her birkaç adımda bir 486.
+    let (turn, stats) = fake_turn_with(2).await;
+    let alice = Identity::generate(1);
+    let bob = Identity::generate(1);
+    let clock = MonoClock::new();
+    let listener = LanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let contacts = vec![alice.public().clone()];
+    let (ca, cb) = tokio::join!(
+        lan::connect(addr, &alice, bob.public(), hello(), &clock),
+        listener.accept(&bob, &contacts, hello(), &clock)
+    );
+    let mut ha = start_relay(ca.unwrap(), clock, turn, "a0");
+    let mut hb = start_relay(cb.unwrap(), clock, turn, "b0");
+    let (mut a_got, mut b_got, mut failed) = (Vec::new(), Vec::new(), 0);
+    let (mut na, mut nb) = (0, 0);
+    let mut sent = 0;
+    let end = tokio::time::Instant::now() + Duration::from_secs(14);
+    let mut tick = tokio::time::interval(Duration::from_millis(1_000));
+    while tokio::time::Instant::now() < end {
+        tokio::select! {
+            _ = tick.tick() => {
+                ha.commands.send(Command::Send(format!("a{sent}").into_bytes())).await.unwrap();
+                hb.commands.send(Command::Send(format!("b{sent}").into_bytes())).await.unwrap();
+                sent += 1;
+            }
+            Some(ev) = ha.events.recv() => match ev {
+                Event::LocalCandidates { step: 0, candidates } => {
+                    hb.commands.send(Command::PeerCandidates { step: 0, candidates }).await.unwrap();
+                }
+                Event::RelayFailed => {
+                    failed += 1;
+                    na += 1;
+                    let cmd = Command::RelayCredentials { username: format!("a{na}"), password: "p".into() };
+                    ha.commands.send(cmd).await.unwrap();
+                }
+                Event::Message(m) => a_got.push(m),
+                Event::Closed(r) => panic!("A kapandı: {r:?}"),
+                _ => {}
+            },
+            Some(ev) = hb.events.recv() => match ev {
+                Event::LocalCandidates { step: 0, candidates } => {
+                    ha.commands.send(Command::PeerCandidates { step: 0, candidates }).await.unwrap();
+                }
+                Event::RelayFailed => {
+                    failed += 1;
+                    nb += 1;
+                    let cmd = Command::RelayCredentials { username: format!("b{nb}"), password: "p".into() };
+                    hb.commands.send(cmd).await.unwrap();
+                }
+                Event::Message(m) => b_got.push(m),
+                Event::Closed(r) => panic!("B kapandı: {r:?}"),
+                _ => {}
+            },
+        }
+    }
+    let rejected = stats.lock().unwrap().rejected;
+    println!(
+        "mesaj A→B {}/{sent}, B→A {}/{sent}; 486 {rejected}, RelayFailed {failed}",
+        b_got.len(),
+        a_got.len()
+    );
+    assert!(rejected > 0, "kota aşımı olmalı");
+    assert!(failed > 0);
+    assert!(
+        b_got.len() + 2 >= sent && a_got.len() + 2 >= sent,
         "{} {} / {sent}",
         b_got.len(),
         a_got.len()

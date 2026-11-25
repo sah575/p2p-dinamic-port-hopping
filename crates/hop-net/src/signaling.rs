@@ -178,6 +178,9 @@ enum Cmd {
         msg: ClientMsg,
         reply: oneshot::Sender<Result<ServerMsg, SignalError>>,
     },
+    /// Bağlantıyı sına: ping, `timeout` içinde cevap yoksa bağlantı kopmuş sayılır ve hemen
+    /// yeniden bağlanılır.
+    Check(Duration),
     Shutdown,
 }
 
@@ -238,6 +241,14 @@ impl SignalClient {
             Ok(Ok(ConnState::Stopped(r))) => Err(SignalError::Stopped(r)),
             Ok(Ok(_)) => Ok(()),
         }
+    }
+
+    /// Bağlantının canlı olduğunu hızlıca sınar (ör. ağ değişiminden şüphelenince): `timeout`
+    /// içinde ping cevabı gelmezse bağlantı bırakılır ve hemen yeniden kurulur. TCP, eski
+    /// ağın adresiyle ölmüş bir bağlantıyı ancak düzenli ping'in zaman aşımında (≥ 25 sn)
+    /// fark ederdi. Beklemez; sonucu `Disconnected`/`Connected` olaylarından izlenir.
+    pub fn check(&self, timeout: Duration) {
+        let _ = self.cmd.try_send(Cmd::Check(timeout));
     }
 
     pub async fn shutdown(&self) {
@@ -476,6 +487,8 @@ impl Actor {
                     Some(Cmd::Request { reply, .. }) => {
                         let _ = reply.send(Err(SignalError::NotConnected));
                     }
+                    // Ağ değişmiş olabilir: bekleme süresini kısa kes, hemen yeniden dene.
+                    Some(Cmd::Check(_)) => return None,
                 },
             }
         }
@@ -572,10 +585,38 @@ impl Actor {
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Cevabı beklenen ping: (id, gönderilme anı).
         let mut ping_out: Option<(u64, tokio::time::Instant)> = None;
+        // Sınama (`Cmd::Check`): bu ana kadar ping cevabı gelmezse bağlantı kopmuş sayılır.
+        let mut check_until: Option<tokio::time::Instant> = None;
 
         let end = loop {
+            let check_wait = async {
+                match check_until {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
+                _ = check_wait => {
+                    if ping_out.is_some() {
+                        break End::Lost("bağlantı sınaması cevapsız kaldı".into());
+                    }
+                    check_until = None;
+                }
                 cmd = self.cmds.recv() => match cmd {
+                    Some(Cmd::Check(timeout)) => {
+                        if check_until.is_some() {
+                            continue;
+                        }
+                        if ping_out.is_none() {
+                            let id = next_id;
+                            next_id += 1;
+                            if let Err(End::Lost(e)) = send(&mut ws, Some(id), &ClientMsg::Ping).await {
+                                break End::Lost(e);
+                            }
+                            ping_out = Some((id, tokio::time::Instant::now()));
+                        }
+                        check_until = Some(tokio::time::Instant::now() + timeout);
+                    }
                     None | Some(Cmd::Shutdown) => {
                         let _ = ws.close(None).await;
                         break End::Stop(StopReason::Shutdown);
@@ -620,7 +661,10 @@ impl Actor {
                         }
                     };
                     match env.id {
-                        Some(id) if ping_out.is_some_and(|(p, _)| p == id) => ping_out = None,
+                        Some(id) if ping_out.is_some_and(|(p, _)| p == id) => {
+                            ping_out = None;
+                            check_until = None;
+                        }
                         Some(id) => {
                             if let Some(reply) = pending.remove(&id) {
                                 let _ = reply.send(match env.body {

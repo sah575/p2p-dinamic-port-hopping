@@ -614,12 +614,18 @@ pub fn spawn_link_bridge(
     tx
 }
 
+/// Sinyal bağlantısı sınamasında ping cevabının bekleneceği süre (mobil ağda RTT birkaç
+/// yüz ms olabilir).
+const SIGNAL_CHECK: Duration = Duration::from_secs(3);
+
 /// Sohbet döngüsünün sunucu tarafı: sinyal bağı ve relay'e yükselme (Faz 3.8).
 pub struct WanCtl {
     link: mpsc::UnboundedSender<hop_core::control::ControlMsg>,
     sig: SignalClient,
     cmds: mpsc::Sender<hop_net::driver::Command>,
     relay_asked: bool,
+    /// Son "yeni kimlik bilgisi" isteği (reddedilen allocation sonrası; sık istenmesin).
+    last_refresh: Option<std::time::Instant>,
 }
 
 impl WanCtl {
@@ -638,6 +644,7 @@ impl WanCtl {
             sig,
             cmds,
             relay_asked: relay_active,
+            last_refresh: None,
         }
     }
 
@@ -658,6 +665,36 @@ impl WanCtl {
             }
             Event::Signal(msg) => {
                 let _ = self.link.send(msg.clone());
+            }
+            // Yol sessiz: ağ değişmiş olabilir. Sinyal bağlantısı eski ağın adresiyle sessizce
+            // ölmüş olabilir; acil durum mesajları ve relay kimlik bilgisi ona bağlı → hemen sına.
+            Event::PeerSilent(true) => self.sig.check(SIGNAL_CHECK),
+            Event::RelayFailed => {
+                self.sig.check(SIGNAL_CHECK);
+                let recent = self
+                    .last_refresh
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                if recent {
+                    return;
+                }
+                self.last_refresh = Some(std::time::Instant::now());
+                let (sig, cmds) = (self.sig.clone(), self.cmds.clone());
+                tokio::spawn(async move {
+                    match sig.turn_credentials().await {
+                        Ok(c) => {
+                            tracing::info!(
+                                "relay reddedildi, yeni kimlik bilgisiyle yeniden deneniyor"
+                            );
+                            let _ = cmds
+                                .send(hop_net::driver::Command::RelayCredentials {
+                                    username: c.username,
+                                    password: c.password,
+                                })
+                                .await;
+                        }
+                        Err(e) => tracing::warn!("relay kimlik bilgisi alınamadı: {e}"),
+                    }
+                });
             }
             Event::NeedRelay if !self.relay_asked => {
                 self.relay_asked = true;
