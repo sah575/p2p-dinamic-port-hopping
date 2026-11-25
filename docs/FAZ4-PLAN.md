@@ -101,7 +101,7 @@ Ekranlar:
 | 4.1 ✅ | `hop-app` çekirdeği: Store/Mailbox taşıma, çok oturumlu `Node`, komut/olay API'si; CLI'nin buna geçişi (davranış aynı, tüm testler geçer) | yeni | — | 3 gün |
 | 4.2 ✅ | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
 | 4.3 ✅ | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
-| 4.4 | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
+| 4.4 ✅ | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
 | 4.5 | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #54 | 4.3 | 4 gün |
 | 4.6 | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
 | 4.7 | Testler + gerçek deneme (Mac uygulaması ↔ Kali uygulaması, Mac ↔ CLI) + dokümanlar | yeni | hepsi | 1,5 gün |
@@ -172,6 +172,17 @@ açılınca oturum boşta kalma süresiyle ölüyor.
 
 ### 4.4 QR ile eşleştirme (ayrıntı, §4.2)
 
+**Yapıldı (2026-11-25, #26):**
+- QR eşleştirme **ek bir yoldur**: nickname ile arama/istek/kabul, güvenlik numarası ve LAN `hop pair` aynen duruyor.
+- Bağlantı: `hop2://pair?k=<kimlik>&s=<sunucu>&p=sha256:<parmak izi>&t=<16 bayt kod>&n=<nickname>`; okuyan taraf kimliği QR'dan alır (sertifika doğrulanır, sunucuya güvenilmez) ve kişiyi `Source::Qr`, doğrulanmış kaydeder.
+- **Kanıt:** `HMAC-SHA256(kod, "hop/v2 pair" ‖ okuyanın kimliği)` arkadaşlık isteğine eklenir. Kod sunucuya gitmez; kanıt okuyanın kimliğine bağlı olduğu için sunucu ya da isteği gören biri onu kendi kimliğiyle kullanamaz.
+- **Sunucu değişikliği (VDS'ye kuruldu, onayla):** `FriendRequest` ve `FriendRequestIn`'e isteğe bağlı `proof` (≤ 64 bayt); yalnızca o an çevrimiçi olan karşıya iletilir, veritabanına yazılmaz; eski istemci/sunucu alanı yok sayar (eski sunucuda QR isteği normal istek olur).
+- Daveti gösteren düğüm: kanıt geçerli ve süresi dolmamış bir koda uyarsa kodu harcar, isteği kendiliğinden kabul eder, kişiyi doğrulanmış kaydeder (`NodeEvent::Paired`); uymazsa normal istek (elle kabul). Kodlar tek kullanımlık, 10 dk, `pair_offers` (0600).
+- CLI: `hop qr` (terminalde QR + bağlantı, eşleşmeyi bekler), `hop scan <bağlantı>`. Masaüstü: `pair_offer` (SVG QR, `data:` URL) ve `pair_join` komutları, geçici arayüzde "QR göster" / "QR ile ekle".
+- Testler: bağlantı/kanıt/kod birim testleri; uçtan uca (iki yabancı → doğrulanmış arkadaş + sohbet; kodun ikinci kullanımı, değiştirilmiş kod ve başka sunucunun QR'ı kendiliğinden kabul edilmez); sunucu (kanıt iletimi, 64 bayt sınırı); CLI süreçleriyle `qr` + `scan`. Mac ve Linux 270 test, masaüstü Kali'de de derleniyor.
+- Gerçek deneme (VDS, güncel sunucu): Mac `hop qr` ↔ Kali `hop scan`: iki taraf saniyeler içinde arkadaş ve doğrulanmış (✓), güvenlik numarası gerekmedi.
+- Kalan: mobilde kamerayla okuma (Faz 5); masaüstünde ekran görüntüsünden QR okuma yok (bağlantı yapıştırılıyor).
+
 - A "QR göster" der: `hop2://pair?id=<PeerId>&k=<id_sign_pub>&s=<sunucu:port>&p=<sunucu parmak izi>&t=<token>`.
   Token: 16 bayt rastgele, tek kullanımlık, 10 dk geçerli, A'nın deposunda.
 - B QR'ı okur (masaüstünde: bağlantıyı yapıştırma ya da ekran görüntüsünden okuma; mobilde kamera,
@@ -183,7 +194,7 @@ açılınca oturum boşta kalma süresiyle ölüyor.
 - A token'ı doğrularsa isteği **kendiliğinden kabul eder** ve B'yi doğrulanmış olarak işaretler
   (B'nin kimliği Noise el sıkışmasında kanıtlanır). Yanlış/eski token → istek normal istek gibi
   bekler (otomatik kabul yok).
-- Sunucu protokolünde değişiklik gerekmez (token sinyal blob'unda gider).
+- ~~Sunucu protokolünde değişiklik gerekmez (token sinyal blob'unda gider).~~ **Düzeltme:** sunucu arkadaş olmayanlar arasında sinyal taşımadığı için kanıt arkadaşlık isteğine eklendi (aşağıda).
 - Saldırı yüzeyi: QR'ı gören biri token'ı kullanabilir → tek kullanımlık + kısa ömür + A'nın
   ekranında "X seni ekledi" bildirimi.
 
