@@ -102,7 +102,7 @@ Ekranlar:
 | 4.2 ✅ | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
 | 4.3 ✅ | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
 | 4.4 ✅ | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
-| 4.5 | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #54 | 4.3 | 4 gün |
+| 4.5 ✅ | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #54 | 4.3 | 4 gün |
 | 4.6 | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
 | 4.7 | Testler + gerçek deneme (Mac uygulaması ↔ Kali uygulaması, Mac ↔ CLI) + dokümanlar | yeni | hepsi | 1,5 gün |
 
@@ -169,6 +169,15 @@ açılınca oturum boşta kalma süresiyle ölüyor.
 - Gerçek deneme (Mac'te uygulama, ayrı test hesabıyla ↔ Kali CLI, VDS sunucusu): Kali'nin mesajları pencerede aktı, kullanıcının pencereden yazdığı mesajlar Kali'ye ulaştı ve ✓✓ makbuzları geldi (IPv6 doğrudan).
 - Linux: CI'da `desktop` işi (WebKitGTK paketleriyle derleme, clippy, test). Kali'de çalıştırmak için `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev` gerekir.
 - Kurulum ekranı (kimlik oluşturma, davet ile kayıt) 4.5'e kaldı; şimdilik kimlik ve sunucu CLI ile ayarlanır.
+
+### 4.5 Arayüz (yapıldı, 2026-11-25, #54)
+
+- `desktop/ui-src/`: Svelte 5 + TypeScript + Vite (K7); çıktı `desktop/ui/` (git'te yok; `npm ci && npm run build`, CI'da da). `withGlobalTauri` kapalı, `@tauri-apps/api` ile tipli IPC (`src/lib/api.ts`, Rust tarafıyla aynı biçimler).
+- Ekranlar: **kurulum** (kimlik → varsayılan sunucu (K10) ya da başka → kullanıcı adı + davet ile hesap); **kişiler** (çevrimiçi, doğrulanmamış işareti, P2P/relay rozeti, okunmamış sayısı, bekleyen istek rozeti); **sohbet** (⏳ ✓ ✓✓, çevrimdışına kuyruk); **bağlantı paneli** (doğrudan/relay/yeniden bağlanılıyor, adım, taşıma, yerel → karşı port, son 12 port değişimi şeridi); **arkadaş ekle** (kullanıcı adıyla arama + güvenlik numarası + istek, gelen/giden istekler, QR göster, QR ile ekle); **kişi ayrıntısı** (güvenlik numarası 5'li gruplar, doğrulama); **ayarlar** (taşıma, port değiştirme aralığı, bildirim ve içerik önizleme, cihaz bilgisi).
+- v1 görsel kimliği (koyu yüzeyler, mavi vurgu, eş genişlikli etiketler); uzak yazı tipi yok (CSP). Kullanıcı içeriği yalnızca metin olarak (Svelte kaçışlı).
+- Arka uç: `hop_app::account` (arama, istek, bekleyenler, kabul/ret, ayrıntı, doğrulama; CLI ile aynı TOFU kuralları), masaüstünde `setup.rs` komutları, `desktop.json` ayarları (taşıma ve aralık yeni oturumlarda).
+- Testler: durum mantığı (vitest, 6), `svelte-check` 0 hata/uyarı, `account` uçtan uca testi; CI `desktop` işi arayüzü de derler ve sınar.
+- Gerçek deneme: kullanıcı kurulumu arayüzden yaptı (varsayılan sunucu, davetle hesap), Kali'nin `hop qr` bağlantısını “QR ile ekle”ye yapıştırarak eşleşti, mesajı kuyruktan teslim edildi, Kali'nin cevapları ve canlı mesajlar geldi. Geri bildirim: taşıma ayarındaki "yalnızca doğrudan yolda" ifadesi anlaşılmadı → açıklama metni ve "TCP tercih et" adı.
 
 ### 4.4 QR ile eşleştirme (ayrıntı, §4.2)
 

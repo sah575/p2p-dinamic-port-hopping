@@ -1,0 +1,159 @@
+// Arayüz ↔ çekirdek sözleşmesi (desktop/src/ipc.rs ve setup.rs ile aynı biçimler).
+// Yalnızca Tauri IPC: HTTP yok.
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export interface Status {
+  configured: boolean;
+  online: boolean;
+  peer_id: string | null;
+  nickname: string | null;
+  error: string | null;
+}
+
+export interface Contact {
+  name: string;
+  peer_id: string;
+  nickname: string | null;
+  verified: boolean;
+  online: boolean;
+}
+
+export type MsgStatus = "queued" | "sent" | "delivered";
+
+export interface Msg {
+  id: string;
+  dir: "in" | "out";
+  text: string;
+  at_ms: number;
+  status: MsgStatus | null;
+}
+
+export interface PathStatus {
+  step: number;
+  transport: string;
+  local_port: number | null;
+  peer_addr: string;
+  rtt_ms: number | null;
+  emergency_level: number;
+  peer_loss_permille: number | null;
+}
+
+export interface PairOffer {
+  uri: string;
+  qr_data_url: string;
+  expires_ms: number;
+}
+
+export interface Setup {
+  has_identity: boolean;
+  has_server: boolean;
+  server: string | null;
+  registered: boolean | null;
+  nickname: string | null;
+  default_server: string;
+  default_pin: string;
+  running: boolean;
+}
+
+export interface Found {
+  peer_id: string;
+  nickname: string;
+  safety_number: string;
+  contact: string | null;
+  verified: boolean;
+}
+
+export interface Pending {
+  peer_id: string;
+  nickname: string | null;
+  incoming: boolean;
+  warning: string | null;
+}
+
+export interface Detail {
+  name: string;
+  peer_id: string;
+  nickname: string | null;
+  verified: boolean;
+  source: "qr" | "server" | "pair" | "manual" | "unknown";
+  safety_number: string;
+}
+
+export interface Settings {
+  mode: "auto" | "udp" | "tcp";
+  interval_s: number;
+  notifications: boolean;
+  preview: boolean;
+}
+
+export interface AppInfo {
+  peer_id: string | null;
+  nickname: string | null;
+  server: string | null;
+  key_store: string | null;
+  home: string;
+}
+
+/** `hop://event` olayları (ipc.rs `UiEvent`). */
+export type UiEvent =
+  | { type: "online"; peer_id: string; nickname: string | null }
+  | { type: "server_lost"; error: string }
+  | { type: "server_back" }
+  | { type: "stopped"; reason: string }
+  | { type: "friend_request"; peer_id: string; nickname: string | null }
+  | { type: "friend_added"; name: string }
+  | { type: "presence"; peer: string; name: string; online: boolean }
+  | { type: "warning"; text: string }
+  | { type: "delivering"; peer: string; name: string; pending: number }
+  | { type: "session_up"; peer: string; name: string; incoming: boolean }
+  | { type: "session_down"; peer: string; name: string }
+  | { type: "connect_failed"; peer: string; name: string; error: string }
+  | { type: "started"; peer: string; path: "direct" | "relay"; peer_ip: string; relay: string | null; interval_ms: number }
+  | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number }
+  | { type: "delivered"; peer: string; id: string }
+  | { type: "step"; peer: string; step: number; transport: string; local_port: number | null; peer_port: number }
+  | { type: "silent"; peer: string; silent: boolean }
+  | { type: "emergency"; peer: string; step: number; level: number }
+  | { type: "relay"; peer: string; state: "requested" | "active" | "error"; detail: string | null }
+  | { type: "closed"; peer: string; reason: string }
+  | { type: "network_changed" }
+  | { type: "woke"; slept_s: number }
+  | { type: "reconnecting"; peer: string; name: string; attempt: number }
+  | { type: "reconnect_gave_up"; peer: string; name: string }
+  | { type: "paired"; peer: string; name: string };
+
+export const api = {
+  status: () => invoke<Status>("status"),
+  contacts: () => invoke<Contact[]>("contacts"),
+  history: (peer: string) => invoke<Msg[]>("history", { peer }),
+  send: (peer: string, text: string) => invoke<"sent" | "queued" | "delivering">("send", { peer, text }),
+  connect: (peer: string) => invoke<void>("connect", { peer }),
+  pathStatus: (peer: string) => invoke<PathStatus | null>("path_status", { peer }),
+  pairOffer: () => invoke<PairOffer>("pair_offer"),
+  pairJoin: (link: string) => invoke<string>("pair_join", { link }),
+  setupStatus: () => invoke<Setup>("setup_status"),
+  createIdentity: () => invoke<{ peer_id: string; key_store: string }>("create_identity"),
+  setServer: (addr: string, pin: string) => invoke<void>("set_server", { addr, pin }),
+  register: (nickname: string, invite: string | null) =>
+    invoke<string | null>("register_account", { nickname, invite }),
+  start: () => invoke<void>("start"),
+  find: (nickname: string) => invoke<Found | null>("find", { nickname }),
+  sendRequest: (nickname: string) => invoke<{ name: string; added: boolean }>("send_request", { nickname }),
+  requests: () => invoke<Pending[]>("requests"),
+  respond: (peerId: string, accept: boolean) => invoke<string | null>("respond", { peerId, accept }),
+  contactDetail: (peerId: string) => invoke<Detail>("contact_detail", { peerId }),
+  setVerified: (peerId: string, verified: boolean) => invoke<void>("set_verified", { peerId, verified }),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),
+  appInfo: () => invoke<AppInfo>("app_info"),
+};
+
+export function onEvent(f: (e: UiEvent) => void): Promise<UnlistenFn> {
+  return listen<UiEvent>("hop://event", (ev) => f(ev.payload));
+}
+
+/** Tauri hata metni (komutlar `Result<_, String>` döner). */
+export function errText(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+}

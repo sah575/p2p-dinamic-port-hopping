@@ -37,6 +37,20 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui-src/package-lock.json
+      # Arayüz (Svelte + TS): tip denetimi, testler, derleme → desktop/ui (Tauri gömer).
+      - working-directory: desktop/ui-src
+        run: npm ci
+      - working-directory: desktop/ui-src
+        run: npm run check
+      - working-directory: desktop/ui-src
+        run: npm test
+      - working-directory: desktop/ui-src
+        run: npm run build
       - working-directory: desktop
         run: cargo fmt --check
       - working-directory: desktop

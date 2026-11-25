@@ -542,3 +542,56 @@ async fn qr_pairing_rejects_reuse_tampering_and_other_server() {
         n.shutdown().await;
     }
 }
+
+/// Faz 4.5: masaüstünün kullandığı hesap/arkadaşlık işlemleri (arama, istek, bekleyenler,
+/// kabul, ayrıntı, doğrulama) veri döner ve kişiyi sabitler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_find_request_accept_verify() {
+    use hop_app::account;
+    let (addr, pin) = start_server().await;
+    let a = user("acct", "ali", &addr, pin).await;
+    let b = user("acct", "banu", &addr, pin).await;
+    let (sa, sb) = (Store::new(a.clone()), Store::new(b.clone()));
+    let (ra, rb) = (
+        wan::connect(&sa).await.unwrap(),
+        wan::connect(&sb).await.unwrap(),
+    );
+    let ida = sa.load_identity().unwrap();
+
+    let f = account::find(&ra.sig, &sa, &ida, "banu")
+        .await
+        .unwrap()
+        .expect("bulunmalı");
+    assert_eq!(f.nickname, "banu");
+    assert_eq!(
+        f.safety_number.chars().filter(char::is_ascii_digit).count(),
+        25
+    );
+    assert!(f.contact.is_none());
+    assert!(account::find(&ra.sig, &sa, &ida, "yok_boyle")
+        .await
+        .unwrap()
+        .is_none());
+
+    let (name, added) = account::request(&ra.sig, &sa, "banu").await.unwrap();
+    assert_eq!((name.as_str(), added), ("banu", false));
+    let pend = account::requests(&rb.sig, &sb).await.unwrap();
+    assert_eq!(pend.len(), 1);
+    assert!(pend[0].incoming && pend[0].warning.is_none());
+    assert_eq!(pend[0].nickname.as_deref(), Some("ali"));
+    let got = account::respond(&rb.sig, &sb, &pend[0].peer_id, true)
+        .await
+        .unwrap();
+    assert_eq!(got.as_deref(), Some("ali"));
+
+    // Ayrıntı: iki tarafta aynı güvenlik numarası; doğrulama işareti.
+    let idb = sb.load_identity().unwrap();
+    let da = account::detail(&sa, ida.public(), &idb.peer_id().to_string()).unwrap();
+    let db = account::detail(&sb, idb.public(), &ida.peer_id().to_string()).unwrap();
+    assert_eq!(da.safety_number, db.safety_number);
+    assert!(!da.contact.verified);
+    account::set_verified(&sa, &idb.peer_id().to_string(), true).unwrap();
+    assert!(sa.contact("banu").unwrap().unwrap().verified);
+    ra.close().await;
+    rb.close().await;
+}

@@ -1822,6 +1822,8 @@ dependencies = [
  "data-encoding",
  "hop-app",
  "hop-core",
+ "hop-net",
+ "hop-proto",
  "serde",
  "serde_json",
  "tauri",

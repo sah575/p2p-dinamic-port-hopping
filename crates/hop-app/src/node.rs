@@ -269,6 +269,11 @@ impl Node {
         self.identity.peer_id()
     }
 
+    /// Kendi kimliğimiz (açık kısmı arayüze; gizli anahtar düğümden çıkmaz).
+    pub fn identity(&self) -> Arc<Identity> {
+        self.identity.clone()
+    }
+
     /// Sunucu istemcisi (arkadaşlık işlemleri, arama).
     pub fn signal(&self) -> &SignalClient {
         &self.sig

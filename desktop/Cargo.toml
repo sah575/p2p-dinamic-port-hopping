@@ -19,6 +19,8 @@ anyhow = "1.0.105"
 data-encoding = "2.11.1"
 hop-app = { path = "../crates/hop-app" }
 hop-core = { path = "../crates/hop-core" }
+hop-net = { path = "../crates/hop-net" }
+hop-proto = { path = "../crates/hop-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }

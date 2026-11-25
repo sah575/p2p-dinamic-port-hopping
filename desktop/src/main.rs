@@ -16,6 +16,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ipc;
+mod setup;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,15 +37,18 @@ use tokio::sync::Mutex;
 use ipc::{ContactDto, MsgDto, PathDto, StatusDto, UiEvent};
 
 /// Uygulama durumu.
-struct AppState {
+pub(crate) struct AppState {
     home: PathBuf,
     node: Mutex<Option<Node>>,
     status: Mutex<StatusDto>,
+    settings: Mutex<setup::Settings>,
+    /// Düğüm başlatıldı ya da başlatılıyor (iki kez başlamasın).
+    started: AtomicBool,
     /// "Çık" seçildi: pencere kapanınca uygulama gerçekten kapanır.
     quitting: AtomicBool,
 }
 
-type St<'a> = State<'a, Arc<AppState>>;
+pub(crate) type St<'a> = State<'a, Arc<AppState>>;
 
 fn home_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("HOP_HOME") {
@@ -54,10 +58,14 @@ fn home_dir() -> PathBuf {
     PathBuf::from(home).join(".hop")
 }
 
-fn node_opts() -> NodeOpts {
+fn node_opts(settings: &setup::Settings) -> NodeOpts {
     NodeOpts {
         hello: LocalHello {
-            params: SessionParams::desktop(),
+            params: SessionParams {
+                interval_ms: settings.interval_s.saturating_mul(1000),
+                mode: settings.mode(),
+                ..SessionParams::desktop()
+            },
             caps: Capabilities {
                 ipv6: false,
                 tcp_direct: true,
@@ -70,7 +78,7 @@ fn node_opts() -> NodeOpts {
     }
 }
 
-async fn node(state: &AppState) -> Result<Node, String> {
+pub(crate) async fn node(state: &AppState) -> Result<Node, String> {
     state
         .node
         .lock()
@@ -163,6 +171,20 @@ async fn pair_join(state: St<'_>, link: String) -> Result<String, String> {
 
 // ---------------------------------------------------------------- düğüm
 
+/// Düğümü (bir kez) başlatır.
+pub(crate) fn start_node(app: AppHandle, state: Arc<AppState>) {
+    if state.started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        run_node(app, state.clone()).await;
+        // Bitti (kurulum eksik, sunucuya bağlanılamadı ya da oturum durdu): yeniden
+        // başlatılabilsin.
+        *state.node.lock().await = None;
+        state.started.store(false, Ordering::SeqCst);
+    });
+}
+
 /// Düğümü başlatır ve olaylarını arayüze iletir.
 async fn run_node(app: AppHandle, state: Arc<AppState>) {
     let store = Store::new(state.home.clone());
@@ -183,7 +205,8 @@ async fn run_node(app: AppHandle, state: Arc<AppState>) {
         );
         return;
     }
-    let (node, mut events) = match Node::start(state.home.clone(), node_opts()).await {
+    let opts = node_opts(&*state.settings.lock().await);
+    let (node, mut events) = match Node::start(state.home.clone(), opts).await {
         Ok(x) => x,
         Err(e) => {
             let mut s = state.status.lock().await;
@@ -232,7 +255,15 @@ async fn run_node(app: AppHandle, state: Arc<AppState>) {
             continue;
         };
         if let UiEvent::Message { name, text, .. } = &ui {
-            notify_if_hidden(&app, name, text);
+            let s = state.settings.lock().await.clone();
+            if s.notifications {
+                let body = if s.preview {
+                    text.as_str()
+                } else {
+                    "yeni mesaj"
+                };
+                notify_if_hidden(&app, name, body);
+            }
         }
         let _ = app.emit(ipc::EVENT, ui);
     }
@@ -280,6 +311,8 @@ fn main() {
             error: None,
         }),
         quitting: AtomicBool::new(false),
+        settings: Mutex::new(setup::Settings::load(&home_dir())),
+        started: AtomicBool::new(false),
     });
 
     let app = tauri::Builder::default()
@@ -296,7 +329,21 @@ fn main() {
             connect,
             path_status,
             pair_offer,
-            pair_join
+            pair_join,
+            setup::get_settings,
+            setup::set_settings,
+            setup::setup_status,
+            setup::create_identity,
+            setup::set_server,
+            setup::register_account,
+            setup::start,
+            setup::find,
+            setup::send_request,
+            setup::requests,
+            setup::respond,
+            setup::contact_detail,
+            setup::set_verified,
+            setup::app_info
         ])
         .setup(move |app| {
             // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.
@@ -329,8 +376,7 @@ fn main() {
             }
             tray.build(app)?;
 
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(run_node(handle, state.clone()));
+            start_node(app.handle().clone(), state.clone());
             Ok(())
         })
         .on_window_event(|window, event| {

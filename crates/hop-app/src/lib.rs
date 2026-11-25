@@ -6,6 +6,7 @@
 //! oturum yöneten çevrimiçi düğüm ([`node`]). `hop` CLI'si ve masaüstü uygulaması bunun
 //! üzerine ince birer kabuktur.
 
+pub mod account;
 pub mod chat;
 pub mod messages;
 pub mod netwatch;

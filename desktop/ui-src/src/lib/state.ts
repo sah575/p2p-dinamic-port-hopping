@@ -1,0 +1,157 @@
+// Olaylardan arayüz durumu (saf fonksiyonlar; Svelte'ten bağımsız, test edilir).
+import type { Msg, UiEvent } from "./api";
+
+/** Bir kişiyle oturumun canlı yol bilgisi (bağlantı paneli). */
+export interface PathInfo {
+  kind: "direct" | "relay" | null;
+  peerIp: string | null;
+  relay: string | null;
+  step: number | null;
+  transport: string | null;
+  localPort: number | null;
+  peerPort: number | null;
+  intervalMs: number | null;
+  /** Son port değişimleri (en yeni sonda; en çok 12). */
+  hops: { step: number; localPort: number | null; peerPort: number }[];
+  silent: boolean;
+  emergency: number;
+  reconnecting: number | null;
+}
+
+export function emptyPath(): PathInfo {
+  return {
+    kind: null, peerIp: null, relay: null, step: null, transport: null, localPort: null,
+    peerPort: null, intervalMs: null, hops: [], silent: false, emergency: 0, reconnecting: null,
+  };
+}
+
+export interface Model {
+  /** peer → yol (yalnızca açık oturumlar). */
+  paths: Record<string, PathInfo>;
+  /** peer → okunmamış mesaj sayısı. */
+  unread: Record<string, number>;
+  /** peer → çevrimiçi. */
+  online: Record<string, boolean>;
+  /** Seçili kişinin mesajları. */
+  messages: Msg[];
+  selected: string | null;
+  serverOnline: boolean;
+  /** Gelen arkadaşlık isteği sayısı (rozet). */
+  incomingRequests: number;
+}
+
+export function emptyModel(): Model {
+  return { paths: {}, unread: {}, online: {}, messages: [], selected: null, serverOnline: false, incomingRequests: 0 };
+}
+
+const MAX_HOPS = 12;
+
+/** Olayı modele uygular (yeni nesne döner). Arayüzde bildirim/tazeleme gereken olaylar için
+ *  ikinci değer: ne yapılmalı. */
+export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
+  const n: Model = { ...m, paths: { ...m.paths }, unread: { ...m.unread }, online: { ...m.online } };
+  const path = (peer: string): PathInfo => (n.paths[peer] = { ...(n.paths[peer] ?? emptyPath()) });
+  switch (e.type) {
+    case "online":
+    case "server_back":
+      n.serverOnline = true;
+      return [n, { kind: "refresh_contacts" }];
+    case "server_lost":
+    case "stopped":
+      n.serverOnline = false;
+      return [n, null];
+    case "presence":
+      n.online[e.peer] = e.online;
+      return [n, null];
+    case "friend_request":
+      n.incomingRequests = m.incomingRequests + 1;
+      return [n, { kind: "toast", text: `${e.nickname ? "@" + e.nickname : e.peer_id} arkadaşlık isteği gönderdi` }];
+    case "friend_added":
+      return [n, { kind: "refresh_contacts" }];
+    case "paired":
+      return [n, { kind: "refresh_contacts", toast: `✓ ${e.name} ile QR eşleşmesi tamam (doğrulandı)` }];
+    case "started": {
+      const p = path(e.peer);
+      p.kind = e.path; p.peerIp = e.peer_ip; p.relay = e.relay; p.intervalMs = e.interval_ms;
+      p.silent = false; p.reconnecting = null;
+      return [n, null];
+    }
+    case "step": {
+      const p = path(e.peer);
+      p.step = e.step; p.transport = e.transport; p.localPort = e.local_port; p.peerPort = e.peer_port;
+      p.hops = [...p.hops, { step: e.step, localPort: e.local_port, peerPort: e.peer_port }].slice(-MAX_HOPS);
+      p.emergency = 0;
+      return [n, null];
+    }
+    case "silent":
+      path(e.peer).silent = e.silent;
+      return [n, null];
+    case "emergency":
+      path(e.peer).emergency = e.level;
+      return [n, null];
+    case "relay":
+      if (e.state === "active") {
+        const p = path(e.peer);
+        p.kind = "relay"; p.relay = e.detail;
+      }
+      return [n, null];
+    case "reconnecting":
+      path(e.peer).reconnecting = e.attempt;
+      return [n, null];
+    case "closed":
+      // Oturum kapandı; yeniden bağlanılıyorsa panel "yeniden bağlanılıyor" gösterir.
+      if (n.paths[e.peer]?.reconnecting == null) delete n.paths[e.peer];
+      return [n, null];
+    case "session_up":
+      path(e.peer).reconnecting = null;
+      return [n, null];
+    case "message":
+      if (e.peer === m.selected) {
+        n.messages = [...m.messages, { id: e.id, dir: "in", text: e.text, at_ms: e.at_ms, status: null }];
+      } else {
+        n.unread[e.peer] = (m.unread[e.peer] ?? 0) + 1;
+      }
+      return [n, null];
+    case "delivered":
+      if (e.peer === m.selected) {
+        n.messages = m.messages.map((x) => (x.id === e.id ? { ...x, status: "delivered" } : x));
+      }
+      return [n, null];
+    case "reconnect_gave_up":
+      return [n, { kind: "toast", text: `${e.name} ile bağlantı kurulamadı; mesajlar kuyrukta` }];
+    case "connect_failed":
+      return [n, { kind: "toast", text: `${e.name}: bağlantı kurulamadı` }];
+    case "warning":
+      return [n, { kind: "toast", text: e.text }];
+    default:
+      return [n, null];
+  }
+}
+
+export type Effect =
+  | { kind: "refresh_contacts"; toast?: string }
+  | { kind: "toast"; text: string };
+
+/** Kişi seçilince: geçmiş yüklenir, okunmamış sıfırlanır. */
+export function select(m: Model, peer: string, history: Msg[]): Model {
+  const unread = { ...m.unread };
+  delete unread[peer];
+  return { ...m, selected: peer, messages: history, unread };
+}
+
+/** 25 haneli güvenlik numarasını 5'li gruplara böler. */
+export function groupSafety(n: string): string[] {
+  const d = n.replace(/\s+/g, "");
+  const out: string[] = [];
+  for (let i = 0; i < d.length; i += 5) out.push(d.slice(i, i + 5));
+  return out;
+}
+
+export function statusMark(s: Msg["status"]): string {
+  return s === "delivered" ? "✓✓" : s === "sent" ? "✓" : s === "queued" ? "⏳" : "";
+}
+
+export function timeText(ms: number): string {
+  const d = new Date(ms);
+  return d.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+}

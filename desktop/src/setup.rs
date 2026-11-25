@@ -1,0 +1,363 @@
+//! Kurulum, arkadaşlık ve ayar komutları (Faz 4.5).
+//!
+//! Kurulum: kimlik oluştur → sunucu (varsayılan: proje sunucusu, K10) → davetle hesap aç;
+//! sonra düğüm başlar. Arkadaşlık işlemleri `hop_app::account` üzerinden (CLI ile aynı
+//! mantık: sunucudan gelen kimlik doğrulanır ve kişi listesiyle karşılaştırılır).
+
+use std::path::Path;
+use std::time::Duration;
+
+use hop_app::account;
+use hop_app::store::{KeyStore, Source, Store};
+use hop_core::config::Mode;
+use hop_net::signaling::ConnState;
+use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
+
+use crate::{node, St};
+
+/// Varsayılan sunucu (K10): proje sunucusu ve sertifika parmak izi.
+pub const DEFAULT_SERVER: &str = "188.132.198.43:443";
+pub const DEFAULT_PIN: &str =
+    "sha256:9dc9d5aab87ec68cb89415f7f242579db42a88b750cf28b2fd9d0276d5e4918d";
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn errc(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+// ---------------------------------------------------------------- ayarlar
+
+/// Masaüstü ayarları: `<klasör>/desktop.json`. Oturum ayarları yeni oturumlarda geçerli.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    /// `"auto"`, `"udp"`, `"tcp"`.
+    pub mode: String,
+    /// Port değiştirme aralığı (sn, 5–60).
+    pub interval_s: u32,
+    /// Pencere odakta değilken gelen mesaja bildirim.
+    pub notifications: bool,
+    /// Bildirimde mesaj içeriği gösterilsin mi (kilit ekranı gizliliği).
+    pub preview: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: "auto".into(),
+            interval_s: 10,
+            notifications: true,
+            preview: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(home: &Path) -> Self {
+        std::fs::read(home.join("desktop.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, home: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(home).map_err(err)?;
+        let body = serde_json::to_vec_pretty(self).map_err(err)?;
+        std::fs::write(home.join("desktop.json"), body).map_err(err)
+    }
+
+    pub fn mode(&self) -> Mode {
+        match self.mode.as_str() {
+            "udp" => Mode::Udp,
+            "tcp" => Mode::Tcp,
+            _ => Mode::Auto,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !matches!(self.mode.as_str(), "auto" | "udp" | "tcp") {
+            return Err("mod auto, udp ya da tcp olmalı".into());
+        }
+        if !(5..=60).contains(&self.interval_s) {
+            return Err("port değiştirme aralığı 5–60 sn olmalı".into());
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn get_settings(state: St<'_>) -> Result<Settings, String> {
+    Ok(state.settings.lock().await.clone())
+}
+
+#[tauri::command]
+pub async fn set_settings(state: St<'_>, settings: Settings) -> Result<(), String> {
+    settings.validate()?;
+    settings.save(&state.home)?;
+    *state.settings.lock().await = settings;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- kurulum
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SetupDto {
+    pub has_identity: bool,
+    pub has_server: bool,
+    pub server: Option<String>,
+    /// Hesap açık mı (`None`: bilinmiyor, sunucuya ulaşılamadı).
+    pub registered: Option<bool>,
+    pub nickname: Option<String>,
+    pub default_server: &'static str,
+    pub default_pin: &'static str,
+    /// Düğüm çalışıyor (kurulum tamam).
+    pub running: bool,
+}
+
+#[tauri::command]
+pub async fn setup_status(state: St<'_>) -> Result<SetupDto, String> {
+    let store = Store::new(state.home.clone());
+    let has_identity = store.has_identity();
+    let server = store.server().ok().map(|(a, _)| a);
+    let running = state.node.lock().await.is_some();
+    let mut dto = SetupDto {
+        has_identity,
+        has_server: server.is_some(),
+        server,
+        registered: None,
+        nickname: None,
+        default_server: DEFAULT_SERVER,
+        default_pin: DEFAULT_PIN,
+        running,
+    };
+    if running {
+        let s = state.status.lock().await;
+        dto.registered = Some(true);
+        dto.nickname = s.nickname.clone();
+        return Ok(dto);
+    }
+    if has_identity && dto.has_server {
+        // Hesap açık mı? Sunucuya kısa bir bağlantı.
+        if let Ok(Ok(r)) =
+            tokio::time::timeout(Duration::from_secs(8), hop_app::wan::connect(&store)).await
+        {
+            if let ConnState::Connected {
+                registered,
+                nickname,
+                ..
+            } = r.sig.state()
+            {
+                dto.registered = Some(registered);
+                dto.nickname = nickname;
+            }
+            r.close().await;
+        }
+    }
+    Ok(dto)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IdentityDto {
+    pub peer_id: String,
+    pub key_store: &'static str,
+}
+
+#[tauri::command]
+pub async fn create_identity(state: St<'_>) -> Result<IdentityDto, String> {
+    let store = Store::new(state.home.clone());
+    let (peer_id, ks) = account::create_identity(&store).map_err(errc)?;
+    Ok(IdentityDto {
+        peer_id: peer_id.to_string(),
+        key_store: ks.describe(),
+    })
+}
+
+#[tauri::command]
+pub async fn set_server(state: St<'_>, addr: String, pin: String) -> Result<(), String> {
+    let pin = hop_proto::tls::parse_pin(pin.trim()).map_err(err)?;
+    let addr = addr.trim().to_string();
+    if !addr.contains(':') {
+        return Err("adres `ip:port` biçiminde olmalı".into());
+    }
+    Store::new(state.home.clone())
+        .set_server(&addr, &pin)
+        .map_err(errc)
+}
+
+/// Hesap açar (davet kodu kapalı sunucuda gerekir) ve düğümü başlatır.
+#[tauri::command]
+pub async fn register_account(
+    app: AppHandle,
+    state: St<'_>,
+    nickname: String,
+    invite: Option<String>,
+) -> Result<Option<String>, String> {
+    let store = Store::new(state.home.clone());
+    let invite = invite.filter(|s| !s.trim().is_empty());
+    let nick = account::register(&store, nickname.trim(), invite.as_deref().map(str::trim))
+        .await
+        .map_err(errc)?;
+    crate::start_node(app, state.inner().clone());
+    Ok(nick)
+}
+
+/// Kurulum tamam (hesap zaten açıktı): düğümü başlat.
+#[tauri::command]
+pub async fn start(app: AppHandle, state: St<'_>) -> Result<(), String> {
+    crate::start_node(app, state.inner().clone());
+    Ok(())
+}
+
+// ---------------------------------------------------------------- arkadaşlar
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FoundDto {
+    pub peer_id: String,
+    pub nickname: String,
+    pub safety_number: String,
+    pub contact: Option<String>,
+    pub verified: bool,
+}
+
+#[tauri::command]
+pub async fn find(state: St<'_>, nickname: String) -> Result<Option<FoundDto>, String> {
+    let n = node(&state).await?;
+    let store = Store::new(state.home.clone());
+    let f = account::find(
+        n.signal(),
+        &store,
+        &n.identity(),
+        nickname.trim().trim_start_matches('@'),
+    )
+    .await
+    .map_err(errc)?;
+    Ok(f.map(|f| FoundDto {
+        peer_id: f.peer_id,
+        nickname: f.nickname,
+        safety_number: f.safety_number,
+        contact: f.contact,
+        verified: f.verified,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RequestDto {
+    pub name: String,
+    /// Karşı da istemişti: arkadaş olundu.
+    pub added: bool,
+}
+
+#[tauri::command]
+pub async fn send_request(state: St<'_>, nickname: String) -> Result<RequestDto, String> {
+    let n = node(&state).await?;
+    let store = Store::new(state.home.clone());
+    let (name, added) =
+        account::request(n.signal(), &store, nickname.trim().trim_start_matches('@'))
+            .await
+            .map_err(errc)?;
+    Ok(RequestDto { name, added })
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PendingDto {
+    pub peer_id: String,
+    pub nickname: Option<String>,
+    pub incoming: bool,
+    pub warning: Option<String>,
+}
+
+#[tauri::command]
+pub async fn requests(state: St<'_>) -> Result<Vec<PendingDto>, String> {
+    let n = node(&state).await?;
+    let store = Store::new(state.home.clone());
+    let list = account::requests(n.signal(), &store).await.map_err(errc)?;
+    Ok(list
+        .into_iter()
+        .map(|p| PendingDto {
+            peer_id: p.peer_id,
+            nickname: p.nickname,
+            incoming: p.incoming,
+            warning: p.warning,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn respond(
+    state: St<'_>,
+    peer_id: String,
+    accept: bool,
+) -> Result<Option<String>, String> {
+    let n = node(&state).await?;
+    let store = Store::new(state.home.clone());
+    account::respond(n.signal(), &store, &peer_id, accept)
+        .await
+        .map_err(errc)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DetailDto {
+    pub name: String,
+    pub peer_id: String,
+    pub nickname: Option<String>,
+    pub verified: bool,
+    /// `"qr"`, `"server"`, `"pair"`, `"manual"`, `"unknown"`.
+    pub source: &'static str,
+    pub safety_number: String,
+}
+
+fn source_name(s: Source) -> &'static str {
+    match s {
+        Source::Qr => "qr",
+        Source::Server => "server",
+        Source::Pair => "pair",
+        Source::Manual => "manual",
+        Source::Unknown => "unknown",
+    }
+}
+
+#[tauri::command]
+pub async fn contact_detail(state: St<'_>, peer_id: String) -> Result<DetailDto, String> {
+    let n = node(&state).await?;
+    let store = Store::new(state.home.clone());
+    let d = account::detail(&store, n.identity().public(), &peer_id).map_err(errc)?;
+    Ok(DetailDto {
+        peer_id: d.contact.peer_id().to_string(),
+        name: d.contact.name,
+        nickname: d.contact.nickname,
+        verified: d.contact.verified,
+        source: source_name(d.contact.source),
+        safety_number: d.safety_number,
+    })
+}
+
+#[tauri::command]
+pub async fn set_verified(state: St<'_>, peer_id: String, verified: bool) -> Result<(), String> {
+    account::set_verified(&Store::new(state.home.clone()), &peer_id, verified).map_err(errc)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AppInfoDto {
+    pub peer_id: Option<String>,
+    pub nickname: Option<String>,
+    pub server: Option<String>,
+    pub key_store: Option<&'static str>,
+    pub home: String,
+}
+
+#[tauri::command]
+pub async fn app_info(state: St<'_>) -> Result<AppInfoDto, String> {
+    let store = Store::new(state.home.clone());
+    let s = state.status.lock().await.clone();
+    Ok(AppInfoDto {
+        peer_id: s.peer_id,
+        nickname: s.nickname,
+        server: store.server().ok().map(|(a, _)| a),
+        key_store: store.key_store().ok().map(KeyStore::describe),
+        home: state.home.display().to_string(),
+    })
+}
