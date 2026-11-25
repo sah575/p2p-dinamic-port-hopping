@@ -1,0 +1,335 @@
+//! hop masaüstü uygulaması (Faz 4.3, `docs/FAZ4-PLAN.md` §2.3).
+//!
+//! Tauri 2 kabuğu: arayüz gömülü statik dosyalardır (HTTP sunucusu yok, dosya sisteminden
+//! sunulmaz), çekirdekle yalnızca IPC (`invoke` + `hop://event`) üzerinden konuşur. Uygulama
+//! açılınca `hop_app::node::Node` başlar (CLI'deki `hop online` gibi): arkadaşlardan gelen
+//! bağlantıları kabul eder, kuyruğu teslim eder, ağ/uyku değişikliğini izler.
+//!
+//! - Tek örnek: ikinci açılış var olan pencereyi öne getirir (aynı kimlikle iki düğüm sunucuda
+//!   birbirini düşürürdü).
+//! - Pencere kapanınca uygulama tepside çevrimiçi kalır (K11); "Çık" tamamen kapatır.
+//! - Pencere odakta değilken gelen mesaj sistem bildirimi olarak gösterilir.
+//!
+//! Klasör: `HOP_HOME` ya da `~/.hop` (CLI ile aynı; kimlik ve sunucu ayarı şimdilik CLI ile
+//! yapılır, kurulum ekranı 4.5'te).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ipc;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use hop_app::chat::{ChatMode, SessionOpts};
+use hop_app::messages::Mailbox;
+use hop_app::node::{Node, NodeEvent, NodeOpts};
+use hop_app::store::Store;
+use hop_core::config::SessionParams;
+use hop_core::handshake::{Capabilities, LocalHello};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Mutex;
+
+use ipc::{ContactDto, MsgDto, PathDto, StatusDto, UiEvent};
+
+/// Uygulama durumu.
+struct AppState {
+    home: PathBuf,
+    node: Mutex<Option<Node>>,
+    status: Mutex<StatusDto>,
+    /// "Çık" seçildi: pencere kapanınca uygulama gerçekten kapanır.
+    quitting: AtomicBool,
+}
+
+type St<'a> = State<'a, Arc<AppState>>;
+
+fn home_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("HOP_HOME") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".hop")
+}
+
+fn node_opts() -> NodeOpts {
+    NodeOpts {
+        hello: LocalHello {
+            params: SessionParams::desktop(),
+            caps: Capabilities {
+                ipv6: false,
+                tcp_direct: true,
+            },
+        },
+        session: SessionOpts::default(),
+        accept_incoming: true,
+        auto_deliver: true,
+        watch_network: true,
+    }
+}
+
+async fn node(state: &AppState) -> Result<Node, String> {
+    state
+        .node
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "sunucuya bağlı değil".to_string())
+}
+
+// ---------------------------------------------------------------- komutlar
+
+#[tauri::command]
+async fn status(state: St<'_>) -> Result<StatusDto, String> {
+    Ok(state.status.lock().await.clone())
+}
+
+#[tauri::command]
+async fn contacts(state: St<'_>) -> Result<Vec<ContactDto>, String> {
+    let list = Store::new(state.home.clone())
+        .load_contacts()
+        .map_err(|e| format!("{e:#}"))?;
+    let node = state.node.lock().await.clone();
+    let mut out = Vec::with_capacity(list.len());
+    for c in &list {
+        let online = match &node {
+            Some(n) => n.is_online(&c.peer_id().to_string()).await,
+            None => false,
+        };
+        out.push(ContactDto::new(c, online));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn history(state: St<'_>, peer: String) -> Result<Vec<MsgDto>, String> {
+    let mb = Mailbox::new(&state.home);
+    let inbox = mb.inbox(&peer).map_err(|e| format!("{e:#}"))?;
+    let outbox = mb.outbox(&peer).map_err(|e| format!("{e:#}"))?;
+    Ok(ipc::history(inbox, outbox))
+}
+
+#[tauri::command]
+async fn send(state: St<'_>, peer: String, text: String) -> Result<&'static str, String> {
+    let n = node(&state).await?;
+    n.send(&peer, &text)
+        .await
+        .map(ipc::send_outcome)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn connect(state: St<'_>, peer: String) -> Result<(), String> {
+    let n = node(&state).await?;
+    n.connect(&peer, ChatMode::Chat)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn path_status(state: St<'_>, peer: String) -> Result<Option<PathDto>, String> {
+    let n = node(&state).await?;
+    let Some(ctl) = n.session(&peer).await else {
+        return Ok(None);
+    };
+    Ok(ctl.status().await.map(PathDto::from))
+}
+
+// ---------------------------------------------------------------- düğüm
+
+/// Düğümü başlatır ve olaylarını arayüze iletir.
+async fn run_node(app: AppHandle, state: Arc<AppState>) {
+    let store = Store::new(state.home.clone());
+    let configured = store.has_identity() && store.server().is_ok();
+    if !configured {
+        let mut s = state.status.lock().await;
+        s.configured = false;
+        s.error = Some(format!(
+            "{} içinde kimlik ya da sunucu ayarı yok (şimdilik `hop init`, `hop server set`, \
+             `hop register` ile; kurulum ekranı 4.5'te)",
+            state.home.display()
+        ));
+        let _ = app.emit(
+            ipc::EVENT,
+            UiEvent::Warning {
+                text: s.error.clone().unwrap_or_default(),
+            },
+        );
+        return;
+    }
+    let (node, mut events) = match Node::start(state.home.clone(), node_opts()).await {
+        Ok(x) => x,
+        Err(e) => {
+            let mut s = state.status.lock().await;
+            s.configured = true;
+            s.error = Some(format!("{e:#}"));
+            let _ = app.emit(
+                ipc::EVENT,
+                UiEvent::ServerLost {
+                    error: format!("{e:#}"),
+                },
+            );
+            return;
+        }
+    };
+    *state.node.lock().await = Some(node);
+    while let Some(e) = events.recv().await {
+        match &e {
+            NodeEvent::Online { peer_id, nickname } => {
+                let mut s = state.status.lock().await;
+                *s = StatusDto {
+                    configured: true,
+                    online: true,
+                    peer_id: Some(peer_id.to_string()),
+                    nickname: nickname.clone(),
+                    error: None,
+                };
+            }
+            NodeEvent::ServerLost(err) => {
+                let mut s = state.status.lock().await;
+                s.online = false;
+                s.error = Some(err.clone());
+            }
+            NodeEvent::ServerBack => {
+                let mut s = state.status.lock().await;
+                s.online = true;
+                s.error = None;
+            }
+            NodeEvent::Stopped(r) => {
+                let mut s = state.status.lock().await;
+                s.online = false;
+                s.error = Some(r.clone());
+            }
+            _ => {}
+        }
+        let Some(ui) = UiEvent::from_node(&e) else {
+            continue;
+        };
+        if let UiEvent::Message { name, text, .. } = &ui {
+            notify_if_hidden(&app, name, text);
+        }
+        let _ = app.emit(ipc::EVENT, ui);
+    }
+}
+
+/// Pencere odakta değilse sistem bildirimi.
+fn notify_if_hidden(app: &AppHandle, name: &str, text: &str) {
+    let focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if focused {
+        return;
+    }
+    let body: String = text.chars().take(120).collect();
+    if let Err(e) = app.notification().builder().title(name).body(body).show() {
+        tracing::debug!("bildirim gösterilemedi: {e}");
+    }
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_target(false)
+        .init();
+
+    let state = Arc::new(AppState {
+        home: home_dir(),
+        node: Mutex::new(None),
+        status: Mutex::new(StatusDto {
+            configured: true,
+            online: false,
+            peer_id: None,
+            nickname: None,
+            error: None,
+        }),
+        quitting: AtomicBool::new(false),
+    });
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
+        .plugin(tauri_plugin_notification::init())
+        .manage(state.clone())
+        .invoke_handler(tauri::generate_handler![
+            status,
+            contacts,
+            history,
+            send,
+            connect,
+            path_status
+        ])
+        .setup(move |app| {
+            // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.
+            let show = MenuItem::with_id(app, "show", "Göster", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Çık", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main")
+                .tooltip("hop")
+                .menu(&menu)
+                .on_menu_event(|app, e| match e.id.as_ref() {
+                    "show" => show_main(app),
+                    "quit" => {
+                        if let Some(s) = app.try_state::<Arc<AppState>>() {
+                            s.quitting.store(true, Ordering::SeqCst);
+                        }
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(s) = app.try_state::<Arc<AppState>>() {
+                                if let Some(n) = s.node.lock().await.clone() {
+                                    n.shutdown().await;
+                                }
+                            }
+                            app.exit(0);
+                        });
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(run_node(handle, state.clone()));
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let quitting = window
+                    .app_handle()
+                    .try_state::<Arc<AppState>>()
+                    .is_some_and(|s| s.quitting.load(Ordering::SeqCst));
+                if !quitting {
+                    // K11: kapatınca tepside çevrimiçi kal.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("uygulama başlatılamadı");
+
+    app.run(|app, event| {
+        // macOS: Dock simgesine tıklanınca pencereyi geri getir.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            show_main(app);
+        }
+        let _ = (app, &event);
+    });
+}

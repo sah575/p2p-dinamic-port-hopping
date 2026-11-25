@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Ana pencere: yalnızca uygulamanın kendi komutları ve olay dinleme (dosya sistemi, kabuk, HTTP yok).",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

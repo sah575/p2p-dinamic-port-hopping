@@ -1,0 +1,516 @@
+//! Arayüz ↔ çekirdek sözleşmesi (Faz 4.3, `docs/FAZ4-PLAN.md` §2.3).
+//!
+//! Arayüz yalnızca Tauri IPC ile konuşur (HTTP sunucusu yok): `invoke` komutları ve
+//! `hop://event` olayları. Buradaki JSON biçimleri arayüzün dayandığı sözleşmedir;
+//! `tests` modülündeki anlık görüntüler değişirse arayüz de güncellenmelidir.
+//!
+//! Gizli anahtarlar ve kimlik dosyaları arayüze hiç gelmez; arayüz yalnızca PeerId, ad,
+//! nickname, doğrulama durumu ve mesajları görür.
+
+use hop_app::chat::SessionEvent;
+use hop_app::messages::{id_hex, InItem, OutItem, Status as OutStatus};
+use hop_app::node::{NodeEvent, SendOutcome};
+use hop_app::store::Contact;
+use hop_app::wan::WanNotice;
+use hop_core::session::{CloseReason, Status};
+use serde::Serialize;
+
+/// Arayüze giden olay adı.
+pub const EVENT: &str = "hop://event";
+
+/// Uygulamanın genel durumu (`status` komutu).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StatusDto {
+    /// Kimlik ve sunucu ayarlı mı (değilse arayüz kurulum ekranını gösterir; 4.5).
+    pub configured: bool,
+    /// Sunucuya bağlı mı.
+    pub online: bool,
+    pub peer_id: Option<String>,
+    pub nickname: Option<String>,
+    /// Son hata (sunucuya bağlanılamadı vb.).
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ContactDto {
+    pub name: String,
+    pub peer_id: String,
+    pub nickname: Option<String>,
+    pub verified: bool,
+    pub online: bool,
+}
+
+impl ContactDto {
+    pub fn new(c: &Contact, online: bool) -> Self {
+        Self {
+            name: c.name.clone(),
+            peer_id: c.peer_id().to_string(),
+            nickname: c.nickname.clone(),
+            verified: c.verified,
+            online,
+        }
+    }
+}
+
+/// Sohbet geçmişindeki bir mesaj.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MsgDto {
+    pub id: String,
+    /// `"in"` gelen, `"out"` giden.
+    pub dir: &'static str,
+    pub text: String,
+    /// Yazıldığı an (ms, Unix).
+    pub at_ms: u64,
+    /// Giden mesajın durumu: `"queued"` ⏳, `"sent"` ✓, `"delivered"` ✓✓.
+    pub status: Option<&'static str>,
+}
+
+fn status_name(s: OutStatus) -> &'static str {
+    match s {
+        OutStatus::Queued => "queued",
+        OutStatus::Sent => "sent",
+        OutStatus::Delivered => "delivered",
+    }
+}
+
+/// Gelen ve giden kutusunu zamana göre birleştirir.
+pub fn history(inbox: Vec<InItem>, outbox: Vec<OutItem>) -> Vec<MsgDto> {
+    let mut v: Vec<MsgDto> = inbox
+        .into_iter()
+        .map(|i| MsgDto {
+            id: id_hex(&i.id),
+            dir: "in",
+            text: i.text,
+            at_ms: i.sent_ms,
+            status: None,
+        })
+        .chain(outbox.into_iter().map(|o| MsgDto {
+            id: id_hex(&o.id),
+            dir: "out",
+            text: o.text,
+            at_ms: o.created_ms,
+            status: Some(status_name(o.status)),
+        }))
+        .collect();
+    v.sort_by_key(|m| m.at_ms);
+    v
+}
+
+/// `send` komutunun sonucu.
+pub fn send_outcome(o: SendOutcome) -> &'static str {
+    match o {
+        SendOutcome::Sent(_) => "sent",
+        SendOutcome::Queued { delivering: true } => "delivering",
+        SendOutcome::Queued { delivering: false } => "queued",
+    }
+}
+
+/// Bir oturumun anlık yol bilgisi (`path_status` komutu).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PathDto {
+    pub step: u64,
+    pub transport: String,
+    pub local_port: Option<u16>,
+    pub peer_addr: String,
+    pub rtt_ms: Option<u64>,
+    pub emergency_level: u8,
+    pub peer_loss_permille: Option<u16>,
+}
+
+impl From<Status> for PathDto {
+    fn from(s: Status) -> Self {
+        Self {
+            step: s.step,
+            transport: format!("{:?}", s.transport).to_lowercase(),
+            local_port: s.local_port,
+            peer_addr: s.peer_addr.to_string(),
+            rtt_ms: s.srtt_ms,
+            emergency_level: s.emergency_level,
+            peer_loss_permille: s.peer_stats.map(|p| p.loss_permille),
+        }
+    }
+}
+
+/// Arayüze giden olay (`hop://event`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiEvent {
+    Online {
+        peer_id: String,
+        nickname: Option<String>,
+    },
+    ServerLost {
+        error: String,
+    },
+    ServerBack,
+    Stopped {
+        reason: String,
+    },
+    FriendRequest {
+        peer_id: String,
+        nickname: Option<String>,
+    },
+    FriendAdded {
+        name: String,
+    },
+    Presence {
+        peer: String,
+        name: String,
+        online: bool,
+    },
+    Warning {
+        text: String,
+    },
+    Delivering {
+        peer: String,
+        name: String,
+        pending: usize,
+    },
+    SessionUp {
+        peer: String,
+        name: String,
+        incoming: bool,
+    },
+    SessionDown {
+        peer: String,
+        name: String,
+    },
+    ConnectFailed {
+        peer: String,
+        name: String,
+        error: String,
+    },
+    /// Oturum başladı: yol türü (`"direct"` / `"relay"`), karşı IP, adım aralığı.
+    Started {
+        peer: String,
+        path: &'static str,
+        peer_ip: String,
+        relay: Option<String>,
+        interval_ms: u32,
+    },
+    Message {
+        peer: String,
+        name: String,
+        id: String,
+        text: String,
+        at_ms: u64,
+    },
+    Delivered {
+        peer: String,
+        id: String,
+    },
+    /// Port değişti (her adımda).
+    Step {
+        peer: String,
+        step: u64,
+        transport: String,
+        local_port: Option<u16>,
+        peer_port: u16,
+    },
+    Silent {
+        peer: String,
+        silent: bool,
+    },
+    Emergency {
+        peer: String,
+        step: u64,
+        level: u8,
+    },
+    /// Relay'e geçiş: `"requested"`, `"active"`, `"error"`.
+    Relay {
+        peer: String,
+        state: &'static str,
+        detail: Option<String>,
+    },
+    Closed {
+        peer: String,
+        reason: &'static str,
+    },
+    NetworkChanged,
+    Woke {
+        slept_s: u64,
+    },
+    Reconnecting {
+        peer: String,
+        name: String,
+        attempt: u32,
+    },
+    ReconnectGaveUp {
+        peer: String,
+        name: String,
+    },
+}
+
+fn close_reason(r: CloseReason) -> &'static str {
+    match r {
+        CloseReason::Local => "local",
+        CloseReason::Remote => "remote",
+        CloseReason::IdleTimeout => "idle_timeout",
+        CloseReason::BindFailed => "bind_failed",
+        CloseReason::ProtocolError => "protocol_error",
+        CloseReason::Expired => "expired",
+    }
+}
+
+impl UiEvent {
+    /// Düğüm olayından; arayüzü ilgilendirmeyenler (`None`) gönderilmez.
+    pub fn from_node(e: &NodeEvent) -> Option<Self> {
+        Some(match e {
+            NodeEvent::Online { peer_id, nickname } => UiEvent::Online {
+                peer_id: peer_id.to_string(),
+                nickname: nickname.clone(),
+            },
+            NodeEvent::ServerLost(error) => UiEvent::ServerLost {
+                error: error.clone(),
+            },
+            NodeEvent::ServerBack => UiEvent::ServerBack,
+            NodeEvent::Stopped(reason) => UiEvent::Stopped {
+                reason: reason.clone(),
+            },
+            NodeEvent::FriendRequest(p) => UiEvent::FriendRequest {
+                peer_id: p.peer_id.clone(),
+                nickname: p.nickname.clone(),
+            },
+            NodeEvent::FriendAdded { name, .. } => UiEvent::FriendAdded { name: name.clone() },
+            NodeEvent::Presence { peer, name, online } => UiEvent::Presence {
+                peer: peer.clone(),
+                name: name.clone(),
+                online: *online,
+            },
+            NodeEvent::Warning(text) | NodeEvent::UnknownRejected(text) => {
+                UiEvent::Warning { text: text.clone() }
+            }
+            NodeEvent::Delivering {
+                peer,
+                name,
+                pending,
+            } => UiEvent::Delivering {
+                peer: peer.clone(),
+                name: name.clone(),
+                pending: *pending,
+            },
+            NodeEvent::SessionUp {
+                peer,
+                name,
+                incoming,
+                ..
+            } => UiEvent::SessionUp {
+                peer: peer.clone(),
+                name: name.clone(),
+                incoming: *incoming,
+            },
+            NodeEvent::SessionDown { peer, name } => UiEvent::SessionDown {
+                peer: peer.clone(),
+                name: name.clone(),
+            },
+            NodeEvent::ConnectFailed { peer, name, error } => UiEvent::ConnectFailed {
+                peer: peer.clone(),
+                name: name.clone(),
+                error: error.clone(),
+            },
+            NodeEvent::NetworkChanged { .. } => UiEvent::NetworkChanged,
+            NodeEvent::Woke { slept } => UiEvent::Woke {
+                slept_s: slept.as_secs(),
+            },
+            NodeEvent::Reconnecting {
+                peer,
+                name,
+                attempt,
+            } => UiEvent::Reconnecting {
+                peer: peer.clone(),
+                name: name.clone(),
+                attempt: *attempt,
+            },
+            NodeEvent::ReconnectGaveUp { peer, name } => UiEvent::ReconnectGaveUp {
+                peer: peer.clone(),
+                name: name.clone(),
+            },
+            NodeEvent::Session { peer, name, event } => {
+                return Self::from_session(peer, name, event)
+            }
+        })
+    }
+
+    fn from_session(peer: &str, name: &str, e: &SessionEvent) -> Option<Self> {
+        let peer = peer.to_string();
+        Some(match e {
+            SessionEvent::Started {
+                peer_ip,
+                relay,
+                interval_ms,
+                ..
+            } => UiEvent::Started {
+                peer,
+                path: if relay.is_some() { "relay" } else { "direct" },
+                peer_ip: peer_ip.to_string(),
+                relay: relay.map(|r| r.to_string()),
+                interval_ms: *interval_ms,
+            },
+            SessionEvent::Message {
+                id,
+                text,
+                sent_at_ms,
+                new: true,
+            } => UiEvent::Message {
+                peer,
+                name: name.to_string(),
+                id: id_hex(id),
+                text: text.clone(),
+                at_ms: *sent_at_ms,
+            },
+            SessionEvent::Legacy(text) => UiEvent::Message {
+                peer,
+                name: name.to_string(),
+                id: String::new(),
+                text: text.clone(),
+                at_ms: hop_app::messages::now_ms(),
+            },
+            SessionEvent::Delivered { id, .. } => UiEvent::Delivered {
+                peer,
+                id: id_hex(id),
+            },
+            SessionEvent::Step {
+                step,
+                transport,
+                local_port,
+                peer_port,
+            } => UiEvent::Step {
+                peer,
+                step: *step,
+                transport: format!("{transport:?}").to_lowercase(),
+                local_port: *local_port,
+                peer_port: *peer_port,
+            },
+            SessionEvent::Silent(s) => UiEvent::Silent { peer, silent: *s },
+            SessionEvent::Emergency { step, level, .. } => UiEvent::Emergency {
+                peer,
+                step: *step,
+                level: *level,
+            },
+            SessionEvent::Relay(n) => match n {
+                WanNotice::RelayRequested => UiEvent::Relay {
+                    peer,
+                    state: "requested",
+                    detail: None,
+                },
+                WanNotice::RelayActive(s) => UiEvent::Relay {
+                    peer,
+                    state: "active",
+                    detail: Some(s.to_string()),
+                },
+                WanNotice::RelayError(e) => UiEvent::Relay {
+                    peer,
+                    state: "error",
+                    detail: Some(e.clone()),
+                },
+            },
+            SessionEvent::Closed(r) => UiEvent::Closed {
+                peer,
+                reason: close_reason(*r),
+            },
+            // Tekrar gelen mesaj, kuyruk bilgisi, anahtar yenileme vb.: arayüz göstermez.
+            SessionEvent::Message { new: false, .. }
+            | SessionEvent::PendingResent(_)
+            | SessionEvent::DeliverTimeout(_)
+            | SessionEvent::Rekeyed { .. }
+            | SessionEvent::Config(_)
+            | SessionEvent::BadMessage(_) => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn j<T: Serialize>(v: &T) -> serde_json::Value {
+        serde_json::to_value(v).unwrap()
+    }
+
+    /// Arayüzün dayandığı biçimler (değişirse arayüz de güncellenmeli).
+    #[test]
+    fn event_contract() {
+        assert_eq!(
+            j(&UiEvent::Message {
+                peer: "P".into(),
+                name: "ali".into(),
+                id: "ab".into(),
+                text: "merhaba".into(),
+                at_ms: 5,
+            }),
+            json!({"type": "message", "peer": "P", "name": "ali", "id": "ab", "text": "merhaba", "at_ms": 5})
+        );
+        assert_eq!(
+            j(&UiEvent::Step {
+                peer: "P".into(),
+                step: 7,
+                transport: "udp".into(),
+                local_port: Some(40000),
+                peer_port: 41000,
+            }),
+            json!({"type": "step", "peer": "P", "step": 7, "transport": "udp", "local_port": 40000, "peer_port": 41000})
+        );
+        assert_eq!(j(&UiEvent::ServerBack), json!({"type": "server_back"}));
+        assert_eq!(
+            j(&UiEvent::Relay {
+                peer: "P".into(),
+                state: "active",
+                detail: Some("1.2.3.4:3478".into()),
+            }),
+            json!({"type": "relay", "peer": "P", "state": "active", "detail": "1.2.3.4:3478"})
+        );
+        assert_eq!(
+            j(&UiEvent::Closed {
+                peer: "P".into(),
+                reason: close_reason(CloseReason::IdleTimeout),
+            }),
+            json!({"type": "closed", "peer": "P", "reason": "idle_timeout"})
+        );
+    }
+
+    #[test]
+    fn history_merges_by_time() {
+        let id = |b: u8| [b; 16];
+        let h = history(
+            vec![InItem {
+                id: id(1),
+                sent_ms: 20,
+                received_ms: 21,
+                text: "gelen".into(),
+            }],
+            vec![
+                OutItem {
+                    id: id(2),
+                    created_ms: 10,
+                    status: OutStatus::Delivered,
+                    delivered_ms: Some(11),
+                    text: "ilk".into(),
+                },
+                OutItem {
+                    id: id(3),
+                    created_ms: 30,
+                    status: OutStatus::Queued,
+                    delivered_ms: None,
+                    text: "son".into(),
+                },
+            ],
+        );
+        let v: Vec<(&str, &str, Option<&str>)> = h
+            .iter()
+            .map(|m| (m.dir, m.text.as_str(), m.status))
+            .collect();
+        assert_eq!(
+            v,
+            vec![
+                ("out", "ilk", Some("delivered")),
+                ("in", "gelen", None),
+                ("out", "son", Some("queued")),
+            ]
+        );
+        assert_eq!(
+            j(&h[0]),
+            json!({"id": "01010101010101010101010101010101".replace("01", "02"), "dir": "out", "text": "ilk", "at_ms": 10, "status": "delivered"})
+        );
+    }
+}

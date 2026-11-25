@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # netns/**: büyük değişiklikleri main'e almadan önce denemek için geçici dallar.
+    branches: [main, "netns/**"]
   pull_request:
 
 env:
@@ -20,3 +21,25 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # Masaüstü uygulaması (Tauri 2, ayrı workspace: desktop/). Linux'ta WebKitGTK gerekir.
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Linux bağımlılıkları
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      - working-directory: desktop
+        run: cargo fmt --check
+      - working-directory: desktop
+        run: cargo clippy --all-targets -- -D warnings
+      - working-directory: desktop
+        run: cargo test

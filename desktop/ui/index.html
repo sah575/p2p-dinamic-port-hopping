@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hop</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <strong>hop</strong>
+    <span id="me">bağlanılıyor…</span>
+    <span id="server" class="pill">sunucu: —</span>
+  </header>
+  <main>
+    <aside>
+      <h2>Kişiler</h2>
+      <ul id="contacts"></ul>
+    </aside>
+    <section id="chat">
+      <div id="chat-head">
+        <span id="peer-name">Bir kişi seç</span>
+        <button id="connect" disabled>Bağlan</button>
+      </div>
+      <div id="path" class="path">—</div>
+      <ol id="messages"></ol>
+      <form id="composer">
+        <input id="text" autocomplete="off" placeholder="Mesaj yaz…" disabled maxlength="4000">
+        <button id="send" disabled>Gönder</button>
+      </form>
+    </section>
+  </main>
+  <footer>
+    <details>
+      <summary>Olay günlüğü</summary>
+      <ol id="log"></ol>
+    </details>
+  </footer>
+</body>
+</html>
