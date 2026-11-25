@@ -92,6 +92,8 @@ Ayrıntılı plan: [FAZ3-PLAN.md](FAZ3-PLAN.md) (iş listesi 3.1–3.10).
 | 32 | Gerçek WAN testi: ev Wi-Fi ↔ mobil hotspot | §18 |
 
 ### Faz 4 — Masaüstü
+Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ değişimi, Tauri kabuğu, QR eşleştirme (#26), arayüz, paketleme.
+
 | # | Görev | Spec |
 |---|---|---|
 | 33 | Tauri 2 masaüstü uygulaması (v1 arayüzünün yeniden kullanımı) | §15 |
