@@ -14,6 +14,7 @@ Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [d
 | `crates/hop-net` | Ağ katmanı: UDP/TCP, STUN, hole punching, TURN relay, sinyal istemcisi |
 | `crates/hop-app` | Uygulama çekirdeği (arayüzden bağımsız): kişiler ve güven, çevrimdışı kuyruk, sunucu üzerinden oturum, çok oturumlu düğüm (`Node`); CLI ve masaüstü ortak |
 | `crates/hop-cli` | Komut satırı istemcisi (`hop`), `hop-app` üzerinde ince kabuk |
+| `desktop/` | Masaüstü uygulaması (Tauri 2; ayrı workspace): `cd desktop && cargo run` (kimlik/sunucu şimdilik CLI ile) |
 | `crates/hop-proto` | Sunucu ↔ istemci ortak protokolü: JSON mesajları, TLS parmak izi sabitleme, WSS bağlantısı |
 | `crates/hop-server` | Rendezvous / sinyal sunucusu (`hop-server init / run / invite / fingerprint`) |
 | `crates/hop-bench` | v1 ↔ v2 ölçüm aracı (`bench/` betikleriyle) |

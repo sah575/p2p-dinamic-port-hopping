@@ -100,7 +100,7 @@ Ekranlar:
 |---|---|---|---|---|
 | 4.1 ✅ | `hop-app` çekirdeği: Store/Mailbox taşıma, çok oturumlu `Node`, komut/olay API'si; CLI'nin buna geçişi (davranış aynı, tüm testler geçer) | yeni | — | 3 gün |
 | 4.2 ✅ | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
-| 4.3 | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
+| 4.3 ✅ | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
 | 4.4 | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
 | 4.5 | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #33 | 4.3 | 4 gün |
 | 4.6 | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
@@ -158,6 +158,17 @@ açılınca oturum boşta kalma süresiyle ölüyor.
   bildirilir → sessizliği beklemeden WAN acil durumu seviye 1 (yeni adaylar).
 - Oturum öldüyse (boşta kalma, uyku): karşı çevrimiçiyse **yeni el sıkışma** (yeni IK), kuyruk
   kendiliğinden teslim. Kullanıcı yalnızca "yeniden bağlanıldı" görür.
+
+### 4.3 Tauri kabuğu (yapıldı, 2026-11-25, #33)
+
+- `desktop/` (ayrı workspace; Linux'ta WebKitGTK gerektirdiği için çekirdek testleri bundan bağımsız). Tauri 2, gömülü statik arayüz (`ui/`), **HTTP sunucusu yok**; sıkı CSP (`default-src 'self'`, satır içi betik yok, `freezePrototype`); yetenekler yalnızca `core:event:default` (dosya sistemi, kabuk, HTTP eklentisi yok).
+- Açılışta `Node` başlar (`HOP_HOME` ya da `~/.hop`, CLI ile aynı klasör): gelen bağlantılar, kuyruk teslimi, ağ/uyku izleme.
+- IPC komutları: `status`, `contacts`, `history`, `send`, `connect`, `path_status`; olaylar `hop://event` (`UiEvent`, `type` etiketli JSON: `message`, `delivered`, `step`, `started`, `relay`, `presence`, `closed`, `reconnecting`…). Sözleşme `ipc.rs` testlerinde sabit.
+- Tek örnek (ikinci açılış pencereyi öne getirir), tepsi menüsü (Göster / Çık), pencere kapanınca tepside çevrimiçi kalma (K11), pencere odakta değilken gelen mesaja sistem bildirimi.
+- Geçici deneme arayüzü (`ui/`, derleme adımı yok): kişiler, sohbet (⏳ ✓ ✓✓), canlı bağlantı paneli (yol türü, adım, taşıma, yerel/karşı port), olay günlüğü; kullanıcı içeriği yalnızca `textContent`. Asıl arayüz 4.5'te (Svelte, K7; Mac'e Node.js kurulumu gerekecek).
+- Gerçek deneme (Mac'te uygulama, ayrı test hesabıyla ↔ Kali CLI, VDS sunucusu): Kali'nin mesajları pencerede aktı, kullanıcının pencereden yazdığı mesajlar Kali'ye ulaştı ve ✓✓ makbuzları geldi (IPv6 doğrudan).
+- Linux: CI'da `desktop` işi (WebKitGTK paketleriyle derleme, clippy, test). Kali'de çalıştırmak için `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev` gerekir.
+- Kurulum ekranı (kimlik oluşturma, davet ile kayıt) 4.5'e kaldı; şimdilik kimlik ve sunucu CLI ile ayarlanır.
 
 ### 4.4 QR ile eşleştirme (ayrıntı, §4.2)
 
