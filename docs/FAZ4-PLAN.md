@@ -98,7 +98,7 @@ Ekranlar:
 
 | # | Görev | Kayıt | Bağımlılık | Tahmin |
 |---|---|---|---|---|
-| 4.1 | `hop-app` çekirdeği: Store/Mailbox taşıma, çok oturumlu `Node`, komut/olay API'si; CLI'nin buna geçişi (davranış aynı, tüm testler geçer) | yeni | — | 3 gün |
+| 4.1 ✅ | `hop-app` çekirdeği: Store/Mailbox taşıma, çok oturumlu `Node`, komut/olay API'si; CLI'nin buna geçişi (davranış aynı, tüm testler geçer) | yeni | — | 3 gün |
 | 4.2 | Uyku/uyanma ve ağ değişimi: işletim sisteminden algılama (macOS/Linux), anında sinyal sınaması + acil durum; oturum tamamen ölürse **otomatik yeniden el sıkışma** (Faz 3'ten kalan) | yeni | 4.1 | 2 gün |
 | 4.3 | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
 | 4.4 | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
@@ -109,6 +109,15 @@ Ekranlar:
 Toplam ≈ 16 iş günü. Sıra: 4.1 → (4.2, 4.3, 4.4 paralel olabilir) → 4.5 → 4.6 → 4.7.
 
 ### 4.1 `hop-app` çekirdeği (ayrıntı)
+
+**Yapıldı (2026-11-25, #50):**
+- Yeni `crates/hop-app`: `store` ve `messages` CLI'den taşındı (anahtar zinciri arayüzü `Send + Sync`, `Store` artık görevler arasında kullanılabilir); `wan` (sunucuya bağlanma, kimlik sabitleme, NAT planı, `Wan`, `WanCtl` — ekrana yazmak yerine `WanNotice` bildirir); `chat` (tek oturum yürütücü: `SessionCtl` komutları, `SessionEvent` olayları; mesaj/makbuz/kuyruk mantığı); `node` (çok oturumlu düğüm).
+- `Node`: kişi başına tek oturum; gelen bağlantıyı kabul (kişi listesinde olmayan reddedilir); arkadaş çevrimiçi olunca kuyruktakini teslim; `send` açık oturum varsa ondan, yoksa kuyruğa; karşılıklı aynı anda bağlanmada büyük `peer_id` geri çekilir.
+- **Bulunan yarış (testle):** karşılıklı bağlanmada küçük tarafın "meşgul" reddi, büyük tarafa küçük tarafın kendi isteğinden önce ulaşırsa büyük taraf "kurulamadı" diyordu (5 tekrarda 1). Artık geri çekilen taraf "meşgul" alınca 10 sn karşının bağlantısını bekler; 15 tekrarda 0 hata.
+- CLI: `online`, `send`, sunucu üzerinden `connect` artık `Node` ile; LAN `listen`/`connect host` `chat` ile; ekran metinleri `ui.rs`'de (eskisiyle aynı). `hop online` aynı anda birden çok oturum tutar; klavye son açılan sohbete gider.
+- Testler: `hop-app/tests/node.rs` (bir düğüm iki kişiyle aynı anda; karşılıklı aynı anda bağlanma; çevrimiçi olunca kuyruk teslimi + makbuz; yabancı reddi), mevcut CLI testleri değişmeden geçti, NAT matrisi (CI) yeşil, Mac 257 test.
+- Gerçek deneme (VDS sunucusu, Mac ↔ Kali): `hop send` ✓✓; Kali'de tek `hop online` Mac'teki iki hesapla **aynı anda iki oturum** yürüttü, 16/16 mesaj doğru kişiye, IPv6 doğrudan, RTT 14–30 ms, kayıp ‰0.
+- Kalan (sonraki görevlerde): boşta oturum kapatma süresi ayarı ve hesap silme (4.2/4.3 sırasında); masaüstü olay adlarının sabitlenmesi (IPC sözleşmesi, 4.3).
 
 - `Store`, `Contact`, `Trust`, `KeyChanged`, `Mailbox`, `AppMsg` işleme `hop-cli`'den taşınır.
 - `Node::start(store, opts) -> (NodeHandle, Receiver<NodeEvent>)`:

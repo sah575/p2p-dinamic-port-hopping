@@ -12,7 +12,8 @@ Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [d
 |---|---|
 | `crates/hop-core` | I/O içermeyen protokol çekirdeği: port çizelgesi, anahtarlar, paket formatı, ARQ, durum makinesi |
 | `crates/hop-net` | Ağ katmanı: UDP/TCP, STUN, hole punching, TURN relay, sinyal istemcisi |
-| `crates/hop-cli` | Masaüstü komut satırı istemcisi (`hop`) |
+| `crates/hop-app` | Uygulama çekirdeği (arayüzden bağımsız): kişiler ve güven, çevrimdışı kuyruk, sunucu üzerinden oturum, çok oturumlu düğüm (`Node`); CLI ve masaüstü ortak |
+| `crates/hop-cli` | Komut satırı istemcisi (`hop`), `hop-app` üzerinde ince kabuk |
 | `crates/hop-proto` | Sunucu ↔ istemci ortak protokolü: JSON mesajları, TLS parmak izi sabitleme, WSS bağlantısı |
 | `crates/hop-server` | Rendezvous / sinyal sunucusu (`hop-server init / run / invite / fingerprint`) |
 | `crates/hop-bench` | v1 ↔ v2 ölçüm aracı (`bench/` betikleriyle) |
