@@ -8,6 +8,7 @@
 
 pub mod chat;
 pub mod messages;
+pub mod netwatch;
 pub mod node;
 pub mod store;
 pub mod wan;

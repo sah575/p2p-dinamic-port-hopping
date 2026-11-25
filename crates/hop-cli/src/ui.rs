@@ -199,6 +199,20 @@ pub fn print_node_event(ev: &NodeEvent) {
         NodeEvent::ConnectFailed { name, error, .. } => {
             println!("✗ {name}: bağlantı kurulamadı ({error}); sonra yeniden denenecek")
         }
+        NodeEvent::NetworkChanged { after, .. } => {
+            let a: Vec<String> = after.iter().map(|ip| ip.to_string()).collect();
+            println!("↯ ağ değişti ({}); bağlantılar sınanıyor", a.join(", "))
+        }
+        NodeEvent::Woke { slept } => println!(
+            "↯ cihaz uyandı ({} sn uyudu); bağlantılar yeniden kuruluyor",
+            slept.as_secs()
+        ),
+        NodeEvent::Reconnecting { name, attempt, .. } => {
+            println!("↻ {name} ile yeniden bağlanılıyor (deneme {attempt})")
+        }
+        NodeEvent::ReconnectGaveUp { name, .. } => {
+            println!("✗ {name} ile bağlantı yeniden kurulamadı; mesajlar kuyrukta bekleyecek")
+        }
     }
 }
 

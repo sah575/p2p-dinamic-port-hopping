@@ -65,6 +65,8 @@ pub enum SessionCmd {
         ConfigChanges,
         oneshot::Sender<std::result::Result<(u32, u64), ProposeError>>,
     ),
+    /// Ağ değişti (Faz 4.2).
+    NetworkChanged,
     Close,
 }
 
@@ -170,6 +172,11 @@ impl SessionCtl {
 
     pub async fn close(&self) {
         let _ = self.cmds.send(SessionCmd::Close).await;
+    }
+
+    /// Ağ değişti: yol hemen sınanır (Faz 4.2).
+    pub async fn network_changed(&self) {
+        let _ = self.cmds.send(SessionCmd::NetworkChanged).await;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -327,6 +334,9 @@ async fn run(
                 }
                 Some(SessionCmd::Close) => {
                     h.commands.send(Command::Close).await.ok();
+                }
+                Some(SessionCmd::NetworkChanged) => {
+                    h.commands.send(Command::NetworkChanged).await.ok();
                 }
                 // Tüm tutamaçlar bırakıldı: oturum kendi kendine (teslim kipi) ya da karşı
                 // kapatana kadar sürer.

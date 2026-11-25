@@ -30,9 +30,11 @@ use tokio::task::JoinHandle;
 
 use crate::chat::{self, ChatMode, SessionCtl, SessionEvent, SessionOpts};
 use crate::messages::Mailbox;
+use crate::netwatch::NetChange;
 use crate::store::Store;
 use crate::wan::{self, NatPlan, Wan};
 use hop_core::app::MsgId;
+use hop_core::session::CloseReason;
 
 /// Düğüm seçenekleri.
 #[derive(Clone, Copy)]
@@ -44,7 +46,15 @@ pub struct NodeOpts {
     pub accept_incoming: bool,
     /// Arkadaş çevrimiçi olunca kuyruktakiler kendiliğinden teslim edilsin mi.
     pub auto_deliver: bool,
+    /// Ağ değişimi ve uyku/uyanma kendiliğinden izlensin mi ([`crate::netwatch`]). Kapalıysa
+    /// kabuk [`Node::network_changed`] ile bildirir (testler, işletim sistemi bildirimleri).
+    pub watch_network: bool,
 }
+
+/// Kopan sohbetin yeniden kurulması için en fazla deneme (1, 2, 4, 8, 16, 30… sn arayla).
+const RECONNECT_TRIES: u32 = 8;
+/// Ağ değişince sinyal bağlantısının sınanma süresi.
+const SIGNAL_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Düğümden bildirimler.
 #[derive(Debug, Clone)]
@@ -100,6 +110,26 @@ pub enum NodeEvent {
         name: String,
         error: String,
     },
+    /// Ağ değişti (Faz 4.2): oturumlar yollarını hemen sınıyor.
+    NetworkChanged {
+        before: Vec<std::net::IpAddr>,
+        after: Vec<std::net::IpAddr>,
+    },
+    /// Cihaz uyudu ve uyandı: oturumlar yeniden kuruluyor.
+    Woke {
+        slept: std::time::Duration,
+    },
+    /// Kopan sohbet yeniden kuruluyor (`attempt`: kaçıncı deneme).
+    Reconnecting {
+        peer: String,
+        name: String,
+        attempt: u32,
+    },
+    /// Yeniden kurma denemeleri tükendi.
+    ReconnectGaveUp {
+        peer: String,
+        name: String,
+    },
 }
 
 /// [`Node::send`] sonucu.
@@ -130,6 +160,7 @@ enum NodeCmd {
         peer: String,
         reply: oneshot::Sender<bool>,
     },
+    Network(NetChange),
     Shutdown,
 }
 
@@ -189,7 +220,20 @@ impl Node {
             dialing: HashMap::new(),
             accepting: HashSet::new(),
             online,
+            reconnect: HashMap::new(),
+            woke_closing: HashSet::new(),
         };
+        if opts.watch_network {
+            let mut changes = crate::netwatch::spawn(crate::netwatch::POLL);
+            let tx = cmd_tx.clone();
+            tokio::spawn(async move {
+                while let Some(c) = changes.recv().await {
+                    if tx.send(NodeCmd::Network(c)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         // Şu an çevrimiçi olan arkadaşlar için teslim.
         let initial: Vec<String> = core.online.iter().cloned().collect();
         tokio::spawn(core.run(cmd_rx, int_rx, r.events, incoming, initial));
@@ -276,6 +320,11 @@ impl Node {
         rx.await.unwrap_or(false)
     }
 
+    /// Ağ değişikliği ya da uyanma bildirir (izleyici kapalıysa kabuk, ya da testler).
+    pub async fn network_changed(&self, change: NetChange) {
+        let _ = self.cmds.send(NodeCmd::Network(change)).await;
+    }
+
     /// Tüm oturumları kapatır ve sunucudan ayrılır.
     pub async fn shutdown(&self) {
         let _ = self.cmds.send(NodeCmd::Shutdown).await;
@@ -302,6 +351,9 @@ enum Internal {
         event: SessionEvent,
     },
     DeliverLater(String),
+    /// Kopan sohbeti yeniden kurma zamanı (`u64`: zamanlayıcı kuşağı; eskiyse yok sayılır,
+    /// `u64::MAX`: hemen dene).
+    Reconnect(String, u64),
     /// Geri çekilen taraf karşının bağlantısını bekledi ama gelmedi.
     YieldTimeout(String),
 }
@@ -314,6 +366,15 @@ struct Dial {
     task: JoinHandle<()>,
     mode: ChatMode,
     waiters: Vec<oneshot::Sender<Result<SessionCtl>>>,
+}
+
+/// Yeniden kurulacak bir sohbetin durumu.
+#[derive(Clone, Copy)]
+struct Recon {
+    /// Sayılan başarısız deneme (yalnızca ağ ve sunucu ayaktayken).
+    failures: u32,
+    /// Bekleyen zamanlayıcının kuşağı (üst üste binen zamanlayıcıları ayırmak için).
+    timer: u64,
 }
 
 struct Core {
@@ -333,6 +394,10 @@ struct Core {
     /// Kabul edilmekte olan gelen bağlantılar.
     accepting: HashSet<String>,
     online: HashSet<String>,
+    /// Yeniden kurulacak sohbetler.
+    reconnect: HashMap<String, Recon>,
+    /// Uyanınca kapatılan sohbetler (kapanınca yeniden kurulur).
+    woke_closing: HashSet<String>,
 }
 
 impl Core {
@@ -441,12 +506,86 @@ impl Core {
             NodeCmd::Online { peer, reply } => {
                 let _ = reply.send(self.online.contains(&peer));
             }
+            NodeCmd::Network(c) => self.on_network(c),
             NodeCmd::Shutdown => {}
         }
     }
 
+    /// Ağ değişti ya da cihaz uyandı (Faz 4.2).
+    fn on_network(&mut self, c: NetChange) {
+        // Sinyal bağlantısı eski ağın adresiyle sessizce ölmüş olabilir.
+        self.sig.check(SIGNAL_CHECK);
+        match c {
+            NetChange::Addresses { before, after } => {
+                self.emit(NodeEvent::NetworkChanged { before, after });
+                self.kick_reconnects();
+                for (ctl, _) in self.sessions.values() {
+                    let ctl = ctl.clone();
+                    tokio::spawn(async move { ctl.network_changed().await });
+                }
+            }
+            NetChange::Woke { slept } => {
+                self.emit(NodeEvent::Woke { slept });
+                // Uykuda monoton saat durdu, karşı tarafınki işledi: adım çizelgeleri kaymış.
+                // Oturumları kapat; sohbetler yeni el sıkışmayla kurulur.
+                for (peer, (ctl, mode)) in &self.sessions {
+                    if *mode == ChatMode::Chat {
+                        self.woke_closing.insert(peer.clone());
+                    }
+                    let ctl = ctl.clone();
+                    tokio::spawn(async move { ctl.close().await });
+                }
+            }
+        }
+    }
+
+    /// Kopan sohbeti `attempt` denemeden sonra yeniden kurmayı planlar.
+    fn schedule_reconnect(&mut self, peer: &str, failures: u32) {
+        if failures >= RECONNECT_TRIES {
+            self.reconnect.remove(peer);
+            self.emit(NodeEvent::ReconnectGaveUp {
+                peer: peer.to_string(),
+                name: self.name_of(peer),
+            });
+            return;
+        }
+        let timer = self.reconnect.get(peer).map_or(0, |r| r.timer + 1);
+        self.reconnect
+            .insert(peer.to_string(), Recon { failures, timer });
+        let wait = std::time::Duration::from_secs((1u64 << failures).min(30));
+        let (tx, p) = (self.int.clone(), peer.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = tx.send(Internal::Reconnect(p, timer));
+        });
+    }
+
+    /// Ağ, sunucu ya da karşı taraf geri geldi: bekleyen yeniden kurmaları hemen dene.
+    fn kick_reconnects(&mut self) {
+        for peer in self.reconnect.keys() {
+            let _ = self.int.send(Internal::Reconnect(peer.clone(), u64::MAX));
+        }
+    }
+
+    /// Bağlantı denemesi başarısız: yeniden kurma bekleniyorsa sonraki denemeyi planla.
+    /// Yerel sebepler (ağ yok, sunucuya bağlı değiliz) sayılmaz; ağ/sunucu geri gelince
+    /// [`Self::kick_reconnects`] dener.
+    fn reconnect_failed(&mut self, peer: &str, local: bool) {
+        let Some(r) = self.reconnect.get(peer).copied() else {
+            return;
+        };
+        if local {
+            return;
+        }
+        self.schedule_reconnect(peer, r.failures + 1);
+    }
+
     /// Kuyrukta mesaj varsa ve karşı çevrimiçiyse teslim için bağlanır. Bağlanılıyorsa `true`.
     fn maybe_deliver(&mut self, peer: &str) -> bool {
+        if self.reconnect.contains_key(peer) {
+            // Yeniden kurulan sohbet kuyruktakileri zaten gönderir.
+            return true;
+        }
         if !self.opts.auto_deliver
             || !self.online.contains(peer)
             || self.sessions.contains_key(peer)
@@ -595,6 +734,7 @@ impl Core {
             }
             Internal::YieldTimeout(peer) => {
                 if let Some(d) = self.dialing.remove(&peer) {
+                    self.reconnect_failed(&peer, false);
                     self.emit(NodeEvent::ConnectFailed {
                         name: self.name_of(&peer),
                         peer,
@@ -621,21 +761,60 @@ impl Core {
                 self.established(peer, result, mode, waiters, true);
             }
             Internal::Session { peer, event } => {
-                let closed = matches!(event, SessionEvent::Closed(_));
+                let reason = match &event {
+                    SessionEvent::Closed(r) => Some(*r),
+                    _ => None,
+                };
                 let name = self.name_of(&peer);
                 self.emit(NodeEvent::Session {
                     peer: peer.clone(),
                     name: name.clone(),
                     event,
                 });
-                if closed && self.sessions.remove(&peer).is_some() {
+                let Some(reason) = reason else {
+                    return;
+                };
+                if let Some((_, mode)) = self.sessions.remove(&peer) {
                     self.emit(NodeEvent::SessionDown {
                         peer: peer.clone(),
                         name,
                     });
-                    // Oturum sırasında kuyruğa giren mesajlar için.
-                    self.maybe_deliver(&peer);
+                    // Kendiliğinden kopan (ya da uyanınca kapatılan) sohbet yeniden kurulur;
+                    // kullanıcı ya da karşı taraf kapattıysa kurulmaz.
+                    let woke = self.woke_closing.remove(&peer);
+                    let lost = matches!(
+                        reason,
+                        CloseReason::IdleTimeout | CloseReason::BindFailed | CloseReason::Expired
+                    );
+                    if mode == ChatMode::Chat && (woke || lost) {
+                        self.schedule_reconnect(&peer, 0);
+                    } else {
+                        // Oturum sırasında kuyruğa giren mesajlar için.
+                        self.maybe_deliver(&peer);
+                    }
                 }
+            }
+            Internal::Reconnect(peer, timer) => {
+                let Some(r) = self.reconnect.get(&peer).copied() else {
+                    return;
+                };
+                if timer != u64::MAX && timer != r.timer {
+                    return; // eski zamanlayıcı
+                }
+                if self.sessions.contains_key(&peer)
+                    || self.dialing.contains_key(&peer)
+                    || self.accepting.contains(&peer)
+                    || !self.online.contains(&peer)
+                {
+                    // Karşıdan bağlantı geliyor ya da karşı çevrimdışı (gelince denenir).
+                    return;
+                }
+                self.emit(NodeEvent::Reconnecting {
+                    name: self.name_of(&peer),
+                    peer: peer.clone(),
+                    attempt: r.failures + 1,
+                });
+                self.dial(&peer, ChatMode::Chat, Vec::new());
             }
             Internal::DeliverLater(peer) => {
                 if self.sessions.contains_key(&peer) || self.dialing.contains_key(&peer) {
@@ -668,6 +847,11 @@ impl Core {
         incoming: bool,
     ) {
         let name = self.name_of(&peer);
+        // Bizim tarafta ağ ya da sunucu yok: karşıya ulaşılamadığı anlamına gelmez.
+        let local = matches!(
+            &result,
+            Err(WanError::NoCandidates | WanError::Io(_) | WanError::Signal(_))
+        );
         let started = result
             .map_err(anyhow::Error::from)
             .with_context(|| format!("{name} ile oturum kurulamadı"))
@@ -684,6 +868,7 @@ impl Core {
             });
         match started {
             Ok((ctl, mut events)) => {
+                self.reconnect.remove(&peer);
                 self.sessions.insert(peer.clone(), (ctl.clone(), mode));
                 self.emit(NodeEvent::SessionUp {
                     peer: peer.clone(),
@@ -710,6 +895,7 @@ impl Core {
                 }
             }
             Err(e) => {
+                self.reconnect_failed(&peer, local);
                 self.emit(NodeEvent::ConnectFailed {
                     peer,
                     name,
@@ -748,11 +934,20 @@ impl Core {
                     online,
                 });
                 if online {
-                    self.maybe_deliver(&peer_id);
+                    if self.reconnect.contains_key(&peer_id) {
+                        let _ = self
+                            .int
+                            .send(Internal::Reconnect(peer_id.clone(), u64::MAX));
+                    } else {
+                        self.maybe_deliver(&peer_id);
+                    }
                 }
             }
             SigEvent::Disconnected { error } => self.emit(NodeEvent::ServerLost(error)),
-            SigEvent::Connected { .. } => self.emit(NodeEvent::ServerBack),
+            SigEvent::Connected { .. } => {
+                self.emit(NodeEvent::ServerBack);
+                self.kick_reconnects();
+            }
             SigEvent::Stopped(r) => {
                 self.emit(NodeEvent::Stopped(wan::stop_text(&r)));
                 return true;

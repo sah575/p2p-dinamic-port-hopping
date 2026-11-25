@@ -62,6 +62,8 @@ pub enum Command {
     },
     /// Sinyal bağından gelen kontrol mesajı (`CANDIDATES`, `EMERGENCY`; Faz 3.8).
     Signal(ControlMsg),
+    /// İşletim sistemi ağın değiştiğini bildirdi (Faz 4.2): `Session::network_changed`.
+    NetworkChanged,
     /// Oturum ortasında relay'e geç ([`Event::NeedRelay`] cevabı): açık ana yollar bu
     /// TURN sunucusundan allocation alır, sonraki adımlar relay modunda kurulur.
     EnableRelay(RelayConfig),
@@ -562,6 +564,10 @@ async fn run(
                 }
                 Some(Command::Signal(msg)) => {
                     session.handle_signal(msg, clock.now_ms());
+                }
+                Some(Command::NetworkChanged) => {
+                    tracing::debug!("ağ değişti: yol sınanıyor");
+                    session.network_changed(clock.now_ms());
                 }
                 Some(Command::EnableRelay(cfg)) => {
                     if relay.is_none() {

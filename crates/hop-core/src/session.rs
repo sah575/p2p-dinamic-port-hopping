@@ -542,6 +542,11 @@ pub struct Session {
     wan_signaled_step: Option<u64>,
     /// Relay'e yükselme istendi (bir kez).
     relay_requested: bool,
+    /// Ağ değişti (işletim sisteminden): bu ana kadar sessizlik daha kısa sürede (1,5
+    /// heartbeat) acil durum sayılır (Faz 4.2). Pakete bağlı kapanmaz: değişiklik anında
+    /// yolda olan son paketler eski yolun hâlâ çalıştığı yanılgısını verirdi; yol sağlamsa
+    /// PING'ler her heartbeat'te geldiği için kısa eşik yanlış alarm üretmez.
+    suspect_until: Option<u64>,
 }
 
 impl Session {
@@ -606,6 +611,7 @@ impl Session {
             wan_since: None,
             wan_signaled_step: None,
             relay_requested: false,
+            suspect_until: None,
         };
         let t0 = s.current.transport;
         s.request_main(0, t0);
@@ -660,6 +666,26 @@ impl Session {
     /// LAN acil yolları (seviye 1–2, sabit portlar) relay modunda değilse aynen çalışır.
     pub fn set_signal(&mut self, on: bool) {
         self.signal = on;
+    }
+
+    /// İşletim sistemi ağın değiştiğini bildirdi (adres değişti, arayüz geldi/gitti; Faz 4.2).
+    ///
+    /// - Bir süre (3 heartbeat) sessizlik daha çabuk (1,5 heartbeat) acil durum sayılır: yol
+    ///   ölmüşse acil durum ve (sinyal bağı varsa) WAN koordinasyonu beklemeden başlar.
+    /// - Mevcut ana yolun dış adresi yeniden öğrenilir (yeni ağın STUN adresi aday olur).
+    ///
+    /// Yol sağlamsa paketler gelmeye devam eder ve hiçbir şey değişmez.
+    pub fn network_changed(&mut self, now_ms: u64) {
+        if self.closed {
+            return;
+        }
+        let window = SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms);
+        self.suspect_until = Some(now_ms + window);
+        if self.current.local_port.is_some() && !self.relay {
+            self.outputs.push_back(Output::RefreshCandidates {
+                path: PathId::main(self.current.step),
+            });
+        }
     }
 
     /// Oturum ortasında relay'e geçiş (sürücü, TURN kimlik bilgisini alınca çağırır). Mevcut
@@ -981,6 +1007,10 @@ impl Session {
     }
 
     fn silence_ms(&self) -> u64 {
+        if self.suspect_until.is_some() {
+            // Ağ değişti: yol büyük olasılıkla öldü, 3 heartbeat beklemeye gerek yok.
+            return u64::from(self.params.heartbeat_ms) * 3 / 2;
+        }
         SILENT_AFTER_HEARTBEATS * u64::from(self.params.heartbeat_ms)
     }
 
@@ -1501,6 +1531,10 @@ impl Session {
             return;
         }
 
+        // Ağ değişikliği şüphesi süresi doldu (sessizlik olmadan): normale dön.
+        if self.suspect_until.is_some_and(|t| now_ms >= t) && !self.silent {
+            self.suspect_until = None;
+        }
         // Canlılık.
         let quiet = now_ms.saturating_sub(self.last_recv_ms);
         if quiet >= self.idle_timeout_ms() {
@@ -1980,6 +2014,9 @@ impl Session {
             }
         }
         let silence = self.silence_ms();
+        if let (Some(end), false) = (self.suspect_until, self.silent) {
+            t.push(end);
+        }
         if !self.silent {
             t.push(self.last_recv_ms + silence);
         } else if self.current.active_level == 0 {
@@ -2069,6 +2106,8 @@ mod tests {
         blocked: Vec<u16>,
         /// (A mı, adım, seviye, biz mi başlattık)
         emergencies: Vec<(bool, u64, u8, bool)>,
+        /// A'nın kendi başlattığı ilk acil durumun anı.
+        a_emergency_at: Option<u64>,
         configs: Vec<(bool, ConfigEvent)>,
         /// (A mı, adım, epoch)
         rekeys: Vec<(bool, u64, u32)>,
@@ -2118,6 +2157,7 @@ mod tests {
                 delay,
                 transports: Vec::new(),
                 blocked: Vec::new(),
+                a_emergency_at: None,
                 emergencies: Vec::new(),
                 configs: Vec::new(),
                 rekeys: Vec::new(),
@@ -2186,7 +2226,12 @@ mod tests {
                             step,
                             level,
                             initiated_by_us,
-                        } => self.emergencies.push((is_a, step, level, initiated_by_us)),
+                        } => {
+                            if is_a && initiated_by_us && self.a_emergency_at.is_none() {
+                                self.a_emergency_at = Some(self.now);
+                            }
+                            self.emergencies.push((is_a, step, level, initiated_by_us))
+                        }
                         Output::Closed(r) => self.closed.push((is_a, r)),
                         Output::Control(m) => self.controls.push((is_a, m)),
                         Output::Config(e) => self.configs.push((is_a, e)),
@@ -2303,6 +2348,41 @@ mod tests {
         n.run_until(1_000 + 3 * 500 + 100);
         n.run_until(1_000 + MIN_IDLE_TIMEOUT_MS + 100);
         assert!(n.closed.contains(&(true, CloseReason::IdleTimeout)));
+    }
+
+    /// Faz 4.2: ağ değişikliği bildirilince yol ölmüşse acil durum 1,5 heartbeat'te başlar
+    /// (bildirilmezse 3 heartbeat); yol sağlamsa hiçbir şey olmaz.
+    #[test]
+    fn network_change_speeds_up_emergency() {
+        let first_emergency = |notify: bool| {
+            let mut n = Net::new();
+            n.run_until(2_000);
+            let t0 = n.now;
+            n.drop_all = true;
+            if notify {
+                n.a.network_changed(t0);
+            }
+            n.run_until(t0 + 3_000);
+            (
+                n.a_emergency_at.expect("acil durum yok") - t0,
+                n.a.suspect_until,
+            )
+        };
+        let (slow, _) = first_emergency(false);
+        let (fast, _) = first_emergency(true);
+        println!("acil durum: bildirimsiz {slow} ms, ağ değişikliği bildirilince {fast} ms");
+        // Son alımdan itibaren: 3 × 500 ms ile 1,5 × 500 ms (ping aralığı kadar pay).
+        assert!(slow >= 1_000, "{slow}");
+        assert!(fast <= 900 && fast + 500 <= slow, "{fast} / {slow}");
+
+        // Yol sağlamken bildirim: acil durum yok, şüphe kendiliğinden kapanır.
+        let mut n = Net::new();
+        n.run_until(2_000);
+        n.a.network_changed(n.now);
+        n.run_until(6_000);
+        assert!(n.emergencies.is_empty(), "{:?}", n.emergencies);
+        assert!(n.a.suspect_until.is_none());
+        assert!(n.closed.is_empty());
     }
 
     #[test]

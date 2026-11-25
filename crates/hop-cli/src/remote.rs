@@ -307,6 +307,7 @@ fn node_opts(args: crate::SessionArgs) -> Result<NodeOpts> {
         session: args.session_opts(),
         accept_incoming: true,
         auto_deliver: true,
+        watch_network: true,
     })
 }
 
@@ -485,25 +486,91 @@ pub async fn chat(store: &Store, contact: &Contact, args: crate::SessionArgs) ->
             return Err(e);
         }
     };
-    // Bu kişinin oturum olayları sohbet ekranına; diğerleri olduğu gibi yazılır.
-    let (tx, rx) = mpsc::unbounded_channel();
-    let p = peer.clone();
-    let forward = tokio::spawn(async move {
-        while let Some(ev) = events.recv().await {
-            match ev {
-                NodeEvent::Session { peer, event, .. } if peer == p => {
-                    if tx.send(event).is_err() {
-                        break;
-                    }
-                }
-                NodeEvent::SessionDown { ref peer, .. } if *peer == p => {}
-                NodeEvent::SessionUp { ref peer, .. } if *peer == p => {}
-                other => crate::ui::print_node_event(&other),
-            }
-        }
-    });
-    let r = crate::ui::chat_front(ctl, rx, &contact.name, true).await;
-    forward.abort();
+    let r = chat_loop(&node, &mut events, ctl, &peer, &contact.name).await;
     node.shutdown().await;
     r
+}
+
+/// Sohbet döngüsü: klavye → oturum, olaylar → ekran. Oturum kendiliğinden koparsa düğüm
+/// yeniden kurar (Faz 4.2) ve sohbet yeni oturumla sürer; bu arada yazılanlar kuyruğa girer
+/// ve oturum kurulunca gider.
+async fn chat_loop(
+    node: &Node,
+    events: &mut mpsc::UnboundedReceiver<NodeEvent>,
+    ctl: hop_app::chat::SessionCtl,
+    peer: &str,
+    name: &str,
+) -> Result<()> {
+    use hop_app::chat::SessionEvent;
+    use hop_core::session::CloseReason;
+    let mut ctl = Some(ctl);
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
+    let mut quitting = false;
+    loop {
+        tokio::select! {
+            line = lines.next_line(), if stdin_open => match line? {
+                Some(l) => match &ctl {
+                    Some(c) => {
+                        if !crate::ui::handle_line(c, &l).await? {
+                            quitting = true;
+                        }
+                    }
+                    None if l.trim() == "/quit" || l.trim() == "/q" => return Ok(()),
+                    None if l.trim().is_empty() || l.trim().starts_with('/') => {}
+                    None => {
+                        node.send(peer, l.trim()).await?;
+                        println!("  ⏳ bağlantı yeniden kuruluyor; mesaj kuyrukta, bağlanınca gidecek");
+                    }
+                },
+                None => {
+                    stdin_open = false;
+                    quitting = true;
+                    if let Some(c) = &ctl {
+                        c.close().await;
+                    } else {
+                        return Ok(());
+                    }
+                }
+            },
+            ev = events.recv() => {
+                let Some(ev) = ev else { return Ok(()) };
+                match ev {
+                    NodeEvent::Session { peer: p, event, .. } if p == peer => {
+                        crate::ui::print_session_event(name, &event, true);
+                        if let SessionEvent::Closed(reason) = event {
+                            let lost = matches!(
+                                reason,
+                                CloseReason::IdleTimeout | CloseReason::BindFailed | CloseReason::Expired
+                            );
+                            if quitting || !lost {
+                                return Ok(());
+                            }
+                            ctl = None;
+                        }
+                    }
+                    NodeEvent::SessionUp { peer: p, .. } if p == peer => {
+                        ctl = node.session(peer).await;
+                    }
+                    NodeEvent::SessionDown { peer: ref p, .. } if p == peer => {}
+                    NodeEvent::ReconnectGaveUp { peer: ref p, .. } if p == peer && ctl.is_none() => {
+                        crate::ui::print_node_event(&ev);
+                        return Ok(());
+                    }
+                    NodeEvent::Woke { .. } => {
+                        // Uyanınca düğüm oturumu kapatıp yeniden kurar.
+                        crate::ui::print_node_event(&ev);
+                    }
+                    other => crate::ui::print_node_event(&other),
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                quitting = true;
+                match &ctl {
+                    Some(c) => c.close().await,
+                    None => return Ok(()),
+                }
+            }
+        }
+    }
 }

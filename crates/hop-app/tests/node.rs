@@ -97,6 +97,7 @@ fn opts() -> NodeOpts {
         session: SessionOpts::default(),
         accept_incoming: true,
         auto_deliver: true,
+        watch_network: false,
     }
 }
 
@@ -274,4 +275,160 @@ async fn strangers_are_refused() {
     let err = na.connect(&pb, ChatMode::Chat).await.unwrap_err();
     assert!(err.to_string().contains("kişi listesinde yok"), "{err}");
     na.shutdown().await;
+}
+
+/// Faz 4.2: uyanınca sohbet kapatılır ve yeni el sıkışmayla kendiliğinden kurulur; sonra
+/// mesajlar açık oturumdan gider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_reconnects_chat() {
+    use hop_app::netwatch::NetChange;
+    let (addr, pin) = start_server().await;
+    let a = user("wake", "ahu", &addr, pin).await;
+    let b = user("wake", "bekir", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    na.connect(&pb, ChatMode::Chat).await.unwrap();
+    wait(&mut ea, "ilk oturum", |e| {
+        matches!(e, NodeEvent::SessionUp { .. }).then_some(())
+    })
+    .await;
+
+    na.network_changed(NetChange::Woke {
+        slept: Duration::from_secs(120),
+    })
+    .await;
+    wait(&mut ea, "uyanma bildirimi", |e| {
+        matches!(e, NodeEvent::Woke { .. }).then_some(())
+    })
+    .await;
+    wait(&mut ea, "yeniden bağlanma", |e| {
+        matches!(e, NodeEvent::Reconnecting { attempt: 1, .. }).then_some(())
+    })
+    .await;
+    wait(&mut ea, "yeni oturum", |e| {
+        matches!(e, NodeEvent::SessionUp { .. }).then_some(())
+    })
+    .await;
+    assert!(matches!(
+        na.send(&pb, "uyandım").await.unwrap(),
+        SendOutcome::Sent(_)
+    ));
+    assert_eq!(
+        wait(&mut eb, "yeni oturumdan mesaj", |e| message_from(e, &pa)).await,
+        "uyandım"
+    );
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
+/// Ağ değişikliği bildirimi sağlam bir oturumu bozmaz (yol sınanır, sürer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_change_keeps_healthy_session() {
+    use hop_app::netwatch::NetChange;
+    let (addr, pin) = start_server().await;
+    let a = user("netchg", "aras", &addr, pin).await;
+    let b = user("netchg", "bade", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    let s = na.connect(&pb, ChatMode::Chat).await.unwrap();
+    na.network_changed(NetChange::Addresses {
+        before: vec!["192.168.1.108".parse().unwrap()],
+        after: vec!["10.134.187.140".parse().unwrap()],
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    s.send("hâlâ buradayım").await.unwrap();
+    assert_eq!(
+        wait(&mut eb, "mesaj", |e| message_from(e, &pa)).await,
+        "hâlâ buradayım"
+    );
+    // Oturum kopmadı, yeniden bağlanma olmadı.
+    while let Ok(e) = ea.try_recv() {
+        assert!(
+            !matches!(
+                e,
+                NodeEvent::SessionDown { .. } | NodeEvent::Reconnecting { .. }
+            ),
+            "{e:?}"
+        );
+    }
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
+/// Karşı taraf kapatınca yeniden bağlanılmaz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_close_does_not_reconnect() {
+    let (addr, pin) = start_server().await;
+    let a = user("rclose", "ada", &addr, pin).await;
+    let b = user("rclose", "bilge", &addr, pin).await;
+    befriend(&a, &b).await;
+    let pb = peer_of(&b);
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, _eb) = Node::start(b.clone(), opts()).await.unwrap();
+    let s = na.connect(&pb, ChatMode::Chat).await.unwrap();
+    let sb = nb.session(&peer_of(&a)).await.expect("B'de oturum");
+    sb.close().await;
+    wait(&mut ea, "oturum bitti", |e| {
+        matches!(e, NodeEvent::SessionDown { .. }).then_some(())
+    })
+    .await;
+    assert!(s.is_closed() || s.status().await.is_none());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    while let Ok(e) = ea.try_recv() {
+        assert!(!matches!(e, NodeEvent::Reconnecting { .. }), "{e:?}");
+    }
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
+/// Gerçek denemede bulunan (Wi‑Fi kapatıldı): kopan sohbet yeniden kurulurken karşıya
+/// ulaşılamıyorsa deneme hakları saniyeler içinde tükeniyordu. Karşı taraf çevrimdışıyken
+/// beklenir, deneme harcanmaz; geri gelince sohbet kendiliğinden kurulur ve kesintide
+/// yazılan mesaj gider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_waits_for_peer_to_return() {
+    use hop_app::netwatch::NetChange;
+    let (addr, pin) = start_server().await;
+    let a = user("rewait", "arda", &addr, pin).await;
+    let b = user("rewait", "buse", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, _eb) = Node::start(b.clone(), opts()).await.unwrap();
+    na.connect(&pb, ChatMode::Chat).await.unwrap();
+    // B gider (uygulama kapandı); A aynı anda uyanır → oturum yeniden kurulacak.
+    nb.shutdown().await;
+    na.network_changed(NetChange::Woke {
+        slept: Duration::from_secs(60),
+    })
+    .await;
+    wait(&mut ea, "B çevrimdışı", |e| {
+        matches!(e, NodeEvent::Presence { online: false, .. }).then_some(())
+    })
+    .await;
+    // Kesintide yazılan mesaj kuyruğa girer.
+    let out = na.send(&pb, "sen yokken yazdım").await.unwrap();
+    assert!(matches!(out, SendOutcome::Queued { .. }), "{out:?}");
+    // 8 sn beklenir: vazgeçilmez.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    while let Ok(e) = ea.try_recv() {
+        assert!(!matches!(e, NodeEvent::ReconnectGaveUp { .. }), "{e:?}");
+    }
+    // B geri gelir: sohbet kurulur, kuyruktaki mesaj gider.
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    assert_eq!(
+        wait(&mut eb, "kuyruktaki mesaj", |e| message_from(e, &pa)).await,
+        "sen yokken yazdım"
+    );
+    wait(&mut ea, "yeni oturum", |e| {
+        matches!(e, NodeEvent::SessionUp { .. }).then_some(())
+    })
+    .await;
+    na.shutdown().await;
+    nb.shutdown().await;
 }
