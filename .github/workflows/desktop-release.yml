@@ -1,0 +1,71 @@
+name: Masaüstü paketleri
+
+# Faz 4.6: macOS (.dmg, Apple Silicon + Intel) ve Linux (.deb, .AppImage) paketleri.
+# İmzasız (K9): macOS'ta ilk açılışta sağ tık → Aç. Ayrıntı: docs/DESKTOP.md
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    # Büyük değişiklikleri main'e almadan denemek için geçici dallar.
+    branches: ["netns/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: hop-macos
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles app,dmg
+            files: desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          - os: ubuntu-22.04
+            name: hop-linux
+            targets: ""
+            args: --bundles deb,appimage
+            files: |
+              desktop/target/release/bundle/deb/*.deb
+              desktop/target/release/bundle/appimage/*.AppImage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: ${{ matrix.name }}
+      - name: Linux bağımlılıkları
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf file
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui-src/package-lock.json
+      - working-directory: desktop/ui-src
+        run: npm ci
+      # Arayüz derlemesi tauri.conf.json'daki beforeBuildCommand ile yapılır.
+      - working-directory: desktop
+        run: ./ui-src/node_modules/.bin/tauri build ${{ matrix.args }}
+      - name: Özet (SHA-256)
+        shell: bash
+        run: |
+          find desktop/target -path '*/release/bundle/*' -type f \
+            \( -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) \
+            -exec shasum -a 256 {} \; | sed 's|  .*/|  |' | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.files }}
+            SHA256SUMS
+          if-no-files-found: error

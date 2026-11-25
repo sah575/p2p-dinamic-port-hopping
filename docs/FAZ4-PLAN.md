@@ -103,7 +103,7 @@ Ekranlar:
 | 4.3 ✅ | Tauri 2 kabuğu (`hop-desktop`): IPC komutları/olayları, CSP, yetenekler, tek örnek, tepsi, bildirim | #33 | 4.1 | 2 gün |
 | 4.4 ✅ | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
 | 4.5 ✅ | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #54 | 4.3 | 4 gün |
-| 4.6 | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
+| 4.6 ✅ | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
 | 4.7 | Testler + gerçek deneme (Mac uygulaması ↔ Kali uygulaması, Mac ↔ CLI) + dokümanlar | yeni | hepsi | 1,5 gün |
 
 Toplam ≈ 16 iş günü. Sıra: 4.1 → (4.2, 4.3, 4.4 paralel olabilir) → 4.5 → 4.6 → 4.7.
@@ -178,6 +178,13 @@ açılınca oturum boşta kalma süresiyle ölüyor.
 - Arka uç: `hop_app::account` (arama, istek, bekleyenler, kabul/ret, ayrıntı, doğrulama; CLI ile aynı TOFU kuralları), masaüstünde `setup.rs` komutları, `desktop.json` ayarları (taşıma ve aralık yeni oturumlarda).
 - Testler: durum mantığı (vitest, 6), `svelte-check` 0 hata/uyarı, `account` uçtan uca testi; CI `desktop` işi arayüzü de derler ve sınar.
 - Gerçek deneme: kullanıcı kurulumu arayüzden yaptı (varsayılan sunucu, davetle hesap), Kali'nin `hop qr` bağlantısını “QR ile ekle”ye yapıştırarak eşleşti, mesajı kuyruktan teslim edildi, Kali'nin cevapları ve canlı mesajlar geldi. Geri bildirim: taşıma ayarındaki "yalnızca doğrudan yolda" ifadesi anlaşılmadı → açıklama metni ve "TCP tercih et" adı.
+
+### 4.6 Paketleme ve CI (yapıldı, 2026-11-25, #52)
+
+- `tauri build`: macOS `.app` + `.dmg` (evrensel: Apple Silicon + Intel), Linux `.deb` + `.AppImage`. `beforeBuildCommand` arayüzü derler; simge `desktop/icons/source-1024.png`'den üretildi.
+- İmza (K9): Apple Developer hesabı yok → ad-hoc imza (`signingIdentity "-"`, hardened runtime). `codesign --verify --deep --strict` geçer; Gatekeeper noter onayı olmadığı için ilk açılışta uyarır (sağ tık → Aç). Kurulum: [DESKTOP.md](DESKTOP.md).
+- `.github/workflows/desktop-release.yml`: `v*` etiketi, elle tetikleme ya da `netns/**` dalında `macos-latest` ve `ubuntu-22.04` üzerinde derler, `SHA256SUMS` ile yükler (`hop-macos`, `hop-linux`).
+- Doğrulama: CI derlemesi (çalıştırma 45698556424) başarılı; indirilen `.dmg` `lipo` ile x86_64 + arm64, imza doğrulandı; CI'nın AppImage'i Kali'de açıldı ve sunucuya bağlandı. Boyutlar: `.dmg` ≈ 5,6 MB, `.deb` ≈ 9 MB, AppImage ≈ 112 MB (WebKitGTK gömülü).
 
 ### 4.4 QR ile eşleştirme (ayrıntı, §4.2)
 
