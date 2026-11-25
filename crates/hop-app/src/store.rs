@@ -52,7 +52,7 @@ impl KeyStore {
 }
 
 /// Gizli metin saklayan arka uç (gerçekte OS anahtar zinciri; testte bellek).
-pub trait SecretBackend {
+pub trait SecretBackend: Send + Sync {
     fn set(&self, account: &str, secret: &str) -> Result<()>;
     fn get(&self, account: &str) -> Result<Zeroizing<String>>;
     /// Kayıt yoksa da başarılı sayılır.
@@ -606,29 +606,30 @@ fn hex32(s: &str) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::Mutex;
 
     /// Bellekte anahtar zinciri (testler için).
     #[derive(Clone, Default)]
-    struct MemKeyring(Rc<RefCell<HashMap<String, String>>>);
+    struct MemKeyring(Arc<Mutex<HashMap<String, String>>>);
 
     impl SecretBackend for MemKeyring {
         fn set(&self, account: &str, secret: &str) -> Result<()> {
-            self.0.borrow_mut().insert(account.into(), secret.into());
+            self.0.lock().unwrap().insert(account.into(), secret.into());
             Ok(())
         }
         fn get(&self, account: &str) -> Result<Zeroizing<String>> {
             self.0
-                .borrow()
+                .lock()
+                .unwrap()
                 .get(account)
                 .cloned()
                 .map(Zeroizing::new)
                 .context("kayıt yok")
         }
         fn delete(&self, account: &str) -> Result<()> {
-            self.0.borrow_mut().remove(account);
+            self.0.lock().unwrap().remove(account);
             Ok(())
         }
     }
@@ -657,12 +658,12 @@ mod tests {
         );
         assert!(file.contains(id.peer_id().as_str()));
         assert_eq!(store.load_identity().unwrap().public(), id.public());
-        assert_eq!(mem.0.borrow().len(), 1);
+        assert_eq!(mem.0.lock().unwrap().len(), 1);
 
         // Dosyaya taşı: anahtar zinciri kaydı silinir, kimlik aynı kalır.
         store.move_keys(KeyStore::File).unwrap();
         assert_eq!(store.key_store().unwrap(), KeyStore::File);
-        assert!(mem.0.borrow().is_empty());
+        assert!(mem.0.lock().unwrap().is_empty());
         assert_eq!(store.load_identity().unwrap().public(), id.public());
         // Geri anahtar zincirine.
         store.move_keys(KeyStore::Keyring).unwrap();
@@ -703,7 +704,7 @@ mod tests {
         store
             .save_identity(&Identity::generate(1), KeyStore::Keyring)
             .unwrap();
-        mem.0.borrow_mut().clear();
+        mem.0.lock().unwrap().clear();
         assert!(store.load_identity().is_err());
         fs::remove_dir_all(store.dir()).unwrap();
     }

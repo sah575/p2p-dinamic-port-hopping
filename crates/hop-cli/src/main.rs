@@ -18,9 +18,10 @@
 //! hop connect <ad>                          # sunucu üzerinden bağlan
 //! ```
 
-mod messages;
 mod remote;
-mod store;
+mod ui;
+
+use hop_app::{messages, store};
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -33,16 +34,13 @@ use hop_core::control::ConfigChanges;
 use hop_core::handshake::{Capabilities, LocalHello};
 use hop_core::identity::{Identity, PublicIdentity};
 use hop_core::schedule::PortRange;
-use hop_core::session::{CloseReason, ConfigEvent, RejectReason, Session};
-use hop_net::driver::{self, Command, Event, SessionHandle};
+use hop_core::session::RejectReason;
 use hop_net::lan::{self, LanError, LanListener, DEFAULT_DISCOVERY_PORT};
 use hop_net::MonoClock;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::oneshot;
 
 use crate::messages::{now_ms, Mailbox};
 use crate::store::{decode_public, encode_public, KeyStore, Source, Store};
-use hop_core::app::{AppMsg, MsgId};
 
 #[derive(Parser)]
 #[command(
@@ -252,6 +250,12 @@ impl Default for SessionArgs {
 }
 
 impl SessionArgs {
+    pub(crate) fn session_opts(self) -> hop_app::chat::SessionOpts {
+        hop_app::chat::SessionOpts {
+            rekey_interval_s: self.rekey_interval,
+        }
+    }
+
     pub(crate) fn hello(self) -> Result<LocalHello> {
         let mode = match self.mode {
             ModeArg::Auto => Mode::Auto,
@@ -416,19 +420,7 @@ async fn main() -> Result<()> {
             let contact = store
                 .contact(&name)?
                 .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
-            let clock = MonoClock::new();
-            let (c, wan) = remote::dial(&store, &contact, session.hello()?, &clock).await?;
-            let mailbox = Mailbox::new(store.dir());
-            run_chat(
-                c,
-                contact.name,
-                clock,
-                session,
-                &mailbox,
-                ChatMode::Interactive { close_on_eof: true },
-                Some(wan),
-            )
-            .await?;
+            remote::chat(&store, &contact, session).await?;
         }
         Cmd::Server { cmd } => match cmd {
             ServerCmd::Set { addr, pin } => {
@@ -662,18 +654,7 @@ async fn listen(store: &Store, bind: SocketAddr, args: SessionArgs) -> Result<()
                     .find(|k| k.identity == c.established.remote)
                     .map(|k| k.name.clone())
                     .unwrap_or_default();
-                let mailbox = Mailbox::new(store.dir());
-                return run_chat(
-                    c,
-                    name,
-                    clock,
-                    args,
-                    &mailbox,
-                    ChatMode::Interactive { close_on_eof: true },
-                    None,
-                )
-                .await
-                .map(|_| ());
+                return lan_chat(store, c, &name, clock, args).await;
             }
             Err(LanError::UnknownPeer(id)) => {
                 tracing::warn!("tanınmayan cihaz reddedildi: {id}");
@@ -696,100 +677,29 @@ async fn connect(store: &Store, name: &str, host: &str, args: SessionArgs) -> Re
     let c = lan::connect(addr, &identity, &contact.identity, args.hello()?, &clock)
         .await
         .with_context(|| format!("{addr} ile el sıkışma başarısız"))?;
-    let mailbox = Mailbox::new(store.dir());
-    run_chat(
-        c,
-        contact.name,
-        clock,
-        args,
-        &mailbox,
-        ChatMode::Interactive { close_on_eof: true },
-        None,
-    )
-    .await
-    .map(|_| ())
+    lan_chat(store, c, &contact.name, clock, args).await
 }
 
-/// Oturumun nasıl yürütüleceği.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChatMode {
-    /// Klavyeden sohbet. `close_on_eof`: stdin kapanınca oturumu kapat (`hop online`'da
-    /// stdin olmadan da çalışabilmek için `false`).
-    Interactive { close_on_eof: bool },
-    /// Yalnızca bekleyen mesajları teslim et; makbuzlar gelince kapat.
-    Deliver,
-}
-
-pub(crate) async fn run_chat(
+/// LAN oturumu: klavyeden sohbet.
+async fn lan_chat(
+    store: &Store,
     c: lan::Connected,
-    peer_name: String,
+    name: &str,
     clock: MonoClock,
     args: SessionArgs,
-    mailbox: &Mailbox,
-    mode: ChatMode,
-    wan: Option<remote::Wan>,
 ) -> Result<()> {
-    let e = c.established;
-    if e.params.mode == Mode::Tcp && !e.remote_caps.tcp_direct {
-        bail!("TCP modu seçildi ama karşı taraf doğrudan TCP desteklemiyor");
-    }
-    let transport = match e.params.mode {
-        Mode::Auto => "AUTO",
-        Mode::Udp => "UDP",
-        Mode::Tcp => "TCP",
-    };
-    if let ChatMode::Interactive { .. } = mode {
-        println!(
-            "Bağlandı: {peer_name} ({}) · {transport} · her {} sn'de port değişir · /help",
-            e.remote_peer_id.grouped(),
-            e.params.interval_ms / 1000
-        );
-    }
-    let peer_id = e.remote_peer_id.to_string();
-    let mut session = Session::new(
-        &e.secret,
-        e.local_index,
-        e.params,
-        c.peer_ip,
-        c.epoch_ms,
-        clock.now_ms(),
-    );
-    // K1: sunucu üzerinden kurulan oturumda TCP yalnızca doğrudan erişilen yolda (LAN,
-    // global IPv6). Genel IPv4 bir NAT'ın dış adresi olabilir; AUTO orada TCP seçerse yol
-    // kurulamaz (gerçek WAN denemesinde görüldü).
-    let tcp_ok =
-        e.remote_caps.tcp_direct && (wan.is_none() || hop_core::probe::is_direct_path(c.peer_ip));
-    session.set_tcp_allowed(tcp_ok);
-    session.set_rekey_interval(args.rekey_interval.saturating_mul(1000));
-    let (opts, link, sig) = match wan {
-        Some(w) => (w.opts, Some(w.link), Some(w.sig)),
-        None => (driver::DriverOptions::default(), None, None),
-    };
-    let relay = opts.relay.as_ref().map(|r| r.server);
-    if let (Some(server), ChatMode::Interactive { .. }) = (relay, &mode) {
-        println!(
-            "  doğrudan yol bulunamadı: relay üzerinden ({server}); içerik uçtan uca şifreli, \
-             relay portu da her adımda değişir"
-        );
-    }
-    if link.is_some() {
-        // Sunucu üzerinden kurulan oturum: WAN acil durumu sinyal bağından (3.8).
-        session.set_signal(true);
-    }
-    let mut handle = driver::spawn_with(session, c.peer_ip, clock, opts);
-    let wan_ctl = match (link, sig) {
-        (Some(l), Some(sig)) => Some(remote::WanCtl::new(
-            l,
-            sig,
-            handle.commands.clone(),
-            relay.is_some(),
-        )),
-        _ => None,
-    };
-    chat_loop(&mut handle, &peer_name, &peer_id, mailbox, mode, wan_ctl).await
+    let (ctl, events) = hop_app::chat::start(
+        c,
+        clock,
+        args.session_opts(),
+        store.dir().to_path_buf(),
+        hop_app::chat::ChatMode::Chat,
+        None,
+    )?;
+    ui::chat_front(ctl, events, name, true).await
 }
 
-fn print_help() {
+pub(crate) fn print_help() {
     println!("  Komutlar:");
     println!("    /status                 anlık adım, port, RTT, ağ durumu");
     println!("    /mode auto|udp|tcp      taşıma modunu iki tarafta değiştir");
@@ -798,7 +708,7 @@ fn print_help() {
 }
 
 /// `/mode ...` ve `/set port-range ...` komutlarını ayrıştırır.
-fn parse_config_command(cmd: &str) -> std::result::Result<ConfigChanges, String> {
+pub(crate) fn parse_config_command(cmd: &str) -> std::result::Result<ConfigChanges, String> {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     match parts.as_slice() {
         ["/mode", m] => {
@@ -830,7 +740,7 @@ fn parse_config_command(cmd: &str) -> std::result::Result<ConfigChanges, String>
     }
 }
 
-fn changes_text(c: &ConfigChanges) -> String {
+pub(crate) fn changes_text(c: &ConfigChanges) -> String {
     let mut parts = Vec::new();
     if let Some(m) = c.mode {
         parts.push(format!("mod {m:?}"));
@@ -841,7 +751,7 @@ fn changes_text(c: &ConfigChanges) -> String {
     parts.join(", ")
 }
 
-fn reject_text(r: RejectReason) -> &'static str {
+pub(crate) fn reject_text(r: RejectReason) -> &'static str {
     match r {
         RejectReason::BadStep => "etkin adım uygun değil",
         RejectReason::Unsupported => "karşı taraf bu ayarı desteklemiyor",
@@ -849,245 +759,6 @@ fn reject_text(r: RejectReason) -> &'static str {
         RejectReason::Timeout => "kabul zamanında gelmedi",
         RejectReason::Other(_) => "bilinmeyen sebep",
     }
-}
-
-/// Olayı önce sunucu tarafına (sinyal bağı, relay'e yükselme) gösterir.
-fn wan_hook(wan: &mut Option<remote::WanCtl>, ev: Option<Event>) -> Option<Event> {
-    if let (Some(w), Some(e)) = (wan.as_mut(), ev.as_ref()) {
-        w.on_event(e);
-    }
-    ev
-}
-
-/// Teslim kipinde makbuzlar en fazla bu kadar beklenir.
-const DELIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-async fn chat_loop(
-    h: &mut SessionHandle,
-    peer: &str,
-    peer_id: &str,
-    mailbox: &Mailbox,
-    mode: ChatMode,
-    mut wan: Option<remote::WanCtl>,
-) -> Result<()> {
-    // Oturum başında bu kişi için bekleyen (makbuzu gelmemiş) mesajları gönder.
-    let pending = mailbox.undelivered(peer_id)?;
-    let mut awaiting: std::collections::HashSet<MsgId> = std::collections::HashSet::new();
-    for m in &pending {
-        let msg = AppMsg::Text {
-            id: m.id,
-            sent_at_ms: m.created_ms,
-            text: m.text.clone(),
-        };
-        h.commands.send(Command::Send(msg.encode())).await.ok();
-        awaiting.insert(m.id);
-    }
-    mailbox.mark_sent(peer_id, &pending.iter().map(|m| m.id).collect::<Vec<_>>())?;
-    if !pending.is_empty() {
-        println!(
-            "✓ {peer}: bekleyen {} mesaj gönderildi, makbuz bekleniyor",
-            pending.len()
-        );
-    }
-    let interactive = matches!(mode, ChatMode::Interactive { .. });
-    let close_on_eof = matches!(mode, ChatMode::Interactive { close_on_eof: true });
-    let deliver_deadline = tokio::time::Instant::now() + DELIVER_TIMEOUT;
-    // Teslim kipinde kendi makbuzlarımız bitince karşının da kuyruğunu göndermesi için kısa
-    // bir süre daha açık kalınır (karşı taraf da oturum başında kendi bekleyenlerini yollar).
-    let grace = std::time::Duration::from_millis(1500);
-    let mut close_at = (mode == ChatMode::Deliver && awaiting.is_empty())
-        .then(|| tokio::time::Instant::now() + grace);
-
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdin_open = interactive;
-    loop {
-        tokio::select! {
-            _ = async { tokio::time::sleep_until(close_at.expect("koşul")).await }, if close_at.is_some() => {
-                close_at = None;
-                h.commands.send(Command::Close).await.ok();
-            }
-            _ = tokio::time::sleep_until(deliver_deadline), if mode == ChatMode::Deliver && !awaiting.is_empty() => {
-                println!("… {peer}: {} mesajın makbuzu gelmedi; sonraki bağlantıda yeniden gönderilecek", awaiting.len());
-                awaiting.clear();
-                h.commands.send(Command::Close).await.ok();
-            }
-            line = lines.next_line(), if stdin_open => match line? {
-                Some(l) => {
-                    let l = l.trim();
-                    match l {
-                        "" => {}
-                        "/quit" | "/q" => { h.commands.send(Command::Close).await.ok(); }
-                        "/help" => print_help(),
-                        cmd if cmd.starts_with('/') && cmd != "/status" => {
-                            match parse_config_command(cmd) {
-                                Ok(changes) => {
-                                    let (tx, rx) = oneshot::channel();
-                                    h.commands.send(Command::ProposeConfig(changes, tx)).await.ok();
-                                    match rx.await {
-                                        Ok(Ok((_, step))) => println!("  → öneri gönderildi; karşı taraf kabul ederse adım {step}'te geçerli olacak"),
-                                        Ok(Err(e)) => println!("  ✗ öneri yapılamadı: {e}"),
-                                        Err(_) => {}
-                                    }
-                                }
-                                Err(msg) => println!("  {msg}"),
-                            }
-                        }
-                        "/status" => {
-                            let (tx, rx) = oneshot::channel();
-                            h.commands.send(Command::Status(tx)).await.ok();
-                            if let Ok(s) = rx.await {
-                                println!(
-                                    "  adım {} · {:?} · yerel port {} · karşı {} · RTT {} · son paket {} ms önce{}",
-                                    s.step,
-                                    s.transport,
-                                    s.local_port.map_or("—".into(), |p| p.to_string()),
-                                    s.peer_addr,
-                                    s.srtt_ms.map_or("—".into(), |r| format!("{r} ms")),
-                                    s.last_recv_ago_ms,
-                                    if s.unacked { " · onay bekleyen var" } else { "" },
-                                );
-                                if let Some(off) = s.clock_offset_ms {
-                                    println!(
-                                        "  saat: karşıyla fark {off:+} ms{}",
-                                        if s.clock_reference {
-                                            " · (saat referansı bu taraf)".to_string()
-                                        } else {
-                                            format!(" · bu oturumda {:+} ms düzeltildi", s.clock_adjusted_ms)
-                                        }
-                                    );
-                                }
-                                println!("  anahtar yenileme: {} kez", s.key_epoch);
-                                if s.emergency_level > 0 {
-                                    println!("  ⚠ bu adımda acil yol kullanılıyor (seviye {})", s.emergency_level);
-                                }
-                                println!(
-                                    "  ağ durumu: {}",
-                                    match s.net_state {
-                                        hop_core::auto::NetState::Stable => "stabil",
-                                        hop_core::auto::NetState::Congested => "tıkanık (UDP ağırlıklı)",
-                                    }
-                                );
-                                if let Some(p) = s.peer_stats {
-                                    println!(
-                                        "  karşı tarafın ölçümü (adım {}): RTT {} · kayıp ‰{} · {} parça",
-                                        p.step,
-                                        if p.rtt_ms == hop_core::control::RTT_UNKNOWN { "—".into() } else { format!("{} ms", p.rtt_ms) },
-                                        p.loss_permille,
-                                        p.samples,
-                                    );
-                                }
-                            }
-                        }
-                        text => {
-                            // Makbuz gelene kadar giden kutusunda ✓ olarak kalır.
-                            let id = mailbox.record_sent(peer_id, text)?;
-                            let msg = AppMsg::Text { id, sent_at_ms: now_ms(), text: text.to_string() };
-                            h.commands.send(Command::Send(msg.encode())).await.ok();
-                        }
-                    }
-                }
-                None => {
-                    stdin_open = false;
-                    if close_on_eof {
-                        h.commands.send(Command::Close).await.ok();
-                    }
-                }
-            },
-            ev = h.events.recv() => match wan_hook(&mut wan, ev) {
-                Some(Event::Message(m)) => match AppMsg::decode(&m) {
-                    Ok(AppMsg::Text { id, sent_at_ms, text }) => {
-                        let new = mailbox.receive(peer_id, &id, sent_at_ms, &text)?;
-                        h.commands.send(Command::Send(AppMsg::Receipt { id }.encode())).await.ok();
-                        if let Some(t) = close_at.as_mut() {
-                            *t = tokio::time::Instant::now() + grace;
-                        }
-                        if new {
-                            let age_s = now_ms().saturating_sub(sent_at_ms) / 1000;
-                            if age_s >= 60 {
-                                println!("[{peer}] {text}  ({} önce yazıldı)", ago(age_s));
-                            } else {
-                                println!("[{peer}] {text}");
-                            }
-                        }
-                    }
-                    Ok(AppMsg::Receipt { id }) => {
-                        let item = mailbox.mark_delivered(peer_id, &id)?;
-                        if awaiting.remove(&id) {
-                            if let Some(item) = item {
-                                println!("✓✓ {peer} aldı: {}", snippet(&item.text));
-                            }
-                            if mode == ChatMode::Deliver && awaiting.is_empty() {
-                                close_at = Some(tokio::time::Instant::now() + grace);
-                            }
-                        }
-                    }
-                    Ok(AppMsg::Legacy(t)) => println!("[{peer}] {t}"),
-                    Err(e) => tracing::warn!("{peer}: çözülemeyen uygulama mesajı ({e})"),
-                },
-                Some(Event::StepStarted { step, transport, local_port, peer_port }) => tracing::info!(
-                    "↻ adım {step} · {transport:?} · yerel port {} · karşı port {peer_port}",
-                    local_port.map_or("—".into(), |p| p.to_string())
-                ),
-                Some(Event::PeerSilent(true)) => tracing::warn!("{peer} bir süredir sessiz..."),
-                Some(Event::Emergency { step, level, initiated_by_us }) => tracing::warn!(
-                    "⚠ acil durum: adım {step} · seviye {level} · {}",
-                    match (level >= hop_core::session::WAN_RELAY_LEVEL, initiated_by_us) {
-                        (true, _) => "relay'e geçildi",
-                        (false, true) => "sessizlik algılandı, acil porta geçildi",
-                        (false, false) => "karşı taraf acil porta geçti, uyuldu",
-                    }
-                ),
-                Some(Event::PeerSilent(false)) => tracing::info!("{peer} tekrar ulaşılabilir"),
-                Some(Event::Rekeyed { step, epoch }) => tracing::info!(
-                    "🔑 oturum anahtarları yenilendi (adım {step}'ten itibaren, #{epoch})"
-                ),
-                Some(Event::LocalCandidates { step, candidates }) => {
-                    tracing::debug!("adım {step} yerel adayları: {candidates:?}");
-                }
-                Some(Event::Signal(_) | Event::NeedRelay | Event::RelayFailed) => {}
-                Some(Event::Config(ev)) => match ev {
-                    ConfigEvent::Accepted { effective_step, .. } => println!("  ✓ {peer} öneriyi kabul etti; adım {effective_step}'te geçerli"),
-                    ConfigEvent::Rejected { reason, .. } => println!("  ✗ öneri uygulanmadı: {}", reject_text(reason)),
-                    ConfigEvent::PeerProposed { effective_step, changes, .. } => println!("  ⚙ {peer} ayar değişikliği önerdi ve kabul edildi: {} (adım {effective_step}'ten itibaren)", changes_text(&changes)),
-                    ConfigEvent::Applied { step, changes, .. } => tracing::info!("⚙ yeni ayarlar yürürlükte (adım {step}): {}", changes_text(&changes)),
-                },
-                Some(Event::Closed(reason)) => {
-                    let why = match reason {
-                        CloseReason::Local => "oturum kapatıldı",
-                        CloseReason::Remote => "karşı taraf oturumu kapattı",
-                        CloseReason::IdleTimeout => "karşı taraftan uzun süre haber alınamadı",
-                        CloseReason::BindFailed => "port açılamadı",
-                        CloseReason::ProtocolError => "karşı taraf protokol hatası yaptı",
-                        CloseReason::Expired => "oturum süresi doldu",
-                    };
-                    if interactive {
-                        println!("Bağlantı bitti: {why}");
-                    }
-                    return Ok(());
-                }
-                None => return Ok(()),
-            },
-            _ = tokio::signal::ctrl_c() => {
-                h.commands.send(Command::Close).await.ok();
-            }
-        }
-    }
-}
-
-fn ago(secs: u64) -> String {
-    match secs {
-        s if s < 3600 => format!("{} dk", s / 60),
-        s if s < 86_400 => format!("{} sa", s / 3600),
-        s => format!("{} gün", s / 86_400),
-    }
-}
-
-fn snippet(t: &str) -> String {
-    let mut s: String = t.chars().take(40).collect();
-    if t.chars().count() > 40 {
-        s.push('…');
-    }
-    s
 }
 
 fn print_outbox(store: &Store) -> Result<()> {
@@ -1111,8 +782,8 @@ fn print_outbox(store: &Store) -> Result<()> {
             println!(
                 "  {:<3} {}  ({} önce)",
                 i.status.mark(),
-                snippet(&i.text),
-                ago(now.saturating_sub(i.created_ms) / 1000)
+                ui::snippet(&i.text),
+                ui::ago(now.saturating_sub(i.created_ms) / 1000)
             );
         }
     }
@@ -1154,7 +825,7 @@ fn print_inbox(store: &Store, only: Option<&str>) -> Result<()> {
             println!(
                 "[{name}] {}  ({} önce)",
                 i.text,
-                ago(now.saturating_sub(i.sent_ms) / 1000)
+                ui::ago(now.saturating_sub(i.sent_ms) / 1000)
             );
         }
     }

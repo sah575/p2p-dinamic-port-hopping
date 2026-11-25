@@ -1,0 +1,763 @@
+//! Çevrimiçi düğüm (Faz 4.1, `docs/FAZ4-PLAN.md` §4.1).
+//!
+//! Sunucuya bağlı kalır ve **aynı anda birden çok kişiyle** oturum yönetir:
+//!
+//! - arkadaşlardan gelen bağlantıları kabul eder (kişi listesinde olmayanı reddeder);
+//! - kişi başına en fazla bir oturum: zaten oturum varsa ya da kurulurken ikinci istek
+//!   gelirse `peer_id`'si büyük olan taraf geri çekilir (iki taraf aynı anda bağlanınca
+//!   kilitlenmez; önceki `establish` kuralı);
+//! - arkadaş çevrimiçi olunca kuyruktaki mesajları teslim eder (teslim kipi, makbuzlar
+//!   gelince kapanır);
+//! - mesaj gönderilirken oturum varsa ondan, yoksa kuyruğa alır ve karşı çevrimiçiyse bağlanır.
+//!
+//! Arayüz [`Node`] ile komut gönderir, [`NodeEvent`] akışını dinler. `Store` her işlemde
+//! klasörden yeniden okunur (CLI komutlarıyla aynı anda değişebilir).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context, Result};
+use hop_core::handshake::LocalHello;
+use hop_core::identity::{Identity, PeerId, PublicIdentity};
+use hop_net::lan::Connected;
+use hop_net::rendezvous::{Incoming, Rendezvous, SignalLink, WanError};
+use hop_net::signaling::{ConnState, Event as SigEvent, SignalClient};
+use hop_net::MonoClock;
+use hop_proto::msg::PeerInfo;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::chat::{self, ChatMode, SessionCtl, SessionEvent, SessionOpts};
+use crate::messages::Mailbox;
+use crate::store::Store;
+use crate::wan::{self, NatPlan, Wan};
+use hop_core::app::MsgId;
+
+/// Düğüm seçenekleri.
+#[derive(Clone, Copy)]
+pub struct NodeOpts {
+    /// Oturum parametreleri (adım aralığı, taşıma modu); `caps.ipv6` kendiliğinden açılır.
+    pub hello: LocalHello,
+    pub session: SessionOpts,
+    /// Arkadaşlardan gelen bağlantılar kabul edilsin mi (`hop online`, masaüstü: evet).
+    pub accept_incoming: bool,
+    /// Arkadaş çevrimiçi olunca kuyruktakiler kendiliğinden teslim edilsin mi.
+    pub auto_deliver: bool,
+}
+
+/// Düğümden bildirimler.
+#[derive(Debug, Clone)]
+pub enum NodeEvent {
+    /// Sunucuya bağlanıldı ve arkadaş listesi eşitlendi.
+    Online {
+        peer_id: PeerId,
+        nickname: Option<String>,
+    },
+    ServerLost(String),
+    ServerBack,
+    /// Sunucu oturumu kalıcı olarak durdu (başka yerden girildi, kimlik reddi…); düğüm biter.
+    Stopped(String),
+    FriendRequest(PeerInfo),
+    /// Arkadaşlık kabul edildi ve kişi sabitlendi (`name`: kişi listesindeki ad).
+    FriendAdded {
+        name: String,
+        info: PeerInfo,
+    },
+    Presence {
+        peer: String,
+        name: String,
+        online: bool,
+    },
+    /// Uyarı (ör. sunucunun bildirdiği kimlik kişi listesindekiyle uyuşmuyor).
+    Warning(String),
+    /// Kişi listesinde olmayan biri bağlanmak istedi, reddedildi.
+    UnknownRejected(String),
+    /// Kuyruktaki mesajlar için bağlanılıyor.
+    Delivering {
+        peer: String,
+        name: String,
+        pending: usize,
+    },
+    SessionUp {
+        peer: String,
+        name: String,
+        mode: ChatMode,
+        incoming: bool,
+    },
+    Session {
+        peer: String,
+        name: String,
+        event: SessionEvent,
+    },
+    SessionDown {
+        peer: String,
+        name: String,
+    },
+    /// Bağlantı kurulamadı (gelen ya da giden).
+    ConnectFailed {
+        peer: String,
+        name: String,
+        error: String,
+    },
+}
+
+/// [`Node::send`] sonucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// Açık oturumdan gönderildi; makbuz `Session { Delivered }` ile gelir.
+    Sent(MsgId),
+    /// Kuyruğa alındı; karşı çevrimiçiyse teslim için bağlanılıyor.
+    Queued { delivering: bool },
+}
+
+enum NodeCmd {
+    Connect {
+        peer: String,
+        mode: ChatMode,
+        reply: oneshot::Sender<Result<SessionCtl>>,
+    },
+    Send {
+        peer: String,
+        text: String,
+        reply: oneshot::Sender<Result<SendOutcome>>,
+    },
+    Session {
+        peer: String,
+        reply: oneshot::Sender<Option<SessionCtl>>,
+    },
+    Online {
+        peer: String,
+        reply: oneshot::Sender<bool>,
+    },
+    Shutdown,
+}
+
+/// Çalışan düğümün tutamağı.
+#[derive(Clone)]
+pub struct Node {
+    cmds: mpsc::Sender<NodeCmd>,
+    sig: SignalClient,
+    identity: Arc<Identity>,
+}
+
+impl Node {
+    /// Sunucuya bağlanır, arkadaş listesini eşitler ve düğümü başlatır.
+    pub async fn start(
+        home: PathBuf,
+        opts: NodeOpts,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NodeEvent>)> {
+        let store = Store::new(home.clone());
+        let r = wan::connect(&store).await?;
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let friends = r.sig.friends().await?;
+        let mut online = HashSet::new();
+        for f in &friends {
+            if let Err(e) = wan::pin(&store, &f.info) {
+                let _ = ev_tx.send(NodeEvent::Warning(format!("{e:#}")));
+            }
+            if f.online {
+                online.insert(f.info.peer_id.clone());
+            }
+        }
+        let plan = wan::nat_plan(&r.sig).await;
+        let (rv, incoming) =
+            Rendezvous::new(r.sig.clone(), r.identity.clone(), wan::wan_options(&plan)?);
+        let nickname = match r.sig.state() {
+            ConnState::Connected { nickname, .. } => nickname,
+            _ => None,
+        };
+        let _ = ev_tx.send(NodeEvent::Online {
+            peer_id: r.identity.peer_id(),
+            nickname,
+        });
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (int_tx, int_rx) = mpsc::unbounded_channel();
+        let mut opts = opts;
+        opts.hello = wan::wan_hello(opts.hello);
+        let core = Core {
+            home,
+            opts,
+            me: r.identity.peer_id().to_string(),
+            clock: MonoClock::new(),
+            plan,
+            rv,
+            sig: r.sig.clone(),
+            out: ev_tx,
+            int: int_tx,
+            sessions: HashMap::new(),
+            dialing: HashMap::new(),
+            accepting: HashSet::new(),
+            online,
+        };
+        // Şu an çevrimiçi olan arkadaşlar için teslim.
+        let initial: Vec<String> = core.online.iter().cloned().collect();
+        tokio::spawn(core.run(cmd_rx, int_rx, r.events, incoming, initial));
+        Ok((
+            Self {
+                cmds: cmd_tx,
+                sig: r.sig,
+                identity: r.identity,
+            },
+            ev_rx,
+        ))
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.peer_id()
+    }
+
+    /// Sunucu istemcisi (arkadaşlık işlemleri, arama).
+    pub fn signal(&self) -> &SignalClient {
+        &self.sig
+    }
+
+    /// Kişiye bağlanır (oturum varsa onu döner). Oturum kurulana kadar bekler.
+    pub async fn connect(&self, peer: &str, mode: ChatMode) -> Result<SessionCtl> {
+        let (tx, rx) = oneshot::channel();
+        self.cmds
+            .send(NodeCmd::Connect {
+                peer: peer.to_string(),
+                mode,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("düğüm kapandı"))?;
+        rx.await.map_err(|_| anyhow!("düğüm kapandı"))?
+    }
+
+    /// Mesaj: açık oturum varsa ondan, yoksa kuyruğa (karşı çevrimiçiyse teslim edilir).
+    pub async fn send(&self, peer: &str, text: &str) -> Result<SendOutcome> {
+        anyhow::ensure!(!text.trim().is_empty(), "boş mesaj");
+        anyhow::ensure!(
+            text.len() <= hop_core::app::MAX_TEXT,
+            "mesaj en fazla {} bayt olabilir",
+            hop_core::app::MAX_TEXT
+        );
+        let (tx, rx) = oneshot::channel();
+        self.cmds
+            .send(NodeCmd::Send {
+                peer: peer.to_string(),
+                text: text.to_string(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("düğüm kapandı"))?;
+        rx.await.map_err(|_| anyhow!("düğüm kapandı"))?
+    }
+
+    /// Kişiyle açık oturum (varsa).
+    pub async fn session(&self, peer: &str) -> Option<SessionCtl> {
+        let (tx, rx) = oneshot::channel();
+        self.cmds
+            .send(NodeCmd::Session {
+                peer: peer.to_string(),
+                reply: tx,
+            })
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Kişi sunucuya göre çevrimiçi mi?
+    pub async fn is_online(&self, peer: &str) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmds
+            .send(NodeCmd::Online {
+                peer: peer.to_string(),
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Tüm oturumları kapatır ve sunucudan ayrılır.
+    pub async fn shutdown(&self) {
+        let _ = self.cmds.send(NodeCmd::Shutdown).await;
+        // Oturumların CLOSE göndermesi için kısa süre.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.sig.shutdown().await;
+    }
+}
+
+type Established = std::result::Result<(Connected, SignalLink), WanError>;
+
+/// Düğüm görevine iç bildirimler.
+enum Internal {
+    Dialed {
+        peer: String,
+        result: Established,
+    },
+    Accepted {
+        peer: String,
+        result: Established,
+    },
+    Session {
+        peer: String,
+        event: SessionEvent,
+    },
+    DeliverLater(String),
+    /// Geri çekilen taraf karşının bağlantısını bekledi ama gelmedi.
+    YieldTimeout(String),
+}
+
+/// Aynı anda karşılıklı bağlanmada geri çekilen tarafın karşıdan gelecek bağlantıyı en
+/// fazla bekleyeceği süre.
+const YIELD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct Dial {
+    task: JoinHandle<()>,
+    mode: ChatMode,
+    waiters: Vec<oneshot::Sender<Result<SessionCtl>>>,
+}
+
+struct Core {
+    home: PathBuf,
+    opts: NodeOpts,
+    me: String,
+    clock: MonoClock,
+    plan: NatPlan,
+    rv: Rendezvous,
+    sig: SignalClient,
+    out: mpsc::UnboundedSender<NodeEvent>,
+    int: mpsc::UnboundedSender<Internal>,
+    /// Açık oturumlar: peer_id → (tutamaç, kip).
+    sessions: HashMap<String, (SessionCtl, ChatMode)>,
+    /// Kurulmakta olan giden bağlantılar.
+    dialing: HashMap<String, Dial>,
+    /// Kabul edilmekte olan gelen bağlantılar.
+    accepting: HashSet<String>,
+    online: HashSet<String>,
+}
+
+impl Core {
+    fn store(&self) -> Store {
+        Store::new(self.home.clone())
+    }
+
+    fn mailbox(&self) -> Mailbox {
+        Mailbox::new(&self.home)
+    }
+
+    fn emit(&self, e: NodeEvent) {
+        let _ = self.out.send(e);
+    }
+
+    /// Kişi listesindeki ad (yoksa peer_id).
+    fn name_of(&self, peer: &str) -> String {
+        self.store()
+            .load_contacts()
+            .ok()
+            .and_then(|l| l.into_iter().find(|c| c.peer_id().to_string() == peer))
+            .map(|c| c.name)
+            .unwrap_or_else(|| peer.to_string())
+    }
+
+    fn contact_identity(&self, peer: &str) -> Option<PublicIdentity> {
+        wan::contact_by_peer(&self.store(), peer)
+            .ok()
+            .flatten()
+            .map(|c| c.identity)
+    }
+
+    async fn run(
+        mut self,
+        mut cmds: mpsc::Receiver<NodeCmd>,
+        mut int: mpsc::UnboundedReceiver<Internal>,
+        mut sig_events: mpsc::UnboundedReceiver<SigEvent>,
+        mut incoming: mpsc::UnboundedReceiver<Incoming>,
+        initial: Vec<String>,
+    ) {
+        for peer in initial {
+            self.maybe_deliver(&peer);
+        }
+        loop {
+            tokio::select! {
+                cmd = cmds.recv() => match cmd {
+                    Some(NodeCmd::Shutdown) | None => break,
+                    Some(c) => self.on_cmd(c),
+                },
+                Some(i) = int.recv() => self.on_internal(i),
+                Some(inc) = incoming.recv() => self.on_incoming(inc).await,
+                e = sig_events.recv() => match e {
+                    Some(e) => if self.on_signal(e) { break },
+                    None => break,
+                },
+            }
+        }
+        for (_, (ctl, _)) in self.sessions.drain() {
+            ctl.close().await;
+        }
+        for (_, d) in self.dialing.drain() {
+            d.task.abort();
+        }
+    }
+
+    fn on_cmd(&mut self, cmd: NodeCmd) {
+        match cmd {
+            NodeCmd::Connect { peer, mode, reply } => {
+                if let Some((ctl, _)) = self.sessions.get(&peer) {
+                    let _ = reply.send(Ok(ctl.clone()));
+                    return;
+                }
+                if let Some(d) = self.dialing.get_mut(&peer) {
+                    d.waiters.push(reply);
+                    return;
+                }
+                if self.contact_identity(&peer).is_none() {
+                    let _ = reply.send(Err(anyhow!("{peer} kişi listesinde yok")));
+                    return;
+                }
+                self.dial(&peer, mode, vec![reply]);
+            }
+            NodeCmd::Send { peer, text, reply } => {
+                if let Some((ctl, ChatMode::Chat)) = self.sessions.get(&peer) {
+                    let ctl = ctl.clone();
+                    tokio::spawn(async move {
+                        let _ = reply.send(ctl.send(&text).await.map(SendOutcome::Sent));
+                    });
+                    return;
+                }
+                if self.contact_identity(&peer).is_none() {
+                    let _ = reply.send(Err(anyhow!("{peer} kişi listesinde yok")));
+                    return;
+                }
+                if let Err(e) = self.mailbox().enqueue(&peer, &text) {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                // Teslim kipindeki oturum zaten açıksa yeni mesaj bir sonraki oturumda gider.
+                let delivering = self.maybe_deliver(&peer);
+                let _ = reply.send(Ok(SendOutcome::Queued { delivering }));
+            }
+            NodeCmd::Session { peer, reply } => {
+                let _ = reply.send(self.sessions.get(&peer).map(|(c, _)| c.clone()));
+            }
+            NodeCmd::Online { peer, reply } => {
+                let _ = reply.send(self.online.contains(&peer));
+            }
+            NodeCmd::Shutdown => {}
+        }
+    }
+
+    /// Kuyrukta mesaj varsa ve karşı çevrimiçiyse teslim için bağlanır. Bağlanılıyorsa `true`.
+    fn maybe_deliver(&mut self, peer: &str) -> bool {
+        if !self.opts.auto_deliver
+            || !self.online.contains(peer)
+            || self.sessions.contains_key(peer)
+            || self.dialing.contains_key(peer)
+            || self.accepting.contains(peer)
+        {
+            return self.dialing.contains_key(peer);
+        }
+        let pending = self
+            .mailbox()
+            .undelivered(peer)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if pending == 0 || self.contact_identity(peer).is_none() {
+            return false;
+        }
+        if self.me.as_str() > peer {
+            // Karşı taraf da teslim için bağlanacaksa ona fırsat ver.
+            let (tx, p) = (self.int.clone(), peer.to_string());
+            tokio::spawn(async move {
+                tokio::time::sleep(wan::YIELD_DELAY).await;
+                let _ = tx.send(Internal::DeliverLater(p));
+            });
+            return true;
+        }
+        self.emit(NodeEvent::Delivering {
+            peer: peer.to_string(),
+            name: self.name_of(peer),
+            pending,
+        });
+        self.dial(peer, ChatMode::Deliver, Vec::new());
+        true
+    }
+
+    fn dial(
+        &mut self,
+        peer: &str,
+        mode: ChatMode,
+        waiters: Vec<oneshot::Sender<Result<SessionCtl>>>,
+    ) {
+        let Some(identity) = self.contact_identity(peer) else {
+            return;
+        };
+        let (rv, hello, clock, tx, p) = (
+            self.rv.clone(),
+            self.opts.hello,
+            self.clock,
+            self.int.clone(),
+            peer.to_string(),
+        );
+        let task = tokio::spawn(async move {
+            let result = rv.connect(&identity, hello, &clock).await;
+            let _ = tx.send(Internal::Dialed { peer: p, result });
+        });
+        self.dialing.insert(
+            peer.to_string(),
+            Dial {
+                task,
+                mode,
+                waiters,
+            },
+        );
+    }
+
+    async fn on_incoming(&mut self, inc: Incoming) {
+        let peer = inc.from.clone();
+        if !self.opts.accept_incoming {
+            self.rv.reject(inc, "gelen bağlantı kabul edilmiyor").await;
+            return;
+        }
+        if self.sessions.contains_key(&peer) || self.accepting.contains(&peer) {
+            self.rv.reject(inc, "meşgul").await;
+            return;
+        }
+        let mut waiters = Vec::new();
+        let mut mode = ChatMode::Chat;
+        if self.dialing.contains_key(&peer) {
+            if self.me.as_str() > peer.as_str() {
+                // Biz geri çekiliriz: kendi denememizi bırakıp geleni kabul ederiz.
+                let d = self.dialing.remove(&peer).expect("var");
+                d.task.abort();
+                waiters = d.waiters;
+                mode = d.mode;
+            } else {
+                // Karşı taraf geri çekilecek ve bizimkini kabul edecek.
+                self.rv.reject(inc, "meşgul").await;
+                return;
+            }
+        }
+        let known: Vec<PublicIdentity> = self
+            .store()
+            .load_contacts()
+            .map(|l| l.into_iter().map(|c| c.identity).collect())
+            .unwrap_or_default();
+        self.accepting.insert(peer.clone());
+        let (rv, hello, clock, tx, p) = (
+            self.rv.clone(),
+            self.opts.hello,
+            self.clock,
+            self.int.clone(),
+            peer.clone(),
+        );
+        // Bekleyenler kabul sonucunu alsın: geçici olarak sahte bir "dial" kaydıyla tutulur.
+        if !waiters.is_empty() || mode == ChatMode::Deliver {
+            self.dialing.insert(
+                peer.clone(),
+                Dial {
+                    task: tokio::spawn(async {}),
+                    mode,
+                    waiters,
+                },
+            );
+        }
+        tokio::spawn(async move {
+            let result = rv.accept(inc, &known, hello, &clock).await;
+            let _ = tx.send(Internal::Accepted { peer: p, result });
+        });
+    }
+
+    fn on_internal(&mut self, i: Internal) {
+        match i {
+            Internal::Dialed { peer, result } => {
+                let Some(d) = self.dialing.remove(&peer) else {
+                    return; // iptal edildi (gelen bağlantı kabul edildi)
+                };
+                // Karşılıklı bağlanmada küçük taraf bizimkini "meşgul" diye reddeder ve kendi
+                // bağlantısını bekler; o istek bizimkinden sonra da gelebilir. Hata verme, bekle.
+                let busy = matches!(&result, Err(WanError::Aborted(r)) if r == "meşgul");
+                if busy && self.me.as_str() > peer.as_str() {
+                    let (tx, p) = (self.int.clone(), peer.clone());
+                    let task = tokio::spawn(async move {
+                        tokio::time::sleep(YIELD_WAIT).await;
+                        let _ = tx.send(Internal::YieldTimeout(p));
+                    });
+                    self.dialing.insert(
+                        peer,
+                        Dial {
+                            task,
+                            mode: d.mode,
+                            waiters: d.waiters,
+                        },
+                    );
+                    return;
+                }
+                self.established(peer, result, d.mode, d.waiters, false);
+            }
+            Internal::YieldTimeout(peer) => {
+                if let Some(d) = self.dialing.remove(&peer) {
+                    self.emit(NodeEvent::ConnectFailed {
+                        name: self.name_of(&peer),
+                        peer,
+                        error: "karşı taraf meşgul".into(),
+                    });
+                    for w in d.waiters {
+                        let _ = w.send(Err(anyhow!("karşı taraf meşgul")));
+                    }
+                }
+            }
+            Internal::Accepted { peer, result } => {
+                self.accepting.remove(&peer);
+                let (mode, waiters) = match self.dialing.remove(&peer) {
+                    Some(d) => (ChatMode::Chat, d.waiters),
+                    None => (ChatMode::Chat, Vec::new()),
+                };
+                if let Err(WanError::UnknownPeer(id)) = &result {
+                    self.emit(NodeEvent::UnknownRejected(id.clone()));
+                    for w in waiters {
+                        let _ = w.send(Err(anyhow!("bilinmeyen kişi")));
+                    }
+                    return;
+                }
+                self.established(peer, result, mode, waiters, true);
+            }
+            Internal::Session { peer, event } => {
+                let closed = matches!(event, SessionEvent::Closed(_));
+                let name = self.name_of(&peer);
+                self.emit(NodeEvent::Session {
+                    peer: peer.clone(),
+                    name: name.clone(),
+                    event,
+                });
+                if closed && self.sessions.remove(&peer).is_some() {
+                    self.emit(NodeEvent::SessionDown {
+                        peer: peer.clone(),
+                        name,
+                    });
+                    // Oturum sırasında kuyruğa giren mesajlar için.
+                    self.maybe_deliver(&peer);
+                }
+            }
+            Internal::DeliverLater(peer) => {
+                if self.sessions.contains_key(&peer) || self.dialing.contains_key(&peer) {
+                    return;
+                }
+                let pending = self
+                    .mailbox()
+                    .undelivered(&peer)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                if pending == 0 || !self.online.contains(&peer) {
+                    return; // bu arada karşıdan gelen oturumda teslim edildi
+                }
+                self.emit(NodeEvent::Delivering {
+                    peer: peer.clone(),
+                    name: self.name_of(&peer),
+                    pending,
+                });
+                self.dial(&peer, ChatMode::Deliver, Vec::new());
+            }
+        }
+    }
+
+    fn established(
+        &mut self,
+        peer: String,
+        result: Established,
+        mode: ChatMode,
+        waiters: Vec<oneshot::Sender<Result<SessionCtl>>>,
+        incoming: bool,
+    ) {
+        let name = self.name_of(&peer);
+        let started = result
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("{name} ile oturum kurulamadı"))
+            .and_then(|(c, link)| {
+                let w = Wan::new(&c, link, &self.plan, self.sig.clone());
+                chat::start(
+                    c,
+                    self.clock,
+                    self.opts.session,
+                    self.home.clone(),
+                    mode,
+                    Some(w),
+                )
+            });
+        match started {
+            Ok((ctl, mut events)) => {
+                self.sessions.insert(peer.clone(), (ctl.clone(), mode));
+                self.emit(NodeEvent::SessionUp {
+                    peer: peer.clone(),
+                    name,
+                    mode,
+                    incoming,
+                });
+                let (tx, p) = (self.int.clone(), peer);
+                tokio::spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        if tx
+                            .send(Internal::Session {
+                                peer: p.clone(),
+                                event,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                for w in waiters {
+                    let _ = w.send(Ok(ctl.clone()));
+                }
+            }
+            Err(e) => {
+                self.emit(NodeEvent::ConnectFailed {
+                    peer,
+                    name,
+                    error: format!("{e:#}"),
+                });
+                for w in waiters {
+                    let _ = w.send(Err(anyhow!("{e:#}")));
+                }
+            }
+        }
+    }
+
+    /// Sunucu olayı. Düğüm bitmeliyse `true`.
+    fn on_signal(&mut self, e: SigEvent) -> bool {
+        match e {
+            SigEvent::SignalIn { from, blob } => {
+                self.rv.handle_signal(&from, &blob);
+            }
+            SigEvent::FriendRequestIn(p) => self.emit(NodeEvent::FriendRequest(p)),
+            SigEvent::FriendAdded(f) => match wan::pin(&self.store(), &f.info) {
+                Ok(c) => self.emit(NodeEvent::FriendAdded {
+                    name: c.name,
+                    info: f.info,
+                }),
+                Err(e) => self.emit(NodeEvent::Warning(format!("{e:#}"))),
+            },
+            SigEvent::Presence { peer_id, online } => {
+                if online {
+                    self.online.insert(peer_id.clone());
+                } else {
+                    self.online.remove(&peer_id);
+                }
+                self.emit(NodeEvent::Presence {
+                    name: self.name_of(&peer_id),
+                    peer: peer_id.clone(),
+                    online,
+                });
+                if online {
+                    self.maybe_deliver(&peer_id);
+                }
+            }
+            SigEvent::Disconnected { error } => self.emit(NodeEvent::ServerLost(error)),
+            SigEvent::Connected { .. } => self.emit(NodeEvent::ServerBack),
+            SigEvent::Stopped(r) => {
+                self.emit(NodeEvent::Stopped(wan::stop_text(&r)));
+                return true;
+            }
+        }
+        false
+    }
+}

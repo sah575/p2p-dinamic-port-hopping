@@ -910,6 +910,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hop-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "data-encoding",
+ "getrandom 0.3.4",
+ "hop-core",
+ "hop-net",
+ "hop-proto",
+ "hop-server",
+ "keyring",
+ "rcgen",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "hop-bench"
 version = "0.1.0"
 dependencies = [
@@ -927,11 +947,11 @@ dependencies = [
  "clap",
  "data-encoding",
  "getrandom 0.3.4",
+ "hop-app",
  "hop-core",
  "hop-net",
  "hop-proto",
  "hop-server",
- "keyring",
  "rcgen",
  "thiserror 2.0.21",
  "tokio",
