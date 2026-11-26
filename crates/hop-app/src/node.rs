@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::chat::{self, ChatMode, SessionCtl, SessionEvent, SessionOpts};
-use crate::messages::{now_ms, Draft, Mailbox, OutItem, Status};
+use crate::messages::{id_hex, now_ms, Draft, Mailbox, OutItem, Status};
 use crate::netwatch::NetChange;
 use crate::store::Store;
 use crate::wan::{self, NatPlan, Wan};
@@ -234,6 +234,17 @@ enum NodeCmd {
     /// Yeni mesajların ömrü (sn).
     SetMsgTtl(u32),
     MsgTtl(oneshot::Sender<u32>),
+    /// Gönderilen sesli mesajı kaydet (silme ve oynatma için).
+    VoiceSent {
+        peer: String,
+        fid: MsgId,
+        path: PathBuf,
+        ttl_s: u32,
+    },
+    VoicePath {
+        fid: MsgId,
+        reply: oneshot::Sender<Option<PathBuf>>,
+    },
     Shutdown,
 }
 
@@ -294,6 +305,8 @@ impl Node {
         let mailbox = Mailbox::new(&home, &r.identity);
         // Önceki çalışmanın teslim edilmiş mesajları kalmaz (K12: çıkışta silinir; çökme
         // ya da kapanma sırasında silinemediyse burada).
+        // Önceki çalışmanın sesli mesajları kalmaz.
+        let _ = std::fs::remove_dir_all(voice_dir(&home));
         if let Err(e) = mailbox.purge_delivered() {
             tracing::warn!("teslim edilmiş mesajlar silinemedi: {e:#}");
         }
@@ -302,6 +315,8 @@ impl Node {
             mailbox,
             inbox: HashMap::new(),
             out_expiry: Vec::new(),
+            voice: HashMap::new(),
+            voice_expiry: Vec::new(),
             opts,
             me: r.identity.peer_id().to_string(),
             clock: MonoClock::new(),
@@ -562,6 +577,57 @@ impl Node {
         ctl.send_file(path, kind, ttl).await
     }
 
+    /// Sesli mesaj gönderir (WAV baytları; Faz 5.7). Dosya `~/.hop/voice` altında ömrü
+    /// boyunca (oynatmak için) durur, sonra silinir.
+    pub async fn send_voice(&self, peer: &str, wav: &[u8]) -> Result<hop_core::app::FileId> {
+        anyhow::ensure!(!wav.is_empty(), "boş kayıt");
+        anyhow::ensure!(
+            wav.len() as u64 <= MAX_VOICE_BYTES,
+            "sesli mesaj en fazla 5 dakika olabilir"
+        );
+        let dir = voice_dir(&self.home);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("out-{}.wav", id_hex(&crate::messages::new_id())));
+        std::fs::write(&path, wav)?;
+        let ttl = self.msg_ttl().await;
+        anyhow::ensure!(
+            self.is_online(peer).await,
+            "karşı taraf çevrimdışı; sesli mesaj iki taraf da çevrimiçiyken gider"
+        );
+        let ctl = self.connect(peer, ChatMode::Chat).await?;
+        match ctl
+            .send_file(path.clone(), hop_core::app::FileKind::Voice, ttl)
+            .await
+        {
+            Ok(fid) => {
+                let _ = self
+                    .cmds
+                    .send(NodeCmd::VoiceSent {
+                        peer: peer.to_string(),
+                        fid,
+                        path,
+                        ttl_s: ttl,
+                    })
+                    .await;
+                Ok(fid)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Sesli mesajın dosyası (oynatmak için; silindiyse `None`).
+    pub async fn voice_path(&self, fid: hop_core::app::FileId) -> Option<PathBuf> {
+        let (tx, rx) = oneshot::channel();
+        self.cmds
+            .send(NodeCmd::VoicePath { fid, reply: tx })
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
     async fn session_ctl(&self, peer: &str) -> Result<SessionCtl> {
         self.session(peer)
             .await
@@ -677,6 +743,10 @@ struct Core {
     inbox: HashMap<String, Vec<HistMsg>>,
     /// Teslim edilmiş giden mesajların silinme zamanları: (kişi, silinme_ms).
     out_expiry: Vec<(String, u64)>,
+    /// Sesli mesajlar (Faz 5.7): aktarım kimliği → (kişi, dosya, ömür sn).
+    voice: HashMap<MsgId, (String, PathBuf, u32)>,
+    /// (kişi, aktarım kimliği, silinme_ms).
+    voice_expiry: Vec<(String, MsgId, u64)>,
     opts: NodeOpts,
     me: String,
     clock: MonoClock,
@@ -741,6 +811,47 @@ impl Core {
                 expires_ms: Some(at),
                 ..
             } => self.out_expiry.push((peer.to_string(), *at)),
+            // Sesli mesaj (Faz 5.7): sormadan özel klasöre alınır, ömrü dolunca silinir.
+            SessionEvent::FileOffered {
+                fid,
+                kind: hop_core::app::FileKind::Voice,
+                size,
+                ttl_s,
+                ..
+            } => {
+                if let Some((ctl, _)) = self.sessions.get(peer) {
+                    let (ctl, fid) = (ctl.clone(), *fid);
+                    if *size > MAX_VOICE_BYTES {
+                        tokio::spawn(async move { ctl.reject_file(fid).await });
+                        return;
+                    }
+                    let dest = voice_dir(&self.home).join(format!("in-{}.wav", id_hex(&fid)));
+                    let _ = std::fs::create_dir_all(voice_dir(&self.home));
+                    self.voice
+                        .insert(fid, (peer.to_string(), dest.clone(), *ttl_s));
+                    tokio::spawn(async move {
+                        if let Err(e) = ctl.accept_file(fid, dest).await {
+                            tracing::warn!("sesli mesaj alınamadı: {e:#}");
+                        }
+                    });
+                }
+            }
+            SessionEvent::FileDone { fid, .. } => {
+                if let Some((p, _, ttl)) = self.voice.get(fid) {
+                    if *ttl > 0 {
+                        self.voice_expiry.push((
+                            p.clone(),
+                            *fid,
+                            now_ms() + u64::from(*ttl) * 1000,
+                        ));
+                    }
+                }
+            }
+            SessionEvent::FileFailed { fid, .. } => {
+                if let Some((_, path, _)) = self.voice.remove(fid) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
             // Otomatik kabul (CLI `--accept-files`).
             SessionEvent::FileOffered { fid, name, .. } => {
                 if let (Some(dir), Some((ctl, _))) =
@@ -763,6 +874,20 @@ impl Core {
     fn expire(&mut self) {
         let now = now_ms();
         let mut gone: HashMap<String, Vec<MsgId>> = HashMap::new();
+        // Sesli mesajlar (kimlikleri aktarım kimliği; arayüz aynı olayla kaldırır).
+        let due: Vec<(String, MsgId)> = self
+            .voice_expiry
+            .iter()
+            .filter(|(_, _, at)| *at <= now)
+            .map(|(p, f, _)| (p.clone(), *f))
+            .collect();
+        self.voice_expiry.retain(|(_, _, at)| *at > now);
+        for (peer, fid) in due {
+            if let Some((_, path, _)) = self.voice.remove(&fid) {
+                let _ = std::fs::remove_file(path);
+            }
+            gone.entry(peer).or_default().push(fid);
+        }
         for (peer, msgs) in self.inbox.iter_mut() {
             for m in msgs.iter_mut() {
                 if m.expires_ms.is_some_and(|e| e <= now) {
@@ -851,6 +976,7 @@ impl Core {
                 m.text.zeroize();
             }
         }
+        let _ = std::fs::remove_dir_all(voice_dir(&self.home));
         if let Err(e) = self.mailbox.purge_delivered() {
             tracing::warn!("teslim edilmiş mesajlar silinemedi: {e:#}");
         }
@@ -919,6 +1045,17 @@ impl Core {
             NodeCmd::SetMsgTtl(t) => self.opts.msg_ttl_s = t.min(hop_core::app::MAX_TTL_S),
             NodeCmd::MsgTtl(reply) => {
                 let _ = reply.send(self.opts.msg_ttl_s);
+            }
+            NodeCmd::VoiceSent {
+                peer,
+                fid,
+                path,
+                ttl_s,
+            } => {
+                self.voice.insert(fid, (peer, path, ttl_s));
+            }
+            NodeCmd::VoicePath { fid, reply } => {
+                let _ = reply.send(self.voice.get(&fid).map(|(_, p, _)| p.clone()));
             }
             NodeCmd::History { peer, reply } => {
                 let mut out: Vec<HistMsg> = self.inbox.get(&peer).cloned().unwrap_or_default();
@@ -1507,4 +1644,11 @@ fn jitter_ms() -> u64 {
     let mut b = [0u8; 2];
     let _ = getrandom::fill(&mut b);
     500 + u64::from(u16::from_le_bytes(b)) % 2_000
+}
+
+/// Sesli mesajın en büyük boyu: 5 dk, 16 kHz, 16 bit, tek kanal WAV ≈ 9,6 MB (+ pay).
+pub const MAX_VOICE_BYTES: u64 = 12 * 1024 * 1024;
+
+fn voice_dir(home: &std::path::Path) -> PathBuf {
+    home.join("voice")
 }

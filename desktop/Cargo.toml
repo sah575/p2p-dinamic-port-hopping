@@ -35,3 +35,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # çekirdek testleri (CI, Kali) bunlar olmadan da derlenebilsin.
 [workspace]
 members = ["."]
+
+# Sesli mesaj (Faz 5.7): WebKitGTK'da getUserMedia için enable-media-stream ayarı.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "=2.0.2"

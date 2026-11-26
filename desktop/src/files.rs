@@ -128,6 +128,35 @@ pub async fn reveal_file(path: String) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Sesli mesaj gönderir (Faz 5.7): arayüzde kaydedilen WAV, base64.
+#[tauri::command]
+pub async fn send_voice(state: St<'_>, peer: String, wav_b64: String) -> Result<String, String> {
+    let wav = data_encoding::BASE64
+        .decode(wav_b64.as_bytes())
+        .map_err(|_| "kayıt bozuk".to_string())?;
+    if !wav.starts_with(b"RIFF") {
+        return Err("WAV değil".into());
+    }
+    let n = node(&state).await?;
+    n.send_voice(&peer, &wav)
+        .await
+        .map(|f| hop_app::messages::id_hex(&f))
+        .map_err(errc)
+}
+
+/// Sesli mesajı oynatmak için (base64 WAV); süresi dolduysa hata.
+#[tauri::command]
+pub async fn read_voice(state: St<'_>, fid: String) -> Result<String, String> {
+    let fid = parse_fid(&fid)?;
+    let path = node(&state)
+        .await?
+        .voice_path(fid)
+        .await
+        .ok_or("sesli mesajın süresi dolmuş")?;
+    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(data_encoding::BASE64.encode(&data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

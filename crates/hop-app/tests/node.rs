@@ -1028,3 +1028,53 @@ async fn file_transfer_end_to_end() {
     assert!(err.to_string().contains("çevrimdışı"), "{err}");
     na.shutdown().await;
 }
+
+/// Faz 5.7: sesli mesaj sormadan alınır, iki tarafta oynatılabilir dosya olarak durur,
+/// ömrü dolunca iki tarafta silinir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_message_auto_received_and_expires() {
+    let (addr, pin) = start_server().await;
+    let a = user("voice", "nur", &addr, pin).await;
+    let b = user("voice", "oya", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let short = || NodeOpts {
+        msg_ttl_s: 2,
+        ..opts()
+    };
+    let (na, mut ea) = Node::start(a.clone(), short()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), short()).await.unwrap();
+    wait(&mut ea, "B çevrimiçi", |e| {
+        matches!(e, NodeEvent::Presence { online: true, .. }).then_some(())
+    })
+    .await;
+    let wav: Vec<u8> = b"RIFF\0\0\0\0WAVE"
+        .iter()
+        .copied()
+        .chain((0..40_000u32).map(|i| i as u8))
+        .collect();
+    let fid = na.send_voice(&pb, &wav).await.unwrap();
+    let got = wait(&mut eb, "ses B'de", |e| match file_event(e, &pa) {
+        Some(SessionEvent::FileDone { fid: f, path, .. }) if f == fid => path,
+        Some(SessionEvent::FileFailed { reason, .. }) => panic!("{reason}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(std::fs::read(&got).unwrap(), wav);
+    assert!(got.starts_with(b.join("voice")));
+    assert_eq!(nb.voice_path(fid).await, Some(got.clone()));
+    let mine = na.voice_path(fid).await.expect("gönderende de dosya");
+    assert_eq!(std::fs::read(&mine).unwrap(), wav);
+    // Ömür dolunca iki tarafta silinir.
+    let gone_b = wait(&mut eb, "B'de silindi", |e| expired_ids(e, &pa)).await;
+    let gone_a = wait(&mut ea, "A'da silindi", |e| expired_ids(e, &pb)).await;
+    assert!(gone_a.contains(&fid) && gone_b.contains(&fid));
+    assert!(!got.exists() && !mine.exists());
+    assert_eq!(nb.voice_path(fid).await, None);
+    // Çok büyük kayıt gönderilmez.
+    let big = vec![0u8; (hop_app::node::MAX_VOICE_BYTES + 1) as usize];
+    assert!(na.send_voice(&pb, &big).await.is_err());
+    na.shutdown().await;
+    nb.shutdown().await;
+    assert!(!a.join("voice").exists() && !b.join("voice").exists());
+}

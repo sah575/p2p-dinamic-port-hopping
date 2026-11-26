@@ -131,6 +131,13 @@ impl From<Status> for PathDto {
 }
 
 /// Arayüze giden olay (`hop://event`).
+fn kind_name(k: hop_core::app::FileKind) -> &'static str {
+    match k {
+        hop_core::app::FileKind::File => "file",
+        hop_core::app::FileKind::Voice => "voice",
+    }
+}
+
 /// Arayüzden gelen yanıt: alıntılanan mesajın kimliği (hex) ve metni (çekirdek kısaltır).
 #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
 pub struct ReplyIn {
@@ -258,12 +265,16 @@ pub enum UiEvent {
         fid: String,
         file: String,
         size: u64,
+        /// `"file"` ya da `"voice"` (sesli mesaj: düğüm kendiliğinden alır).
+        kind: &'static str,
+        ttl_s: u32,
     },
     FileSending {
         peer: String,
         fid: String,
         file: String,
         size: u64,
+        kind: &'static str,
     },
     FileProgress {
         peer: String,
@@ -565,24 +576,28 @@ impl UiEvent {
                 fid,
                 name: file,
                 size,
-                ..
+                kind,
+                ttl_s,
             } => UiEvent::FileOffered {
                 peer,
                 name: name.to_string(),
                 fid: id_hex(fid),
                 file: file.clone(),
                 size: *size,
+                kind: kind_name(*kind),
+                ttl_s: *ttl_s,
             },
             SessionEvent::FileSending {
                 fid,
                 name: file,
                 size,
-                ..
+                kind,
             } => UiEvent::FileSending {
                 peer,
                 fid: id_hex(fid),
                 file: file.clone(),
                 size: *size,
+                kind: kind_name(*kind),
             },
             SessionEvent::FileProgress {
                 fid,

@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import { api, errText, type Contact, type Msg } from "./api";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { fromBase64, MAX_SECONDS, startRecording, toBase64, type Recording } from "./recorder";
   import {
     filesOf,
     quoteAuthor,
@@ -30,6 +31,82 @@
     onError: (t: string) => void;
     onDismissFile: (fid: string) => void;
   } = $props();
+
+  // Sesli mesaj (Faz 5.7).
+  let rec = $state<Recording | null>(null);
+  let recSec = $state(0);
+  let recTimer: ReturnType<typeof setInterval> | null = null;
+  let voiceUrls = $state<Record<string, string>>({});
+
+  async function startRec() {
+    try {
+      rec = await startRecording();
+      recSec = 0;
+      recTimer = setInterval(() => {
+        recSec = rec?.seconds() ?? 0;
+        if (recSec >= MAX_SECONDS) sendRec();
+      }, 250);
+    } catch (err) {
+      onError(errText(err));
+    }
+  }
+
+  function stopTimer() {
+    if (recTimer) clearInterval(recTimer);
+    recTimer = null;
+  }
+
+  function cancelRec() {
+    stopTimer();
+    rec?.cancel();
+    rec = null;
+  }
+
+  async function sendRec() {
+    if (!rec || !contact) return;
+    stopTimer();
+    const r = rec;
+    rec = null;
+    try {
+      const wav = await r.stop();
+      if (wav.length < 44 + 16_000) {
+        onError("Kayıt çok kısa");
+        return;
+      }
+      await api.sendVoice(contact.peer_id, toBase64(wav));
+    } catch (err) {
+      onError(errText(err));
+    }
+  }
+
+  async function play(x: Xfer) {
+    try {
+      const wav = fromBase64(await api.readVoice(x.fid));
+      voiceUrls = { ...voiceUrls, [x.fid]: URL.createObjectURL(new Blob([wav.buffer as ArrayBuffer], { type: "audio/wav" })) };
+    } catch (err) {
+      onError(errText(err));
+    }
+  }
+
+  // Süresi dolan sesli mesajın oynatıcı adresi bırakılır.
+  $effect(() => {
+    for (const fid of Object.keys(voiceUrls)) {
+      if (!model.files[fid]) {
+        URL.revokeObjectURL(voiceUrls[fid]!);
+        const { [fid]: _, ...rest } = voiceUrls;
+        voiceUrls = rest;
+      }
+    }
+  });
+
+  // Kişi değişirse süren kayıt iptal.
+  $effect(() => {
+    void contact?.peer_id;
+    return () => cancelRec();
+  });
+
+  const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  const voiceLen = (bytes: number) => clock(Math.max(0, (bytes - 44) / 32_000));
 
   // Dosya aktarımları (Faz 5.6).
   const xfers = $derived(contact ? filesOf(model, contact.peer_id) : []);
@@ -348,6 +425,26 @@
         {/if}
       {/each}
       {#each xfers as x (x.fid)}
+        {#if x.kind === "voice"}
+          <li class="voice {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
+            <div class="frow">
+              <span class="ficon" aria-hidden="true">🎤</span>
+              <span class="fname">Sesli mesaj · {voiceLen(x.size)}</span>
+            </div>
+            {#if x.state === "done"}
+              {#if voiceUrls[x.fid]}
+                <!-- svelte-ignore a11y_media_has_caption -->
+                <audio controls autoplay src={voiceUrls[x.fid]}></audio>
+              {:else}
+                <button class="ghost" onclick={() => play(x)}>▶ Dinle</button>
+              {/if}
+            {:else if x.state === "failed"}
+              <span class="fsize">{x.reason}</span>
+            {:else}
+              <span class="fsize">{x.incoming ? "alınıyor…" : "gönderiliyor…"}</span>
+            {/if}
+          </li>
+        {:else}
         <li class="file {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
           <div class="frow">
             <span class="ficon" aria-hidden="true">📎</span>
@@ -382,6 +479,7 @@
             {/if}
           </div>
         </li>
+        {/if}
       {/each}
     </ol>
 
@@ -396,7 +494,14 @@
       </div>
     {/if}
 
-    {#if selecting}
+    {#if rec}
+      <div class="reply-bar rec-bar" role="status">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <div class="reply-body"><span class="who">Kaydediliyor · {clock(recSec)} / {clock(MAX_SECONDS)}</span><span class="snip">Bitince Gönder'e bas</span></div>
+        <button onclick={sendRec}>Gönder</button>
+        <button class="ghost" onclick={cancelRec}>İptal</button>
+      </div>
+    {:else if selecting}
       <div class="reply-bar">
         <div class="reply-body"><span class="who">{picked.size} mesaj seçildi</span><span class="snip">Arşivlenecek mesajları işaretle</span></div>
         <button disabled={!picked.size} onclick={() => archiveIds([...picked])}>★ Arşivle</button>
@@ -416,6 +521,7 @@
     {/if}
     <form onsubmit={send}>
       <button type="button" class="ghost attach" onclick={attach} title="Dosya gönder" aria-label="Dosya gönder">📎</button>
+      <button type="button" class="ghost attach" onclick={startRec} disabled={!!rec} title="Sesli mesaj kaydet" aria-label="Sesli mesaj kaydet">🎤</button>
       <input
         bind:this={input}
         bind:value={text}
@@ -472,6 +578,11 @@
   .reply-body { flex: 1; min-width: 0; display: flex; flex-direction: column; border-left: 3px solid var(--accent); padding: 3px 10px; background: var(--surface2); border-radius: 4px; font-size: 12px; }
   .reply-bar + form { border-top: none; }
   li.file { gap: 6px; min-width: 260px; }
+  li.voice { gap: 6px; min-width: 240px; }
+  li.voice.out { align-self: flex-end; background: var(--accent); color: #fff; }
+  audio { width: 100%; height: 32px; }
+  .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: 0.3; } }
   li.file.failed { opacity: 0.75; }
   .frow { display: flex; gap: 10px; align-items: center; }
   .ficon { font-size: 22px; }

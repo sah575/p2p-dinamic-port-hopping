@@ -141,8 +141,8 @@ export type UiEvent =
   | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number; ttl_s: number; reply: Reply | null; expires_ms: number | null }
   | { type: "delivered"; peer: string; id: string; expires_ms: number | null }
   | { type: "expired"; peer: string; ids: string[] }
-  | { type: "file_offered"; peer: string; name: string; fid: string; file: string; size: number }
-  | { type: "file_sending"; peer: string; fid: string; file: string; size: number }
+  | { type: "file_offered"; peer: string; name: string; fid: string; file: string; size: number; kind: "file" | "voice"; ttl_s: number }
+  | { type: "file_sending"; peer: string; fid: string; file: string; size: number; kind: "file" | "voice" }
   | { type: "file_progress"; peer: string; fid: string; incoming: boolean; done: number; size: number }
   | { type: "file_done"; peer: string; fid: string; incoming: boolean; file: string; path: string | null }
   | { type: "file_failed"; peer: string; fid: string; incoming: boolean; reason: string }
@@ -191,6 +191,10 @@ export const api = {
   rejectFile: (peer: string, fid: string) => invoke<void>("reject_file", { peer, fid }),
   cancelFile: (peer: string, fid: string) => invoke<void>("cancel_file", { peer, fid }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
+  /** Sesli mesaj (WAV, base64); dönüş: aktarım kimliği. */
+  sendVoice: (peer: string, wavB64: string) => invoke<string>("send_voice", { peer, wavB64 }),
+  /** Oynatmak için WAV (base64); süresi dolduysa hata. */
+  readVoice: (fid: string) => invoke<string>("read_voice", { fid }),
   archiveAdd: (peer: string, ids: string[]) => invoke<number>("archive_add", { peer, ids }),
   archiveIds: (peer: string) => invoke<string[]>("archive_ids", { peer }),
   archiveList: () => invoke<ArchItem[]>("archive_list"),

@@ -93,7 +93,7 @@ describe("olaylardan model", () => {
   it("dosya aktarımı: teklif → ilerleme → bitti; ret/başarısız; kart kapatma", () => {
     let m = select(emptyModel(), "A", []);
     let fx;
-    [m, fx] = apply(m, { type: "file_offered", peer: "B", name: "bora", fid: "f1", file: "rapor.pdf", size: 2048 });
+    [m, fx] = apply(m, { type: "file_offered", peer: "B", name: "bora", fid: "f1", file: "rapor.pdf", size: 2048, kind: "file", ttl_s: 300 });
     expect(fx).toEqual({ kind: "toast", text: expect.stringContaining("bora dosya göndermek istiyor: rapor.pdf (2.0 KB)") });
     expect(m.unread.B).toBe(1);
     expect(m.files.f1!.state).toBe("offered");
@@ -103,7 +103,7 @@ describe("olaylardan model", () => {
     [m, fx] = apply(m, { type: "file_done", peer: "B", fid: "f1", incoming: true, file: "rapor.pdf", path: "/d/rapor.pdf" });
     expect(m.files.f1!).toMatchObject({ state: "done", done: 2048, path: "/d/rapor.pdf" });
     expect(fx).toEqual({ kind: "toast", text: "✓ rapor.pdf İndirilenler'e kaydedildi" });
-    [m] = apply(m, { type: "file_sending", peer: "B", fid: "f2", file: "x.zip", size: 10 });
+    [m] = apply(m, { type: "file_sending", peer: "B", fid: "f2", file: "x.zip", size: 10, kind: "file" });
     expect(m.files.f2!.state).toBe("waiting");
     [m] = apply(m, { type: "file_failed", peer: "B", fid: "f2", incoming: false, reason: "karşı taraf reddetti" });
     expect(m.files.f2!).toMatchObject({ state: "failed", reason: "karşı taraf reddetti" });
@@ -116,6 +116,21 @@ describe("olaylardan model", () => {
     expect(Object.keys(m.files)).toEqual(["f2"]);
     expect(sizeText(500)).toBe("500 B");
     expect(sizeText(25_000_000)).toBe("23.8 MB");
+  });
+
+  it("sesli mesaj: kabul sorulmaz, süresi dolunca kart kalkar", () => {
+    let m = select(emptyModel(), "A", []);
+    let fx;
+    [m, fx] = apply(m, { type: "file_offered", peer: "A", name: "ali", fid: "v1", file: "ses.wav", size: 9000, kind: "voice", ttl_s: 300 });
+    expect(m.files.v1!.state).toBe("active");
+    expect(fx).toBeNull(); // açık sohbet: bildirim yok
+    [m, fx] = apply(m, { type: "file_offered", peer: "B", name: "bora", fid: "v2", file: "ses.wav", size: 9000, kind: "voice", ttl_s: 300 });
+    expect(fx).toEqual({ kind: "toast", text: "🎤 bora sesli mesaj gönderdi" });
+    [m, fx] = apply(m, { type: "file_done", peer: "A", fid: "v1", incoming: true, file: "ses.wav", path: "/h/voice/in.wav" });
+    expect(fx).toBeNull();
+    [m] = apply(m, { type: "expired", peer: "A", ids: ["v1"] });
+    expect(m.files.v1).toBeUndefined();
+    expect(m.files.v2).toBeDefined();
   });
 
   it("süresi dolan mesajlar listeden kalkar; kalan süre metni", () => {

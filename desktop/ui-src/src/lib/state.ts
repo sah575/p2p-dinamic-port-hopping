@@ -33,6 +33,7 @@ export interface Xfer {
   size: number;
   done: number;
   incoming: boolean;
+  kind: "file" | "voice";
   /** offered: kabul bekliyor (gelen) · waiting: karşının kabulü bekleniyor · active · done · failed */
   state: "offered" | "waiting" | "active" | "done" | "failed";
   path: string | null;
@@ -150,23 +151,28 @@ export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
       }
       return [n, null];
     case "expired":
-      // Süresi dolan mesajlar iki tarafta da silindi (Faz 5.2).
+      // Süresi dolan mesajlar (ve sesli mesajlar) iki tarafta da silindi (Faz 5.2, 5.7).
+      for (const id of e.ids) delete n.files[id];
       if (e.peer === m.selected) {
         const gone = new Set(e.ids);
         n.messages = m.messages.filter((x) => !gone.has(x.id));
       }
       return [n, null];
-    case "file_offered":
+    case "file_offered": {
+      // Sesli mesajı düğüm kendiliğinden alır: kabul sorulmaz.
+      const voice = e.kind === "voice";
       n.files[e.fid] = {
-        fid: e.fid, peer: e.peer, file: e.file, size: e.size, done: 0, incoming: true, state: "offered",
-        path: null, reason: null, at_ms: Date.now(),
+        fid: e.fid, peer: e.peer, file: e.file, size: e.size, done: 0, incoming: true, kind: e.kind,
+        state: voice ? "active" : "offered", path: null, reason: null, at_ms: Date.now(),
       };
       if (e.peer !== m.selected) n.unread[e.peer] = (m.unread[e.peer] ?? 0) + 1;
+      if (voice) return [n, e.peer === m.selected ? null : { kind: "toast", text: `🎤 ${e.name} sesli mesaj gönderdi` }];
       return [n, { kind: "toast", text: `📎 ${e.name} dosya göndermek istiyor: ${e.file} (${sizeText(e.size)})` }];
+    }
     case "file_sending":
       n.files[e.fid] = {
-        fid: e.fid, peer: e.peer, file: e.file, size: e.size, done: 0, incoming: false, state: "waiting",
-        path: null, reason: null, at_ms: Date.now(),
+        fid: e.fid, peer: e.peer, file: e.file, size: e.size, done: 0, incoming: false, kind: e.kind,
+        state: "waiting", path: null, reason: null, at_ms: Date.now(),
       };
       return [n, null];
     case "file_progress":
@@ -174,7 +180,10 @@ export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
       return [n, null];
     case "file_done":
       xfer(e.fid, { done: n.files[e.fid]?.size ?? 0, state: "done", path: e.path });
-      return [n, e.incoming ? { kind: "toast", text: `✓ ${e.file} İndirilenler'e kaydedildi` } : null];
+      return [
+        n,
+        e.incoming && n.files[e.fid]?.kind !== "voice" ? { kind: "toast", text: `✓ ${e.file} İndirilenler'e kaydedildi` } : null,
+      ];
     case "file_failed":
       xfer(e.fid, { state: "failed", reason: e.reason });
       return [n, null];

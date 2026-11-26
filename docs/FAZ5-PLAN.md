@@ -23,7 +23,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | K15 | **Arşiv yalnızca yerel**, şifreli dosya (`archive/`), anahtar işletim sisteminin anahtar zincirinde (kimlik anahtarıyla aynı yer). Sunucuya hiçbir şey gitmez. Arşivlenen mesaj karşı tarafta silinse de sende kalır; karşıya "arşivledi" bilgisi gitmez. | Sunucu mesaj tutmaz ilkesi |
 | K16 | Yanıt, alıntılanan mesajın kimliğini ve **kısa bir parçasını** (≤ 200 karakter) şifreli taşır; asıl mesaj silinmiş olsa da neye cevap verildiği görünür. | Mesajlar 5 dk'da silindiği için |
 | K17 | Dosyalar yalnızca **iki taraf da çevrimiçiyken** gider (çevrimdışı kuyruğa alınmaz); alıcı kabul eder, nereye kaydedileceğini seçer. Üst sınır: doğrudan yolda 2 GB, relay yolunda 50 MB (VDS bant genişliği). Bütünlük SHA-256 ile. | Sunucuda durmaz; VDS'i yormaz |
-| K18 | Sesli mesaj = Opus ses dosyası (en çok 5 dk), dosya aktarımıyla gider, mesaj gibi süreli silinir. | Ayrı protokol gerekmez |
+| K18 | Sesli mesaj = WAV ses dosyası (16 kHz tek kanal, en çok 5 dk ≈ 9,6 MB), dosya aktarımıyla gider, mesaj gibi süreli silinir. (İlk plan Opus'tu; iki webview'da kodek desteği farklı olduğu için WAV.) | Ayrı protokol gerekmez |
 | K19 | Sesli arama Faz 7'ye (#65): güvenilir olmayan (beklemeyen) datagram kanalı, Opus, titreşim tamponu, port değişiminde kesintisizlik ayrı çalışma ister. | En zor parça; Android sonrası |
 
 ## 3. Görevler
@@ -36,7 +36,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | 5.4 (#60) ✅ | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
 | 5.5 (#61) ✅ | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
 | 5.6 (#62) ✅ | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
-| 5.7 (#63) | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
+| 5.7 (#63) ✅ | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
 | 5.8 (#64) | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
 
 Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) → 5.4, 5.6 → 5.7 → 5.8.
@@ -88,6 +88,14 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - Dosya kartları: gelen teklifte **Kabul et / Reddet**, aktarımda ilerleme çubuğu (boyut / toplam) ve **İptal**, bitince "İndirilenler'e kaydedildi" + **Klasörde göster** (yalnızca İndirilenler içindeki dosya; dışarı kaçan yol reddedilir), gönderende "karşıya ulaştı ve doğrulandı", hatada sebep; bitmiş kart ✕ ile kapanır. Gelen teklif bildirim + toast + okunmamış sayısı.
 - Gelen dosyalar `~/Downloads`'a, çakışmada `ad (1).uzantı`.
 - Testler: IPC biçimleri, aktarım kimliği/gösterme kuralları, arayüz durum mantığı (teklif → ilerleme → bitti, başarısız, kapatma); arayüz sahte arka uçla tarayıcıda denendi (teklif kartı, gönderim ilerlemesi, kabul çağrısı, bitiş, Klasörde göster). Ağ tarafı 5.5'in gerçek denemesinde.
+
+## 3.7 5.7 Sesli mesaj (yapıldı, 2026-11-26, #63)
+
+- Kayıt webview'da: mikrofon → 16 kHz, tek kanal, 16 bit **WAV** (iki webview'da da kodeksiz çalınır; Opus yerine — K18 güncellendi: WAV, 5 dk ≈ 9,6 MB, relay sınırının altında). 🎤 düğmesi → kayıt çubuğu (kırmızı nokta, süre / 5:00, Gönder, İptal); 5 dk'da kendiliğinden gönderir; 1 sn'den kısa kayıt gönderilmez.
+- Gönderim dosya aktarımıyla (`FileKind::Voice`, mesaj ömrüyle). Alıcı düğüm sesli mesajı **sormadan** `~/.hop/voice` altına alır (en çok 12 MB); iki tarafta da balonda **▶ Dinle** (dosya Rust komutuyla okunur, `blob:` adresiyle çalınır; CSP'ye yalnızca `media-src blob:` eklendi). Ömür dolunca iki tarafta dosya silinir ve balon kalkar (`NodeEvent::Expired`); açılışta ve çıkışta `voice/` klasörü silinir.
+- İzinler: webview yalnızca **mikrofon** isteyebilir (Tauri izin işleyicisi; kamera, konum, ekran paylaşımı reddedilir). macOS: `Info.plist` (`NSMicrophoneUsageDescription`) + `Entitlements.plist` (`com.apple.security.device.audio-input`, hardened runtime). Linux: WebKitGTK `enable-media-stream` açılır (`webkit2gtk` 2.0.2).
+- Testler: WAV kodlama/seyreltme/base64 (vitest), arayüz durumu (sesli teklifte kabul sorulmaz, süresi dolunca kalkar), düğüm uçtan uca (otomatik alma, iki tarafta oynatılabilir dosya, ömür dolunca iki tarafta silme, büyük kayıt reddi, çıkışta temizlik); arayüz tarayıcıda **sahte mikrofonla** (osilatör) denendi: kayıt çubuğu, 7,5 sn'lik geçerli WAV, gelen sesli mesaj, oynatıcının dosyayı çözmesi, süresi dolunca kalkma. Linux derlemesi Kali'de (clippy temiz).
+- **Denenmedi:** gerçek mikrofonla kayıt (macOS izin penceresi ve Linux mikrofonu kullanıcı gerektirir) — paket kurulunca denenecek.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

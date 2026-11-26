@@ -340,7 +340,12 @@ pub async fn online(
                 if accept_files.is_none() {
                     if let NodeEvent::Session {
                         peer,
-                        event: hop_app::chat::SessionEvent::FileOffered { fid, .. },
+                        event:
+                            hop_app::chat::SessionEvent::FileOffered {
+                                fid,
+                                kind: hop_core::app::FileKind::File,
+                                ..
+                            },
                         ..
                     } = &ev
                     {

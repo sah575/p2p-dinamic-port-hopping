@@ -275,8 +275,16 @@ async fn run_node(app: AppHandle, state: Arc<AppState>) {
             }
         }
         // Gelen dosya teklifi: pencere arkadaysa bildirim.
-        if let UiEvent::FileOffered { name, file, .. } = &ui {
-            notify_if_hidden(&app, name, &format!("📎 dosya göndermek istiyor: {file}"));
+        if let UiEvent::FileOffered {
+            name, file, kind, ..
+        } = &ui
+        {
+            let body = if *kind == "voice" {
+                "🎤 sesli mesaj".to_string()
+            } else {
+                format!("📎 dosya göndermek istiyor: {file}")
+            };
+            notify_if_hidden(&app, name, &body);
         }
         if let UiEvent::Message { name, text, .. } = &ui {
             let s = state.settings.lock().await.clone();
@@ -346,6 +354,12 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         // Dosya seçme penceresi yalnızca Rust komutundan açılır (webview izni yok).
         .plugin(tauri_plugin_dialog::init())
+        // Sesli mesaj (Faz 5.7): webview yalnızca mikrofon isteyebilir; kamera, konum,
+        // ekran paylaşımı vb. reddedilir. macOS ayrıca kendi iznini sorar (Info.plist).
+        .on_permission_request(|_, kind| match kind {
+            tauri::webview::PermissionKind::Microphone => tauri::webview::PermissionResponse::Allow,
+            _ => tauri::webview::PermissionResponse::Deny,
+        })
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             status,
@@ -380,9 +394,21 @@ fn main() {
             files::accept_file,
             files::reject_file,
             files::cancel_file,
-            files::reveal_file
+            files::reveal_file,
+            files::send_voice,
+            files::read_voice
         ])
         .setup(move |app| {
+            // WebKitGTK'da getUserMedia varsayılan kapalı (sesli mesaj, Faz 5.7).
+            #[cfg(target_os = "linux")]
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.with_webview(|wv| {
+                    use webkit2gtk::{SettingsExt, WebViewExt};
+                    if let Some(s) = wv.inner().settings() {
+                        s.set_enable_media_stream(true);
+                    }
+                });
+            }
             // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.
             let show = MenuItem::with_id(app, "show", "Göster", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Çık", true, None::<&str>)?;
