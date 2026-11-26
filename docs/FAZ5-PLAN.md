@@ -24,7 +24,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | K16 | Yanıt, alıntılanan mesajın kimliğini ve **kısa bir parçasını** (≤ 200 karakter) şifreli taşır; asıl mesaj silinmiş olsa da neye cevap verildiği görünür. | Mesajlar 5 dk'da silindiği için |
 | K17 | Dosyalar yalnızca **iki taraf da çevrimiçiyken** gider (çevrimdışı kuyruğa alınmaz); alıcı kabul eder, nereye kaydedileceğini seçer. Üst sınır: doğrudan yolda 2 GB, relay yolunda 50 MB (VDS bant genişliği). Bütünlük SHA-256 ile. | Sunucuda durmaz; VDS'i yormaz |
 | K18 | Sesli mesaj = Opus ses dosyası (en çok 5 dk), dosya aktarımıyla gider, mesaj gibi süreli silinir. | Ayrı protokol gerekmez |
-| K19 | Sesli arama Faz 7.ye (#65): güvenilir olmayan (beklemeyen) datagram kanalı, Opus, titreşim tamponu, port değişiminde kesintisizlik ayrı çalışma ister. | En zor parça; Android sonrası |
+| K19 | Sesli arama Faz 7'ye (#65): güvenilir olmayan (beklemeyen) datagram kanalı, Opus, titreşim tamponu, port değişiminde kesintisizlik ayrı çalışma ister. | En zor parça; Android sonrası |
 
 ## 3. Görevler
 
