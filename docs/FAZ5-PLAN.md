@@ -1,0 +1,81 @@
+# Faz 5 — Mesajlaşma özellikleri (plan)
+
+Durum: taslak, 2026-11-26. Kullanıcı kararı: bu faz **Android'den önce** yapılır (mesaj modeli ve
+protokol değiştiği için; Android çekirdeği ortak kullanır ve özellikleri hazır alır). Eski "Faz 5 —
+Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
+
+## 1. Amaç
+
+1. **Kalıcı olmayan mesajlar:** uygulama açıldığında sohbetler boş, hiç konuşulmamış gibi. Mesajlar
+   kısa süre sonra iki tarafta da silinir; sunucu zaten hiçbir mesaj tutmaz.
+2. **Arşiv:** kullanıcının seçtiği mesajlar saklanır (yalnızca kendi cihazında).
+3. **Yanıt:** WhatsApp'taki gibi mesaja basılı tut / sağ tık → Yanıtla; alıntı balonda görünür.
+4. **Dosya aktarımı:** doğrudan P2P (ya da relay üzerinden şifreli); dosya sunucuda hiç durmaz.
+5. **Sesli mesaj:** kaydet → gönder → balonda çal.
+
+## 2. Kararlar
+
+| # | Karar | Gerekçe |
+|---|---|---|
+| K12 | Her mesaj, **karşıya ulaştıktan 5 dakika sonra** iki tarafta da silinir; uygulamadan **çıkınca** tüm sohbet geçmişi silinir. Süre gönderen tarafından mesaja yazılır, iki taraf aynı süreyi uygular. Ayarlarda süre seçilebilir (1–60 dk, varsayılan 5). | Kullanıcının istediği "konuşur, 5 dk sonra silinir; çıkınca silinir" |
+| K13 | **Teslim edilmemiş** giden mesajlar (karşı çevrimdışı) teslim edilene kadar yalnızca gönderenin cihazında, **şifreli** durur; teslimden sonra K12 işler. | Yoksa çevrimdışı mesajlaşma çalışmaz |
+| K14 | Gelen mesajlar diske yazılmaz (yalnızca bellekte); bugünkü düz `inbox/` dosyaları kalkar. | "Mesajları tutmayacağız" |
+| K15 | **Arşiv yalnızca yerel**, şifreli dosya (`archive/`), anahtar işletim sisteminin anahtar zincirinde (kimlik anahtarıyla aynı yer). Sunucuya hiçbir şey gitmez. Arşivlenen mesaj karşı tarafta silinse de sende kalır; karşıya "arşivledi" bilgisi gitmez. | Sunucu mesaj tutmaz ilkesi |
+| K16 | Yanıt, alıntılanan mesajın kimliğini ve **kısa bir parçasını** (≤ 200 karakter) şifreli taşır; asıl mesaj silinmiş olsa da neye cevap verildiği görünür. | Mesajlar 5 dk'da silindiği için |
+| K17 | Dosyalar yalnızca **iki taraf da çevrimiçiyken** gider (çevrimdışı kuyruğa alınmaz); alıcı kabul eder, nereye kaydedileceğini seçer. Üst sınır: doğrudan yolda 2 GB, relay yolunda 50 MB (VDS bant genişliği). Bütünlük SHA-256 ile. | Sunucuda durmaz; VDS'i yormaz |
+| K18 | Sesli mesaj = Opus ses dosyası (en çok 5 dk), dosya aktarımıyla gider, mesaj gibi süreli silinir. | Ayrı protokol gerekmez |
+| K19 | Sesli arama Faz 7.ye (#65): güvenilir olmayan (beklemeyen) datagram kanalı, Opus, titreşim tamponu, port değişiminde kesintisizlik ayrı çalışma ister. | En zor parça; Android sonrası |
+
+## 3. Görevler
+
+| # | Görev | Bağımlı | Tahmin |
+|---|---|---|---|
+| 5.1 (#57) | **Mesaj biçimi v2:** `TEXT` başlığına bayraklar, süre (`ttl_s`), isteğe bağlı yanıt (`reply_to` kimlik + parça); eski biçim okunmaya devam eder | — | 1 gün |
+| 5.2 (#58) | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
+| 5.3 (#59) | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
+| 5.4 (#60) | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
+| 5.5 (#61) | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
+| 5.6 (#62) | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
+| 5.7 (#63) | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
+| 5.8 (#64) | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
+
+Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) → 5.4, 5.6 → 5.7 → 5.8.
+
+## 4. Protokol eklemeleri (`hop-core::app`)
+
+```text
+TEXT2    0xA1 ‖ 0x03 ‖ id[16] ‖ sent_at_ms u64 ‖ ttl_s u32 ‖ bayrak u8
+                ‖ [reply_id[16] ‖ alıntı_uzunluğu u16 ‖ alıntı (UTF-8, ≤ 200 karakter)]  (bayrak bit0)
+                ‖ metin (UTF-8)
+RECEIPT  0xA1 ‖ 0x02 ‖ id[16]                      (değişmez; süre makbuzla başlar)
+FILE_OFFER   0xA2 ‖ 0x01 ‖ fid[16] ‖ boyut u64 ‖ sha256[32] ‖ tür u8 (dosya/ses) ‖ ttl_s u32 ‖ ad
+FILE_ACCEPT  0xA2 ‖ 0x02 ‖ fid[16] ‖ kabul u8
+FILE_CHUNK   0xA2 ‖ 0x03 ‖ fid[16] ‖ ofset u64 ‖ veri (≤ 64 KiB)
+FILE_DONE    0xA2 ‖ 0x04 ‖ fid[16]
+FILE_CANCEL  0xA2 ‖ 0x05 ‖ fid[16] ‖ sebep u8
+```
+
+- Eski sürüm `TEXT2`'yi bilinmeyen tür sayar: iki taraf da güncel olmalı (sürüm satırından görülür).
+- Dosya parçaları ayrı bir güvenilir kanalda (2) gider; gönderici kuyruktaki dosya baytlarını sınırlar,
+  sohbet mesajları her zaman önce gönderilir (aynı ARQ'da öncelik).
+- Süre, alıcıda **makbuzu gönderdiği an**, göndericide **makbuzu aldığı an** başlar; iki taraf
+  birkaç saniye farkla siler (saatler eşit olmak zorunda değil).
+
+## 5. Güvenlik ve gizlilik
+
+- Silme gerçek silme: bellekteki metin üzerine yazılır (`zeroize`), diskte yalnızca şifreli giden
+  kutusu ve şifreli arşiv var.
+- Karşı tarafın ekran görüntüsü almasını ya da arşivlemesini engellemek mümkün değil; arayüz bunu
+  söyler ("süreli mesaj karşı tarafın kaydetmesini engellemez").
+- Dosya adı karşıdan gelir: yol karakterleri temizlenir, kaydetme yerini kullanıcı seçer; dosya
+  otomatik açılmaz.
+- Relay yolunda büyük dosya reddedilir (K17); VDS'te ayrıca coturn kotası (#55).
+
+## 6. Test stratejisi
+
+1. Çekirdek: `TEXT2` / dosya mesajları kodlama-çözme, bozuk girdiler (fuzz hedefi eklenir).
+2. Düğüm: süre dolunca iki tarafta silinme (sahte saat), çevrimdışı kuyruk teslim sonrası silinme,
+   yanıt parçası, dosya aktarımı (doğrudan + kopma + iptal + bütünlük hatası), sohbetin büyük dosya
+   sırasında gecikmemesi.
+3. Arayüz: durum mantığı (vitest), IPC sözleşmesi.
+4. Gerçek: Mac ↔ Kali (aynı ev), uzak arkadaş (NAT↔NAT, gerekirse relay sınırı), uyku sırasında dosya.
