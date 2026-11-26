@@ -56,7 +56,7 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - **Masaüstü:** geçmiş düğümden; balonda ⏱ kalan süre (5 sn'de bir); süresi dolan kalkar; Ayarlar'da "mesajlar silinsin: teslimden N dk sonra" (1–60, varsayılan 5); boş sohbet metninde ekran görüntüsü uyarısı. Yanıtın alıntısı balonda görünür (yanıt yazma 5.3'te).
 - **CLI:** `hop inbox` artık içerik göstermez (açıklama yazar); `hop send` kısa oturumda gelen mesajları ekrana basar (saklanmadıkları için).
 - Testler: şifreleme/açma ve kurcalama, anahtar türetme, giden kutusu şifreli + taşıma + çıkışta silme, görülen kimlikler, düğümde iki tarafta silinme + çıkış + yeniden açılışta kuyruk, CLI uçtan uca; 284 test.
-- Gerçek deneme: yeni paketle (Kali o an erişilemedi) — arkadaşla ya da Kali açılınca.
+- Gerçek deneme (2026-11-26, Mac ↔ Kali, CLI, ayrı test hesapları t_mac5/t_kali5): canlı teslim ✓✓ ve gönderenin çıkışında silme; Kali kapalıyken kuyruk diskte şifreli (`HOPS1`, ne düz metin ne base64), Kali açılınca teslim; 5 dk sonra iki silinme Mac günlüğünde tam zamanında (gönderen tarafı 11:15:47, alıcı tarafı 11:15:51); Kali'de gelen içerik yok, yalnızca kimlikler. Bulunan hata: kişi listesinde olup sunucuda arkadaş olmayan biri için "İstek gönder" gizleniyordu → düzeltildi (`Found::friend`).
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

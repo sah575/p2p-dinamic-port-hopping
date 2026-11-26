@@ -70,6 +70,8 @@ export interface Found {
   safety_number: string;
   contact: string | null;
   verified: boolean;
+  /** Sunucuda arkadaş (değilse kişi listesinde olsa da istek gerekir). */
+  friend: boolean;
 }
 
 export interface Pending {

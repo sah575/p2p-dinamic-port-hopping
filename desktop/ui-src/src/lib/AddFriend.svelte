@@ -88,8 +88,11 @@
       {:else if found}
         <div class="card">
           <div class="row"><strong>@{found.nickname}</strong><div class="spacer"></div>
-            {#if found.contact}<span class="muted">kişi listende: {found.contact}</span>
-            {:else}<button disabled={busy} onclick={() => request(found!.nickname)}>İstek gönder</button>{/if}
+            {#if found.friend}<span class="muted">arkadaşın{found.contact ? ` (${found.contact})` : ""}</span>
+            {:else}
+              {#if found.contact}<span class="muted small">kişi listende ({found.contact}) ama sunucuda arkadaş değilsiniz</span>{/if}
+              <button disabled={busy} onclick={() => request(found!.nickname)}>İstek gönder</button>
+            {/if}
           </div>
         </div>
       {/if}

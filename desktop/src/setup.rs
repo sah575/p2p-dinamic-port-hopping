@@ -247,6 +247,8 @@ pub struct FoundDto {
     pub safety_number: String,
     pub contact: Option<String>,
     pub verified: bool,
+    /// Sunucuda arkadaş.
+    pub friend: bool,
 }
 
 #[tauri::command]
@@ -267,6 +269,7 @@ pub async fn find(state: St<'_>, nickname: String) -> Result<Option<FoundDto>, S
         safety_number: f.safety_number,
         contact: f.contact,
         verified: f.verified,
+        friend: f.friend,
     }))
 }
 

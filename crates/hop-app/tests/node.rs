@@ -581,6 +581,7 @@ async fn account_find_request_accept_verify() {
         25
     );
     assert!(f.contact.is_none());
+    assert!(!f.friend);
     assert!(account::find(&ra.sig, &sa, &ida, "yok_boyle")
         .await
         .unwrap()
@@ -597,6 +598,12 @@ async fn account_find_request_accept_verify() {
         .unwrap();
     // ali'nin bağlantısı (ra) açık: kabul eden taraf onu çevrimiçi görür.
     assert_eq!(got, Some(("ali".to_string(), true)));
+    // Kişi listesinde ve artık sunucuda da arkadaş.
+    let f = account::find(&ra.sig, &sa, &ida, "banu")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.friend && f.contact.is_some());
 
     // Ayrıntı: iki tarafta aynı güvenlik numarası; doğrulama işareti.
     let idb = sb.load_identity().unwrap();

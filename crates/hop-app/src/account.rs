@@ -56,6 +56,8 @@ pub struct Found {
     pub safety_number: String,
     /// Kişi listesindeki adı (varsa).
     pub contact: Option<String>,
+    /// Sunucuda arkadaşımız (çevrimiçi bilgisi ve bağlantı yalnızca arkadaşlar arasında).
+    pub friend: bool,
     pub verified: bool,
 }
 
@@ -77,7 +79,15 @@ pub async fn find(
         .load_contacts()?
         .into_iter()
         .find(|c| c.identity == f.identity);
+    // Kişi listesinde olmak sunucuda arkadaş olmak değildir (ör. LAN eşleştirmesi):
+    // sunucu arkadaşı değilse istek gönderilebilmeli.
+    let friend = sig
+        .friends()
+        .await?
+        .iter()
+        .any(|x| x.info.peer_id == f.peer_id);
     Ok(Some(Found {
+        friend,
         peer_id: f.peer_id,
         nickname: f.nickname,
         safety_number: safety_number(me.public(), &f.identity),
