@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { apply, emptyModel, groupSafety, quoteAuthor, remainingText, select, snippetOf, statusMark } from "./state";
+import {
+  apply,
+  dismissFile,
+  emptyModel,
+  filesOf,
+  groupSafety,
+  quoteAuthor,
+  remainingText,
+  select,
+  sizeText,
+  snippetOf,
+  statusMark,
+} from "./state";
 
 describe("olaylardan model", () => {
   it("port değişimlerini panel için tutar (en çok 12)", () => {
@@ -76,6 +88,34 @@ describe("olaylardan model", () => {
     expect(quoteAuthor("a", msgs, "ali")).toBe("Sen");
     expect(quoteAuthor("b", msgs, "ali")).toBe("ali");
     expect(quoteAuthor("silindi", msgs, "ali")).toBeNull();
+  });
+
+  it("dosya aktarımı: teklif → ilerleme → bitti; ret/başarısız; kart kapatma", () => {
+    let m = select(emptyModel(), "A", []);
+    let fx;
+    [m, fx] = apply(m, { type: "file_offered", peer: "B", name: "bora", fid: "f1", file: "rapor.pdf", size: 2048 });
+    expect(fx).toEqual({ kind: "toast", text: expect.stringContaining("bora dosya göndermek istiyor: rapor.pdf (2.0 KB)") });
+    expect(m.unread.B).toBe(1);
+    expect(m.files.f1!.state).toBe("offered");
+    [m] = apply(m, { type: "file_progress", peer: "B", fid: "f1", incoming: true, done: 1024, size: 2048 });
+    expect(m.files.f1!.state).toBe("active");
+    expect(m.files.f1!.done).toBe(1024);
+    [m, fx] = apply(m, { type: "file_done", peer: "B", fid: "f1", incoming: true, file: "rapor.pdf", path: "/d/rapor.pdf" });
+    expect(m.files.f1!).toMatchObject({ state: "done", done: 2048, path: "/d/rapor.pdf" });
+    expect(fx).toEqual({ kind: "toast", text: "✓ rapor.pdf İndirilenler'e kaydedildi" });
+    [m] = apply(m, { type: "file_sending", peer: "B", fid: "f2", file: "x.zip", size: 10 });
+    expect(m.files.f2!.state).toBe("waiting");
+    [m] = apply(m, { type: "file_failed", peer: "B", fid: "f2", incoming: false, reason: "karşı taraf reddetti" });
+    expect(m.files.f2!).toMatchObject({ state: "failed", reason: "karşı taraf reddetti" });
+    expect(filesOf(m, "B").map((x) => x.fid)).toEqual(["f1", "f2"]);
+    expect(filesOf(m, "A")).toEqual([]);
+    // Bilinmeyen aktarımın ilerlemesi yok sayılır.
+    [m] = apply(m, { type: "file_progress", peer: "B", fid: "yok", incoming: true, done: 1, size: 2 });
+    expect(m.files.yok).toBeUndefined();
+    m = dismissFile(m, "f1");
+    expect(Object.keys(m.files)).toEqual(["f2"]);
+    expect(sizeText(500)).toBe("500 B");
+    expect(sizeText(25_000_000)).toBe("23.8 MB");
   });
 
   it("süresi dolan mesajlar listeden kalkar; kalan süre metni", () => {

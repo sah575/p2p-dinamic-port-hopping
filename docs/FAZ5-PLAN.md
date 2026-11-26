@@ -35,7 +35,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | 5.3 (#59) ✅ | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
 | 5.4 (#60) ✅ | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
 | 5.5 (#61) ✅ | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
-| 5.6 (#62) | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
+| 5.6 (#62) ✅ | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
 | 5.7 (#63) | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
 | 5.8 (#64) | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
 
@@ -81,6 +81,13 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - `Node::send_file / accept_file / reject_file / cancel_file`, `NodeOpts::accept_files_dir`; `SessionEvent::File{Offered,Sending,Progress,Done,Failed}`. CLI: `hop sendfile AD YOL`, `hop online --accept-files KLASÖR` (yoksa teklifler reddedilir). Masaüstü arayüzü 5.6'da.
 - Testler: durum makinesi (uçtan uca, pencere, bozuk özet, ret, iptal, relay sınırı, kopma, ad temizleme), düğüm uçtan uca (3 MB, aktarım sırasında sohbet mesajı önce gelir, ret, çevrimdışı); 290 test.
 - Gerçek deneme (Mac → Kali, aynı ev, IPv6 doğrudan, test hesapları): 25 MB rastgele dosya ~20 sn'de (≈ 1,2 MB/sn), aktarım sırasında port değişti (adım 1), iki tarafta SHA-256 aynı. Hız LAN için düşük — pencere/ARQ ayarı 5.8'de ya da ayrı iş olarak bakılacak.
+
+## 3.6 5.6 Dosya aktarımı arayüzü (yapıldı, 2026-11-26, #62)
+
+- Sohbette 📎 düğmesi (dosya seçme penceresi **Rust tarafında** açılır: `tauri-plugin-dialog` yalnızca komuttan kullanılır, webview'a yeni izin verilmedi) ve pencereye **sürükle-bırak** ("Bırak: X adlı kişiye gönder" katmanı).
+- Dosya kartları: gelen teklifte **Kabul et / Reddet**, aktarımda ilerleme çubuğu (boyut / toplam) ve **İptal**, bitince "İndirilenler'e kaydedildi" + **Klasörde göster** (yalnızca İndirilenler içindeki dosya; dışarı kaçan yol reddedilir), gönderende "karşıya ulaştı ve doğrulandı", hatada sebep; bitmiş kart ✕ ile kapanır. Gelen teklif bildirim + toast + okunmamış sayısı.
+- Gelen dosyalar `~/Downloads`'a, çakışmada `ad (1).uzantı`.
+- Testler: IPC biçimleri, aktarım kimliği/gösterme kuralları, arayüz durum mantığı (teklif → ilerleme → bitti, başarısız, kapatma); arayüz sahte arka uçla tarayıcıda denendi (teklif kartı, gönderim ilerlemesi, kabul çağrısı, bitiş, Klasörde göster). Ağ tarafı 5.5'in gerçek denemesinde.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

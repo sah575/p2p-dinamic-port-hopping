@@ -16,6 +16,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod archive;
+mod files;
 mod ipc;
 mod setup;
 
@@ -273,6 +274,10 @@ async fn run_node(app: AppHandle, state: Arc<AppState>) {
                 }
             }
         }
+        // Gelen dosya teklifi: pencere arkadaysa bildirim.
+        if let UiEvent::FileOffered { name, file, .. } = &ui {
+            notify_if_hidden(&app, name, &format!("📎 dosya göndermek istiyor: {file}"));
+        }
         if let UiEvent::Message { name, text, .. } = &ui {
             let s = state.settings.lock().await.clone();
             if s.notifications {
@@ -339,6 +344,8 @@ fn main() {
             show_main(app);
         }))
         .plugin(tauri_plugin_notification::init())
+        // Dosya seçme penceresi yalnızca Rust komutundan açılır (webview izni yok).
+        .plugin(tauri_plugin_dialog::init())
         .manage(state.clone())
         .invoke_handler(tauri::generate_handler![
             status,
@@ -367,7 +374,13 @@ fn main() {
             archive::archive_add,
             archive::archive_ids,
             archive::archive_list,
-            archive::archive_remove
+            archive::archive_remove,
+            files::send_file,
+            files::pick_and_send_file,
+            files::accept_file,
+            files::reject_file,
+            files::cancel_file,
+            files::reveal_file
         ])
         .setup(move |app| {
             // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.

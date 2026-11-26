@@ -25,6 +25,22 @@ export function emptyPath(): PathInfo {
   };
 }
 
+/** Bir dosya aktarımı (Faz 5.6). */
+export interface Xfer {
+  fid: string;
+  peer: string;
+  file: string;
+  size: number;
+  done: number;
+  incoming: boolean;
+  /** offered: kabul bekliyor (gelen) · waiting: karşının kabulü bekleniyor · active · done · failed */
+  state: "offered" | "waiting" | "active" | "done" | "failed";
+  path: string | null;
+  reason: string | null;
+  /** Arayüzde sıralama için. */
+  at_ms: number;
+}
+
 export interface Model {
   /** peer → yol (yalnızca açık oturumlar). */
   paths: Record<string, PathInfo>;
@@ -38,10 +54,12 @@ export interface Model {
   serverOnline: boolean;
   /** Gelen arkadaşlık isteği sayısı (rozet). */
   incomingRequests: number;
+  /** fid → aktarım. */
+  files: Record<string, Xfer>;
 }
 
 export function emptyModel(): Model {
-  return { paths: {}, unread: {}, online: {}, messages: [], selected: null, serverOnline: false, incomingRequests: 0 };
+  return { paths: {}, unread: {}, online: {}, messages: [], selected: null, serverOnline: false, incomingRequests: 0, files: {} };
 }
 
 const MAX_HOPS = 12;
@@ -49,7 +67,11 @@ const MAX_HOPS = 12;
 /** Olayı modele uygular (yeni nesne döner). Arayüzde bildirim/tazeleme gereken olaylar için
  *  ikinci değer: ne yapılmalı. */
 export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
-  const n: Model = { ...m, paths: { ...m.paths }, unread: { ...m.unread }, online: { ...m.online } };
+  const n: Model = { ...m, paths: { ...m.paths }, unread: { ...m.unread }, online: { ...m.online }, files: { ...m.files } };
+  const xfer = (fid: string, patch: Partial<Xfer>) => {
+    const x = n.files[fid];
+    if (x) n.files[fid] = { ...x, ...patch };
+  };
   const path = (peer: string): PathInfo => (n.paths[peer] = { ...(n.paths[peer] ?? emptyPath()) });
   switch (e.type) {
     case "online":
@@ -134,6 +156,28 @@ export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
         n.messages = m.messages.filter((x) => !gone.has(x.id));
       }
       return [n, null];
+    case "file_offered":
+      n.files[e.fid] = {
+        fid: e.fid, peer: e.peer, file: e.file, size: e.size, done: 0, incoming: true, state: "offered",
+        path: null, reason: null, at_ms: Date.now(),
+      };
+      if (e.peer !== m.selected) n.unread[e.peer] = (m.unread[e.peer] ?? 0) + 1;
+      return [n, { kind: "toast", text: `📎 ${e.name} dosya göndermek istiyor: ${e.file} (${sizeText(e.size)})` }];
+    case "file_sending":
+      n.files[e.fid] = {
+        fid: e.fid, peer: e.peer, file: e.file, size: e.size, done: 0, incoming: false, state: "waiting",
+        path: null, reason: null, at_ms: Date.now(),
+      };
+      return [n, null];
+    case "file_progress":
+      xfer(e.fid, { done: e.done, state: "active" });
+      return [n, null];
+    case "file_done":
+      xfer(e.fid, { done: n.files[e.fid]?.size ?? 0, state: "done", path: e.path });
+      return [n, e.incoming ? { kind: "toast", text: `✓ ${e.file} İndirilenler'e kaydedildi` } : null];
+    case "file_failed":
+      xfer(e.fid, { state: "failed", reason: e.reason });
+      return [n, null];
     case "reconnect_gave_up":
       return [n, { kind: "toast", text: `${e.name} ile bağlantı kurulamadı; mesajlar kuyrukta` }];
     case "connect_failed":
@@ -177,6 +221,32 @@ export function snippetOf(text: string): string {
 export function quoteAuthor(replyId: string, messages: Msg[], contactName: string): string | null {
   const q = messages.find((x) => x.id === replyId);
   return q ? (q.dir === "out" ? "Sen" : contactName) : null;
+}
+
+/** Okunur boyut ("1.5 MB"). */
+export function sizeText(n: number): string {
+  const u = ["B", "KB", "MB", "GB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return i === 0 ? `${n} B` : `${v.toFixed(1)} ${u[i]}`;
+}
+
+/** Bir kişinin aktarımları (eskiden yeniye). */
+export function filesOf(m: Model, peer: string): Xfer[] {
+  return Object.values(m.files)
+    .filter((x) => x.peer === peer)
+    .sort((a, b) => a.at_ms - b.at_ms);
+}
+
+/** Kartı kapat (bitmiş ya da başarısız aktarım). */
+export function dismissFile(m: Model, fid: string): Model {
+  const files = { ...m.files };
+  delete files[fid];
+  return { ...m, files };
 }
 
 /** Silinmesine kalan süre ("4 dk", "35 sn"); süresizse boş. */

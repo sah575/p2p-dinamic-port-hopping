@@ -251,6 +251,41 @@ pub enum UiEvent {
         /// Silineceği an (ms, Unix).
         expires_ms: Option<u64>,
     },
+    /// Karşı taraf dosya gönderiyor (Faz 5.6): kabul ya da ret.
+    FileOffered {
+        peer: String,
+        name: String,
+        fid: String,
+        file: String,
+        size: u64,
+    },
+    FileSending {
+        peer: String,
+        fid: String,
+        file: String,
+        size: u64,
+    },
+    FileProgress {
+        peer: String,
+        fid: String,
+        incoming: bool,
+        done: u64,
+        size: u64,
+    },
+    FileDone {
+        peer: String,
+        fid: String,
+        incoming: bool,
+        file: String,
+        /// Gelen dosyanın kaydedildiği yer.
+        path: Option<String>,
+    },
+    FileFailed {
+        peer: String,
+        fid: String,
+        incoming: bool,
+        reason: String,
+    },
     /// Ömrü dolan mesajlar silindi (Faz 5.2).
     Expired {
         peer: String,
@@ -526,12 +561,63 @@ impl UiEvent {
             | SessionEvent::Rekeyed { .. }
             | SessionEvent::Config(_)
             | SessionEvent::BadMessage(_) => return None,
-            // Dosya aktarımı arayüzü Faz 5.6'da.
-            SessionEvent::FileOffered { .. }
-            | SessionEvent::FileSending { .. }
-            | SessionEvent::FileProgress { .. }
-            | SessionEvent::FileDone { .. }
-            | SessionEvent::FileFailed { .. } => return None,
+            SessionEvent::FileOffered {
+                fid,
+                name: file,
+                size,
+                ..
+            } => UiEvent::FileOffered {
+                peer,
+                name: name.to_string(),
+                fid: id_hex(fid),
+                file: file.clone(),
+                size: *size,
+            },
+            SessionEvent::FileSending {
+                fid,
+                name: file,
+                size,
+                ..
+            } => UiEvent::FileSending {
+                peer,
+                fid: id_hex(fid),
+                file: file.clone(),
+                size: *size,
+            },
+            SessionEvent::FileProgress {
+                fid,
+                incoming,
+                done,
+                size,
+            } => UiEvent::FileProgress {
+                peer,
+                fid: id_hex(fid),
+                incoming: *incoming,
+                done: *done,
+                size: *size,
+            },
+            SessionEvent::FileDone {
+                fid,
+                incoming,
+                name: file,
+                path,
+            } => UiEvent::FileDone {
+                peer,
+                fid: id_hex(fid),
+                incoming: *incoming,
+                file: file.clone(),
+                path: path.as_ref().map(|p| p.display().to_string()),
+            },
+            SessionEvent::FileFailed {
+                fid,
+                incoming,
+                reason,
+            } => UiEvent::FileFailed {
+                peer,
+                fid: id_hex(fid),
+                incoming: *incoming,
+                reason: reason.clone(),
+            },
         })
     }
 }
@@ -663,6 +749,26 @@ mod tests {
             j(&h[1]),
             json!({"id": "01".repeat(16), "dir": "in", "text": "gelen", "at_ms": 20, "status": null,
                    "reply": {"id": "02".repeat(16), "snippet": "ilk"}, "expires_ms": 320000})
+        );
+        assert_eq!(
+            j(&UiEvent::FileProgress {
+                peer: "P".into(),
+                fid: "ab".into(),
+                incoming: true,
+                done: 5,
+                size: 10
+            }),
+            json!({"type": "file_progress", "peer": "P", "fid": "ab", "incoming": true, "done": 5, "size": 10})
+        );
+        assert_eq!(
+            j(&UiEvent::FileDone {
+                peer: "P".into(),
+                fid: "ab".into(),
+                incoming: true,
+                file: "a.txt".into(),
+                path: Some("/x/a.txt".into())
+            }),
+            json!({"type": "file_done", "peer": "P", "fid": "ab", "incoming": true, "file": "a.txt", "path": "/x/a.txt"})
         );
         assert_eq!(
             j(&UiEvent::Expired {

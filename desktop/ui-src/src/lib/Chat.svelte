@@ -1,7 +1,18 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { api, errText, type Contact, type Msg } from "./api";
-  import { quoteAuthor, remainingText, snippetOf, statusMark, timeText, type Model } from "./state";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import {
+    filesOf,
+    quoteAuthor,
+    remainingText,
+    sizeText,
+    snippetOf,
+    statusMark,
+    timeText,
+    type Model,
+    type Xfer,
+  } from "./state";
   import PathPanel from "./PathPanel.svelte";
 
   let {
@@ -10,13 +21,75 @@
     onInfo,
     onSent,
     onError,
+    onDismissFile,
   }: {
     contact: Contact | null;
     model: Model;
     onInfo: () => void;
     onSent: () => void;
     onError: (t: string) => void;
+    onDismissFile: (fid: string) => void;
   } = $props();
+
+  // Dosya aktarımları (Faz 5.6).
+  const xfers = $derived(contact ? filesOf(model, contact.peer_id) : []);
+  let accepting = $state<Set<string>>(new Set());
+  let dragOver = $state(false);
+
+  async function attach() {
+    if (!contact) return;
+    try {
+      await api.pickAndSendFile(contact.peer_id);
+    } catch (err) {
+      onError(errText(err));
+    }
+  }
+
+  async function acceptX(x: Xfer) {
+    accepting = new Set([...accepting, x.fid]);
+    try {
+      await api.acceptFile(x.peer, x.fid, x.file);
+    } catch (err) {
+      onError(errText(err));
+      accepting = new Set([...accepting].filter((f) => f !== x.fid));
+    }
+  }
+
+  async function act(f: () => Promise<unknown>) {
+    try {
+      await f();
+    } catch (err) {
+      onError(errText(err));
+    }
+  }
+
+  // Sürükle-bırak: pencereye bırakılan dosyalar seçili kişiye gider.
+  $effect(() => {
+    const peer = contact?.peer_id;
+    if (!peer) return;
+    let unlisten: (() => void) | null = null;
+    let dead = false;
+    try {
+      getCurrentWebview()
+        .onDragDropEvent((e) => {
+          const p = e.payload;
+          if (p.type === "enter" || p.type === "over") dragOver = true;
+          else if (p.type === "leave") dragOver = false;
+          else if (p.type === "drop") {
+            dragOver = false;
+            for (const path of p.paths) act(() => api.sendFile(peer, path));
+          }
+        })
+        .then((u) => (dead ? u() : (unlisten = u)))
+        .catch(() => {});
+    } catch {
+      // Tauri dışında (önizleme) sürükle-bırak yok.
+    }
+    return () => {
+      dead = true;
+      unlisten?.();
+    };
+  });
 
   let text = $state("");
   let sending = $state(false);
@@ -266,10 +339,48 @@
           {/if}
         </li>
       {:else}
+        {#if !xfers.length}
         <li class="none muted">
           Henüz mesaj yok. Mesajlar uçtan uca şifreli ve sunucuda tutulmaz; teslimden sonra (Ayarlar'daki süre kadar)
           iki tarafta da silinir, uygulamadan çıkınca da silinir. Karşı tarafın ekran görüntüsü almasını engellemez.
-          Bir mesajı yanıtlamak için üzerine sağ tıkla ya da basılı tut.
+          Bir mesajı yanıtlamak için üzerine sağ tıkla ya da basılı tut. Dosya göndermek için 📎'ye bas ya da pencereye sürükle.
+        </li>
+        {/if}
+      {/each}
+      {#each xfers as x (x.fid)}
+        <li class="file {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
+          <div class="frow">
+            <span class="ficon" aria-hidden="true">📎</span>
+            <div class="fmeta">
+              <span class="fname">{x.file}</span>
+              <span class="fsize">
+                {#if x.state === "offered"}{sizeText(x.size)} · göndermek istiyor
+                {:else if x.state === "waiting"}{sizeText(x.size)} · karşının kabulü bekleniyor
+                {:else if x.state === "active"}{sizeText(x.done)} / {sizeText(x.size)}
+                {:else if x.state === "done"}{sizeText(x.size)} · {x.incoming ? "İndirilenler'e kaydedildi" : "karşıya ulaştı ve doğrulandı"}
+                {:else}{x.reason}{/if}
+              </span>
+            </div>
+          </div>
+          {#if x.state === "active" || (x.state === "offered" && accepting.has(x.fid))}
+            <progress max={x.size} value={x.done} aria-label="Aktarım ilerlemesi"></progress>
+          {/if}
+          <div class="factions">
+            {#if x.state === "offered" && !accepting.has(x.fid)}
+              <button onclick={() => acceptX(x)}>Kabul et</button>
+              <button class="ghost" onclick={() => act(() => api.rejectFile(x.peer, x.fid))}>Reddet</button>
+            {:else if x.state === "waiting" || x.state === "active" || accepting.has(x.fid)}
+              {#if x.state !== "done" && x.state !== "failed"}
+                <button class="ghost" onclick={() => act(() => api.cancelFile(x.peer, x.fid))}>İptal</button>
+              {/if}
+            {/if}
+            {#if x.state === "done" && x.incoming && x.path}
+              <button class="ghost" onclick={() => act(() => api.revealFile(x.path!))}>Klasörde göster</button>
+            {/if}
+            {#if x.state === "done" || x.state === "failed"}
+              <button class="ghost" onclick={() => onDismissFile(x.fid)} aria-label="Kartı kapat">✕</button>
+            {/if}
+          </div>
         </li>
       {/each}
     </ol>
@@ -300,7 +411,11 @@
         <button class="ghost" onclick={() => (replyTo = null)} aria-label="Yanıtı iptal et">✕</button>
       </div>
     {/if}
+    {#if dragOver}
+      <div class="drop" aria-hidden="true">Bırak: {contact.name} adlı kişiye gönder</div>
+    {/if}
     <form onsubmit={send}>
+      <button type="button" class="ghost attach" onclick={attach} title="Dosya gönder" aria-label="Dosya gönder">📎</button>
       <input
         bind:this={input}
         bind:value={text}
@@ -356,5 +471,19 @@
   .reply-bar { display: flex; align-items: center; gap: 8px; padding: 8px 18px 0; background: var(--surface); border-top: 1px solid var(--border); }
   .reply-body { flex: 1; min-width: 0; display: flex; flex-direction: column; border-left: 3px solid var(--accent); padding: 3px 10px; background: var(--surface2); border-radius: 4px; font-size: 12px; }
   .reply-bar + form { border-top: none; }
+  li.file { gap: 6px; min-width: 260px; }
+  li.file.failed { opacity: 0.75; }
+  .frow { display: flex; gap: 10px; align-items: center; }
+  .ficon { font-size: 22px; }
+  .fmeta { display: flex; flex-direction: column; min-width: 0; }
+  .fname { font-weight: 600; word-break: break-all; }
+  .fsize { font-size: 11px; opacity: 0.8; }
+  .factions { display: flex; gap: 6px; justify-content: flex-end; }
+  progress { width: 100%; height: 6px; accent-color: #fbbf24; }
+  .drop {
+    position: absolute; inset: 12px; z-index: 30; display: flex; align-items: center; justify-content: center;
+    border: 2px dashed var(--accent); border-radius: 14px; background: rgba(15, 23, 42, 0.85); font-size: 16px; pointer-events: none;
+  }
+  .attach { padding: 0 10px; font-size: 16px; }
   form { display: flex; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); background: var(--surface); }
 </style>

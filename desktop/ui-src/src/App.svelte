@@ -2,7 +2,7 @@
   // Uygulama iskeleti: kurulum tamam değilse kurulum ekranı; değilse kişiler + sohbet.
   import { onMount } from "svelte";
   import { api, errText, onEvent, type Contact, type Setup as SetupInfo } from "./lib/api";
-  import { apply, emptyModel, select, type Model } from "./lib/state";
+  import { apply, dismissFile, emptyModel, select, type Model } from "./lib/state";
   import Setup from "./lib/Setup.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import Chat from "./lib/Chat.svelte";
@@ -108,6 +108,7 @@
       onInfo={() => (dialog = "info")}
       onSent={() => model.selected && choose(model.selected)}
       onError={toast}
+      onDismissFile={(fid) => (model = dismissFile(model, fid))}
     />
   </div>
 {/if}

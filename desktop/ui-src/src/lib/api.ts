@@ -141,6 +141,11 @@ export type UiEvent =
   | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number; ttl_s: number; reply: Reply | null; expires_ms: number | null }
   | { type: "delivered"; peer: string; id: string; expires_ms: number | null }
   | { type: "expired"; peer: string; ids: string[] }
+  | { type: "file_offered"; peer: string; name: string; fid: string; file: string; size: number }
+  | { type: "file_sending"; peer: string; fid: string; file: string; size: number }
+  | { type: "file_progress"; peer: string; fid: string; incoming: boolean; done: number; size: number }
+  | { type: "file_done"; peer: string; fid: string; incoming: boolean; file: string; path: string | null }
+  | { type: "file_failed"; peer: string; fid: string; incoming: boolean; reason: string }
   | { type: "step"; peer: string; step: number; transport: string; local_port: number | null; peer_port: number }
   | { type: "silent"; peer: string; silent: boolean }
   | { type: "emergency"; peer: string; step: number; level: number }
@@ -177,6 +182,15 @@ export const api = {
   respond: (peerId: string, accept: boolean) => invoke<string | null>("respond", { peerId, accept }),
   contactDetail: (peerId: string) => invoke<Detail>("contact_detail", { peerId }),
   setVerified: (peerId: string, verified: boolean) => invoke<void>("set_verified", { peerId, verified }),
+  /** Sürükle-bırakla gelen dosya yolu; dönüş: aktarım kimliği. */
+  sendFile: (peer: string, path: string) => invoke<string>("send_file", { peer, path }),
+  /** Dosya seçme penceresi (Rust tarafında); vazgeçilirse null. */
+  pickAndSendFile: (peer: string) => invoke<string | null>("pick_and_send_file", { peer }),
+  /** İndirilenler'e kaydetmek üzere kabul; dönüş: kaydedilecek yol. */
+  acceptFile: (peer: string, fid: string, name: string) => invoke<string>("accept_file", { peer, fid, name }),
+  rejectFile: (peer: string, fid: string) => invoke<void>("reject_file", { peer, fid }),
+  cancelFile: (peer: string, fid: string) => invoke<void>("cancel_file", { peer, fid }),
+  revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   archiveAdd: (peer: string, ids: string[]) => invoke<number>("archive_add", { peer, ids }),
   archiveIds: (peer: string) => invoke<string[]>("archive_ids", { peer }),
   archiveList: () => invoke<ArchItem[]>("archive_list"),
