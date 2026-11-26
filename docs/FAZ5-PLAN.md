@@ -31,7 +31,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | # | Görev | Bağımlı | Tahmin |
 |---|---|---|---|
 | 5.1 (#57) ✅ | **Mesaj biçimi v2:** `TEXT` başlığına bayraklar, süre (`ttl_s`), isteğe bağlı yanıt (`reply_to` kimlik + parça); eski biçim okunmaya devam eder | — | 1 gün |
-| 5.2 (#58) | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
+| 5.2 (#58) ✅ | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
 | 5.3 (#59) | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
 | 5.4 (#60) | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
 | 5.5 (#61) | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
@@ -47,6 +47,16 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - `hop-app`: `Draft` (metin + ömür + yanıt); giden kutusu satırı ömrü ve yanıtı saklar (kuyruktan yeniden gönderimde kaybolmaz; eski 5 alanlı satırlar okunur); `Node::send_reply`, `NodeOpts::msg_ttl_s` (varsayılan 300 sn); `SessionEvent::Message` ömür ve yanıtı taşır. CLI yanıtı `↪ “alıntı”` satırıyla gösterir; masaüstü olayı `ttl_s` + `reply` taşır (arayüz 5.3'te).
 - Silme henüz yok (5.2). Testler: kodlama/çözme, giden kutusu, düğüm uçtan uca (canlı + çevrimdışı kuyruk). Gerçek deneme 5.2 ile birlikte (Kali o an erişilemedi).
 - Uyumluluk: eski sürüm `TEXT2`'yi çözemez (uyarı verir, mesaj görünmez) — iki taraf da güncel olmalı.
+
+## 3.2 5.2 Süreli mesajlar (yapıldı, 2026-11-26, #58)
+
+- **Gelen mesajlar diske yazılmaz:** düğümün belleğinde (`Node::history`); yeniden gönderimde çift göstermemek için yalnızca kimlikler `seen/` altında (içerik yok, 7 gün). Eski düz metin `inbox/` ilk açılışta silinir.
+- **Giden kutusu şifreli:** `hop_core::sealed` (XChaCha20-Poly1305, rastgele nonce, dosya yolu bağlam olarak), anahtar kimlikten HKDF ile (`Identity::storage_key`); eski düz metin giden kutusu ilk okumada şifrelenir. Yazmalar tek kilit altında (oturum görevleri + düğüm).
+- **Silme:** alıcıda makbuzla, göndericide makbuz gelince ömür başlar; düğüm saniyede bir (duvar saatine göre, uykudan sonra da) süresi dolanı siler ve `NodeEvent::Expired` bildirir; gelen metin silinirken üzerine yazılır. Çıkışta (ve açılışta, çökme ihtimaline karşı) teslim edilmiş bütün mesajlar silinir; teslim edilmemişler kalır.
+- **Masaüstü:** geçmiş düğümden; balonda ⏱ kalan süre (5 sn'de bir); süresi dolan kalkar; Ayarlar'da "mesajlar silinsin: teslimden N dk sonra" (1–60, varsayılan 5); boş sohbet metninde ekran görüntüsü uyarısı. Yanıtın alıntısı balonda görünür (yanıt yazma 5.3'te).
+- **CLI:** `hop inbox` artık içerik göstermez (açıklama yazar); `hop send` kısa oturumda gelen mesajları ekrana basar (saklanmadıkları için).
+- Testler: şifreleme/açma ve kurcalama, anahtar türetme, giden kutusu şifreli + taşıma + çıkışta silme, görülen kimlikler, düğümde iki tarafta silinme + çıkış + yeniden açılışta kuyruk, CLI uçtan uca; 284 test.
+- Gerçek deneme: yeni paketle (Kali o an erişilemedi) — arkadaşla ya da Kali açılınca.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

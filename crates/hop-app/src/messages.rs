@@ -1,26 +1,43 @@
-//! Giden ve gelen kutusu (#37). Mesaj içeriği **yalnızca bu cihazda** durur; sunucuya
-//! uğramaz.
+//! Giden kutusu ve süreli mesajlar (#37, Faz 5.2 — `docs/FAZ5-PLAN.md` K12–K14).
+//!
+//! Mesaj içeriği **yalnızca bu cihazda** durur; sunucuya uğramaz. Faz 5'ten beri:
+//!
+//! - **Gelen mesajlar diske yazılmaz** (düğümün belleğinde, süresi dolunca ya da çıkışta
+//!   silinir). Yeniden gönderimde çift göstermemek için yalnızca **kimlikler** saklanır
+//!   (`seen/`, içerik yok, 7 gün).
+//! - **Giden kutusu şifreli** (`hop_core::sealed`, anahtar kimlikten türetilir): teslim
+//!   edilmemiş mesajlar teslim edilene kadar, teslim edilenler ömrü dolana kadar durur;
+//!   düğüm açılırken ve kapanırken teslim edilmişler silinir.
 //!
 //! ```text
-//! ~/.hop/outbox/<PeerId>   <id> <yazılma_ms> <q|s|d> <teslim_ms|-> <metin base64url>
-//!                           <ömür_sn> <yanıt_id|-> <alıntı base64url|->   (Faz 5.1; eski satırlar 5 alan)
-//! ~/.hop/inbox/<PeerId>    <id> <gönderilme_ms> <alınma_ms> <metin base64url>
+//! ~/.hop/outbox/<PeerId>   şifreli; çözülünce satır başına:
+//!                          <id> <yazılma_ms> <q|s|d> <teslim_ms|-> <metin base64url>
+//!                          <ömür_sn> <yanıt_id|-> <alıntı base64url|->
+//! ~/.hop/seen/<PeerId>     <id> <silinme_ms>        (yalnızca kimlik)
 //! ```
 //!
 //! Durumlar: `q` ⏳ kuyrukta (karşı taraf erişilemedi), `s` ✓ karşıya gönderildi (makbuz
 //! bekleniyor), `d` ✓✓ karşı tarafın cihazına ulaştı (makbuz geldi). Makbuzu gelmeyen
-//! mesajlar sonraki bağlantıda yeniden gönderilir; alıcı kimliğe bakıp çift kaydetmez.
-//! Teslim edilmiş giden mesajlar 7 gün sonra silinir. Dosyalar 0600, klasörler 0700.
+//! mesajlar sonraki bağlantıda yeniden gönderilir. Eski şifresiz giden kutusu ilk okumada
+//! şifrelenir; eski düz metin `inbox/` klasörü silinir. Dosyalar 0600, klasörler 0700.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use hop_core::app::{AppMsg, MsgId, Reply};
+use hop_core::identity::Identity;
+use hop_core::sealed;
+use zeroize::Zeroizing;
 
-const DELIVERED_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Görülen mesaj kimliklerinin saklanma süresi (yeniden gönderim bundan geç gelmez).
+const SEEN_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// Giden kutusu dosyalarına aynı anda tek yazıcı (oturum görevleri + düğüm).
+static OUTBOX_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -71,7 +88,7 @@ pub const DEFAULT_TTL_S: u32 = 300;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
     pub text: String,
-    /// Teslimden sonra ömür (sn); 0 = süresiz.
+    /// Teslimden sonra ömür (sn); 0 = süresiz (yine de çıkışta silinir).
     pub ttl_s: u32,
     pub reply: Option<Reply>,
 }
@@ -109,25 +126,34 @@ impl OutItem {
             text: self.text.clone(),
         }
     }
+
+    /// Silineceği an (teslim edildiyse ve ömrü varsa).
+    pub fn expires_ms(&self) -> Option<u64> {
+        match (self.delivered_ms, self.ttl_s) {
+            (Some(d), t) if t > 0 => Some(d + u64::from(t) * 1000),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InItem {
-    pub id: MsgId,
-    pub sent_ms: u64,
-    pub received_ms: u64,
-    pub text: String,
-}
-
+#[derive(Clone)]
 pub struct Mailbox {
     dir: PathBuf,
+    key: Arc<Zeroizing<[u8; 32]>>,
 }
 
 impl Mailbox {
-    /// `home`: `~/.hop`.
-    pub fn new(home: &Path) -> Self {
+    /// `home`: `~/.hop`. Anahtar kimlikten türetilir. Eski düz metin gelen kutusu silinir.
+    pub fn new(home: &Path, identity: &Identity) -> Self {
+        let legacy_inbox = home.join("inbox");
+        if legacy_inbox.exists() {
+            if let Err(e) = fs::remove_dir_all(&legacy_inbox) {
+                tracing::warn!("eski gelen kutusu silinemedi: {e}");
+            }
+        }
         Self {
             dir: home.to_path_buf(),
+            key: Arc::new(identity.storage_key("outbox")),
         }
     }
 
@@ -135,27 +161,49 @@ impl Mailbox {
         self.dir.join("outbox").join(peer)
     }
 
-    fn inbox_path(&self, peer: &str) -> PathBuf {
-        self.dir.join("inbox").join(peer)
+    fn seen_path(&self, peer: &str) -> PathBuf {
+        self.dir.join("seen").join(peer)
+    }
+
+    fn aad(peer: &str) -> Vec<u8> {
+        format!("hop/outbox/{peer}").into_bytes()
     }
 
     pub fn outbox(&self, peer: &str) -> Result<Vec<OutItem>> {
-        read_lines(&self.outbox_path(peer))?
-            .iter()
+        let path = self.outbox_path(peer);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read(&path)?;
+        let (text, legacy) = if sealed::is_sealed(&raw) {
+            let plain = sealed::open(&self.key, &Self::aad(peer), &raw)
+                .with_context(|| format!("giden kutusu açılamadı ({peer})"))?;
+            (String::from_utf8(plain)?, false)
+        } else {
+            (String::from_utf8(raw)?, true)
+        };
+        let items = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
             .map(|l| parse_out(l).with_context(|| format!("giden kutusu bozuk ({peer})")))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if legacy {
+            // Faz 5 öncesi düz metin: şifreli olarak yeniden yaz.
+            self.save_outbox(peer, &items)?;
+        }
+        Ok(items)
     }
 
     fn save_outbox(&self, peer: &str, items: &[OutItem]) -> Result<()> {
-        let now = now_ms();
+        let path = self.outbox_path(peer);
+        if items.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            return Ok(());
+        }
         let lines: Vec<String> = items
             .iter()
-            // Teslim edilmiş eski mesajlar temizlenir.
-            .filter(|i| {
-                !(i.status == Status::Delivered
-                    && i.delivered_ms
-                        .is_some_and(|d| now.saturating_sub(d) > DELIVERED_KEEP_MS))
-            })
             .map(|i| {
                 format!(
                     "{} {} {} {} {} {} {} {}",
@@ -172,7 +220,20 @@ impl Mailbox {
                 )
             })
             .collect();
-        write_private(&self.outbox_path(peer), &lines)
+        let plain = Zeroizing::new(lines.join("\n").into_bytes());
+        write_private(&path, &sealed::seal(&self.key, &Self::aad(peer), &plain))
+    }
+
+    /// Giden kutusunu kilit altında değiştirir.
+    fn update<T>(&self, peer: &str, f: impl FnOnce(&mut Vec<OutItem>) -> T) -> Result<T> {
+        let _g = OUTBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = self.outbox(peer)?;
+        let before = items.clone();
+        let out = f(&mut items);
+        if items != before {
+            self.save_outbox(peer, &items)?;
+        }
+        Ok(out)
     }
 
     /// Kuyruğa ⏳ olarak ekler.
@@ -187,7 +248,6 @@ impl Mailbox {
     }
 
     fn add(&self, peer: &str, draft: &Draft, status: Status) -> Result<OutItem> {
-        let mut items = self.outbox(peer)?;
         let item = OutItem {
             id: new_id(),
             created_ms: now_ms(),
@@ -197,8 +257,8 @@ impl Mailbox {
             ttl_s: draft.ttl_s,
             reply: draft.reply.clone(),
         };
-        items.push(item.clone());
-        self.save_outbox(peer, &items)?;
+        let it = item.clone();
+        self.update(peer, move |items| items.push(it))?;
         Ok(item)
     }
 
@@ -212,34 +272,49 @@ impl Mailbox {
     }
 
     pub fn mark_sent(&self, peer: &str, ids: &[MsgId]) -> Result<()> {
-        let mut items = self.outbox(peer)?;
-        let mut changed = false;
-        for i in items.iter_mut() {
-            if i.status == Status::Queued && ids.contains(&i.id) {
-                i.status = Status::Sent;
-                changed = true;
+        self.update(peer, |items| {
+            for i in items.iter_mut() {
+                if i.status == Status::Queued && ids.contains(&i.id) {
+                    i.status = Status::Sent;
+                }
             }
-        }
-        if changed {
-            self.save_outbox(peer, &items)?;
-        }
-        Ok(())
+        })
     }
 
     /// Makbuz geldi. Durum değiştiyse mesajı döner.
     pub fn mark_delivered(&self, peer: &str, id: &MsgId) -> Result<Option<OutItem>> {
-        let mut items = self.outbox(peer)?;
-        let Some(item) = items
-            .iter_mut()
-            .find(|i| &i.id == id && i.status != Status::Delivered)
-        else {
-            return Ok(None);
-        };
-        item.status = Status::Delivered;
-        item.delivered_ms = Some(now_ms());
-        let out = item.clone();
-        self.save_outbox(peer, &items)?;
-        Ok(Some(out))
+        self.update(peer, |items| {
+            let item = items
+                .iter_mut()
+                .find(|i| &i.id == id && i.status != Status::Delivered)?;
+            item.status = Status::Delivered;
+            item.delivered_ms = Some(now_ms());
+            Some(item.clone())
+        })
+    }
+
+    /// Ömrü dolan teslim edilmiş mesajları siler; silinenlerin kimlikleri.
+    pub fn purge_expired(&self, peer: &str, now: u64) -> Result<Vec<MsgId>> {
+        self.update(peer, |items| {
+            let gone: Vec<MsgId> = items
+                .iter()
+                .filter(|i| i.expires_ms().is_some_and(|e| e <= now))
+                .map(|i| i.id)
+                .collect();
+            items.retain(|i| !gone.contains(&i.id));
+            gone
+        })
+    }
+
+    /// Teslim edilmiş bütün mesajları siler (düğüm açılırken/kapanırken: önceki
+    /// çalışmanın sohbetleri kalmaz). Teslim edilmemişler durur.
+    pub fn purge_delivered(&self) -> Result<()> {
+        for peer in self.outbox_peers()? {
+            self.update(&peer, |items| {
+                items.retain(|i| i.status != Status::Delivered)
+            })?;
+        }
+        Ok(())
     }
 
     /// Giden kutusu olan bütün kişiler (PeerId).
@@ -247,42 +322,31 @@ impl Mailbox {
         list_dir(&self.dir.join("outbox"))
     }
 
-    pub fn inbox_peers(&self) -> Result<Vec<String>> {
-        list_dir(&self.dir.join("inbox"))
-    }
-
-    pub fn inbox(&self, peer: &str) -> Result<Vec<InItem>> {
-        read_lines(&self.inbox_path(peer))?
-            .iter()
-            .map(|l| parse_in(l).with_context(|| format!("gelen kutusu bozuk ({peer})")))
-            .collect()
-    }
-
-    /// Gelen mesajı kaydeder. Daha önce alındıysa (yeniden gönderim) `false`.
-    pub fn receive(&self, peer: &str, id: &MsgId, sent_ms: u64, text: &str) -> Result<bool> {
-        let mut items = self.inbox(peer)?;
-        if items.iter().any(|i| &i.id == id) {
-            return Ok(false);
-        }
-        items.push(InItem {
-            id: *id,
-            sent_ms,
-            received_ms: now_ms(),
-            text: text.to_string(),
-        });
-        let lines: Vec<String> = items
-            .iter()
-            .map(|i| {
-                format!(
-                    "{} {} {} {}",
-                    id_hex(&i.id),
-                    i.sent_ms,
-                    i.received_ms,
-                    BASE64URL_NOPAD.encode(i.text.as_bytes())
-                )
+    /// Gelen mesaj kimliğini kaydeder. Daha önce görüldüyse (yeniden gönderim) `false`.
+    /// İçerik saklanmaz.
+    pub fn mark_seen(&self, peer: &str, id: &MsgId) -> Result<bool> {
+        let _g = OUTBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.seen_path(peer);
+        let now = now_ms();
+        let hex = id_hex(id);
+        let mut lines: Vec<String> = read_lines(&path)?
+            .into_iter()
+            .filter(|l| {
+                l.split_once(' ')
+                    .and_then(|(_, t)| t.parse::<u64>().ok())
+                    .is_some_and(|t| t > now)
             })
             .collect();
-        write_private(&self.inbox_path(peer), &lines)?;
+        if lines
+            .iter()
+            .any(|l| l.split(' ').next() == Some(hex.as_str()))
+        {
+            return Ok(false);
+        }
+        lines.push(format!("{hex} {}", now + SEEN_KEEP_MS));
+        let mut text = lines.join("\n");
+        text.push('\n');
+        write_private(&path, text.as_bytes())?;
         Ok(true)
     }
 }
@@ -334,17 +398,6 @@ fn parse_out(line: &str) -> Result<OutItem> {
     })
 }
 
-fn parse_in(line: &str) -> Result<InItem> {
-    let f: Vec<&str> = line.split(' ').collect();
-    anyhow::ensure!(f.len() == 4, "alan sayısı");
-    Ok(InItem {
-        id: parse_id(f[0])?,
-        sent_ms: f[1].parse()?,
-        received_ms: f[2].parse()?,
-        text: parse_text(f[3])?,
-    })
-}
-
 fn read_lines(path: &Path) -> Result<Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -370,12 +423,10 @@ fn list_dir(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Atomik yazma (geçici dosya + yeniden adlandırma), 0600; klasör 0700.
-fn write_private(path: &Path, lines: &[String]) -> Result<()> {
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().expect("dosyanın klasörü var");
     fs::create_dir_all(dir)?;
     let tmp = path.with_extension("tmp");
-    let mut text = lines.join("\n");
-    text.push('\n');
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -384,7 +435,7 @@ fn write_private(path: &Path, lines: &[String]) -> Result<()> {
         opts.mode(0o600);
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    std::io::Write::write_all(&mut opts.open(&tmp)?, text.as_bytes())?;
+    std::io::Write::write_all(&mut opts.open(&tmp)?, data)?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -393,10 +444,14 @@ fn write_private(path: &Path, lines: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn ident() -> Identity {
+        Identity::from_secrets(&[7; 32], &[8; 32], 1)
+    }
+
     fn mailbox(tag: &str) -> (Mailbox, PathBuf) {
         let d = std::env::temp_dir().join(format!("hop-mail-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        (Mailbox::new(&d), d)
+        (Mailbox::new(&d, &ident()), d)
     }
 
     #[test]
@@ -421,19 +476,80 @@ mod tests {
             .all(|i| i.status == Status::Sent));
         let done = m.mark_delivered("BOB", &a).unwrap().unwrap();
         assert_eq!(done.text, "ilk mesaj");
+        let exp = done.expires_ms().unwrap();
+        assert_eq!(
+            exp,
+            done.delivered_ms.unwrap() + u64::from(DEFAULT_TTL_S) * 1000
+        );
         // İkinci makbuz bir şey değiştirmez.
         assert!(m.mark_delivered("BOB", &a).unwrap().is_none());
         assert!(m.mark_delivered("BOB", &new_id()).unwrap().is_none());
         let u = m.undelivered("BOB").unwrap();
         assert_eq!(u.iter().map(|i| i.id).collect::<Vec<_>>(), vec![b, c]);
         assert_eq!(m.outbox_peers().unwrap(), vec!["BOB".to_string()]);
+
+        // Süresi dolmadan silinmez; dolunca yalnızca o silinir.
+        assert!(m.purge_expired("BOB", exp - 1).unwrap().is_empty());
+        assert_eq!(m.purge_expired("BOB", exp).unwrap(), vec![a]);
+        assert_eq!(m.outbox("BOB").unwrap().len(), 2);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// K13: giden kutusu diskte şifreli; içerik düz metin olarak görünmez; başka kimlikle
+    /// açılamaz; teslim edilenler `purge_delivered` ile gider, bekleyenler kalır.
+    #[test]
+    fn outbox_is_encrypted_and_purged_on_exit() {
+        let (m, d) = mailbox("enc");
+        let a = m.enqueue("ALI", &Draft::new("çok gizli")).unwrap();
+        m.record_sent("ALI", &Draft::new("bu da gizli")).unwrap();
+        let raw = fs::read(d.join("outbox/ALI")).unwrap();
+        assert!(sealed::is_sealed(&raw));
+        assert!(!raw.windows(4).any(|w| w == b"gizl"));
+        assert!(!String::from_utf8_lossy(&raw)
+            .contains(&BASE64URL_NOPAD.encode("çok gizli".as_bytes())));
+        let other = Mailbox::new(&d, &Identity::from_secrets(&[1; 32], &[8; 32], 1));
+        assert!(other.outbox("ALI").is_err());
+
+        m.mark_delivered("ALI", &a).unwrap();
+        m.purge_delivered().unwrap();
+        let left = m.outbox("ALI").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "bu da gizli");
+        // Hepsi gidince dosya da silinir.
+        let id = left[0].id;
+        m.mark_delivered("ALI", &id).unwrap();
+        m.purge_delivered().unwrap();
+        assert!(!d.join("outbox/ALI").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Faz 5 öncesi düz metin giden kutusu okunur ve şifreli yeniden yazılır; eski düz
+    /// metin gelen kutusu silinir (K14).
+    #[test]
+    fn legacy_plaintext_is_migrated_and_inbox_removed() {
+        let d = std::env::temp_dir().join(format!("hop-mail-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let id = new_id();
+        let old = format!(
+            "{} 7 q - {}\n",
+            id_hex(&id),
+            BASE64URL_NOPAD.encode(b"eski")
+        );
+        write_private(&d.join("outbox/ESKI"), old.as_bytes()).unwrap();
+        write_private(&d.join("inbox/ESKI"), b"x 1 2 Z2l6bGk\n").unwrap();
+        let m = Mailbox::new(&d, &ident());
+        assert!(!d.join("inbox").exists());
+        let o = m.outbox("ESKI").unwrap();
+        assert_eq!((o[0].id, o[0].text.as_str(), o[0].ttl_s), (id, "eski", 0));
+        assert!(sealed::is_sealed(&fs::read(d.join("outbox/ESKI")).unwrap()));
+        assert_eq!(m.outbox("ESKI").unwrap(), o);
         fs::remove_dir_all(d).unwrap();
     }
 
     /// Faz 5.1: ömür ve yanıt giden kutusunda saklanır (kuyruktan yeniden gönderilince
-    /// kaybolmaz); eski 5 alanlı satırlar okunmaya devam eder.
+    /// kaybolmaz).
     #[test]
-    fn outbox_keeps_ttl_and_reply_and_reads_old_lines() {
+    fn outbox_keeps_ttl_and_reply() {
         let (m, d) = mailbox("v2");
         let quoted = new_id();
         let draft = Draft {
@@ -463,71 +579,35 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Eski biçim.
-        let old = format!(
-            "{} 7 q - {}",
-            id_hex(&quoted),
-            BASE64URL_NOPAD.encode(b"eski")
-        );
-        write_private(&d.join("outbox/ESKI"), &[old]).unwrap();
-        let o = m.outbox("ESKI").unwrap();
+        // Süresiz mesajın silinme anı yok.
+        let id0 = u[1].id;
         assert_eq!(
-            (o[0].text.as_str(), o[0].ttl_s, o[0].reply.clone()),
-            ("eski", 0, None)
+            m.mark_delivered("ALI", &id0).unwrap().unwrap().expires_ms(),
+            None
         );
         fs::remove_dir_all(d).unwrap();
     }
 
+    /// Gelen mesajın yalnızca kimliği tutulur (çift göstermemek için); içerik yok.
     #[test]
-    fn inbox_dedup() {
-        let (m, d) = mailbox("in");
+    fn seen_ids_dedup_without_content() {
+        let (m, d) = mailbox("seen");
         let id = new_id();
-        assert!(m.receive("ALI", &id, 5, "selam").unwrap());
-        assert!(
-            !m.receive("ALI", &id, 5, "selam").unwrap(),
-            "yeniden gönderim"
-        );
-        assert!(m.receive("ALI", &new_id(), 6, "ikinci").unwrap());
-        let inbox = m.inbox("ALI").unwrap();
-        assert_eq!(inbox.len(), 2);
-        assert_eq!(inbox[0].text, "selam");
-        assert_eq!(m.inbox_peers().unwrap(), vec!["ALI".to_string()]);
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn delivered_messages_expire_and_files_are_private() {
-        let (m, d) = mailbox("prune");
-        let old = OutItem {
-            id: new_id(),
-            created_ms: 1,
-            status: Status::Delivered,
-            delivered_ms: Some(1),
-            text: "eski".into(),
-            ttl_s: 0,
-            reply: None,
-        };
-        let pending = OutItem {
-            id: new_id(),
-            created_ms: 1,
-            status: Status::Queued,
-            delivered_ms: None,
-            text: "çok eski ama teslim edilmedi".into(),
-            ttl_s: 0,
-            reply: None,
-        };
-        m.save_outbox("X", &[old, pending.clone()]).unwrap();
-        assert_eq!(m.outbox("X").unwrap(), vec![pending]);
+        assert!(m.mark_seen("ALI", &id).unwrap());
+        assert!(!m.mark_seen("ALI", &id).unwrap(), "yeniden gönderim");
+        assert!(m.mark_seen("ALI", &new_id()).unwrap());
+        assert!(m.mark_seen("VELI", &id).unwrap(), "kişi başına");
+        let f = fs::read_to_string(d.join("seen/ALI")).unwrap();
+        assert_eq!(f.lines().count(), 2);
+        assert!(f.lines().all(|l| l.split(' ').count() == 2));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let f = fs::metadata(d.join("outbox/X"))
+            let mode = fs::metadata(d.join("seen/ALI"))
                 .unwrap()
                 .permissions()
                 .mode();
-            let dir = fs::metadata(d.join("outbox")).unwrap().permissions().mode();
-            assert_eq!(f & 0o777, 0o600);
-            assert_eq!(dir & 0o777, 0o700);
+            assert_eq!(mode & 0o777, 0o600);
         }
         fs::remove_dir_all(d).unwrap();
     }

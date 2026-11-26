@@ -82,6 +82,13 @@
           Taşıma tercihi yeni oturumlarda geçerli.
         </span>
       </label>
+      <label>
+        <span class="label">mesajlar silinsin: teslimden {s.msg_ttl_min} dk sonra</span>
+        <input type="range" min="1" max="60" step="1" bind:value={s.msg_ttl_min} />
+        <span class="hint muted">
+          Mesajlar sunucuda hiç tutulmaz; bu süre dolunca iki tarafta da, uygulamadan çıkınca da silinir. Yeni mesajlarda geçerli.
+        </span>
+      </label>
       <label class="check"><input type="checkbox" bind:checked={s.notifications} /> Pencere arkadayken gelen mesaja bildirim</label>
       <label class="check"><input type="checkbox" bind:checked={s.preview} disabled={!s.notifications} /> Bildirimde mesaj içeriğini göster</label>
       <button onclick={save}>Kaydet</button>

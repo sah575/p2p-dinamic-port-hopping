@@ -112,14 +112,26 @@ export function apply(m: Model, e: UiEvent): [Model, Effect | null] {
       return [n, null];
     case "message":
       if (e.peer === m.selected) {
-        n.messages = [...m.messages, { id: e.id, dir: "in", text: e.text, at_ms: e.at_ms, status: null }];
+        n.messages = [
+          ...m.messages,
+          { id: e.id, dir: "in", text: e.text, at_ms: e.at_ms, status: null, reply: e.reply, expires_ms: e.expires_ms },
+        ];
       } else {
         n.unread[e.peer] = (m.unread[e.peer] ?? 0) + 1;
       }
       return [n, null];
     case "delivered":
       if (e.peer === m.selected) {
-        n.messages = m.messages.map((x) => (x.id === e.id ? { ...x, status: "delivered" } : x));
+        n.messages = m.messages.map((x) =>
+          x.id === e.id && x.dir === "out" ? { ...x, status: "delivered", expires_ms: e.expires_ms } : x,
+        );
+      }
+      return [n, null];
+    case "expired":
+      // Süresi dolan mesajlar iki tarafta da silindi (Faz 5.2).
+      if (e.peer === m.selected) {
+        const gone = new Set(e.ids);
+        n.messages = m.messages.filter((x) => !gone.has(x.id));
       }
       return [n, null];
     case "reconnect_gave_up":
@@ -150,6 +162,13 @@ export function groupSafety(n: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < d.length; i += 5) out.push(d.slice(i, i + 5));
   return out;
+}
+
+/** Silinmesine kalan süre ("4 dk", "35 sn"); süresizse boş. */
+export function remainingText(expiresMs: number | null, nowMs: number): string {
+  if (expiresMs == null) return "";
+  const s = Math.max(0, Math.ceil((expiresMs - nowMs) / 1000));
+  return s >= 60 ? `${Math.ceil(s / 60)} dk` : `${s} sn`;
 }
 
 export function statusMark(s: Msg["status"]): string {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { apply, emptyModel, groupSafety, select, statusMark } from "./state";
+import { apply, emptyModel, groupSafety, remainingText, select, statusMark } from "./state";
 
 describe("olaylardan model", () => {
   it("port değişimlerini panel için tutar (en çok 12)", () => {
@@ -43,9 +43,9 @@ describe("olaylardan model", () => {
   it("seçili olmayan kişinin mesajı okunmamış sayılır; seçince sıfırlanır", () => {
     let m = emptyModel();
     m = select(m, "A", []);
-    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "1", text: "selam", at_ms: 1, ttl_s: 300, reply: null });
-    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "2", text: "naber", at_ms: 2, ttl_s: 300, reply: null });
-    [m] = apply(m, { type: "message", peer: "A", name: "a", id: "3", text: "burada", at_ms: 3, ttl_s: 300, reply: null });
+    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "1", text: "selam", at_ms: 1, ttl_s: 300, reply: null, expires_ms: null });
+    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "2", text: "naber", at_ms: 2, ttl_s: 300, reply: null, expires_ms: null });
+    [m] = apply(m, { type: "message", peer: "A", name: "a", id: "3", text: "burada", at_ms: 3, ttl_s: 300, reply: null, expires_ms: null });
     expect(m.unread.B).toBe(2);
     expect(m.messages.map((x) => x.text)).toEqual(["burada"]);
     m = select(m, "B", []);
@@ -53,10 +53,27 @@ describe("olaylardan model", () => {
   });
 
   it("makbuz giden mesajı ✓✓ yapar", () => {
-    let m = select(emptyModel(), "A", [{ id: "x", dir: "out", text: "t", at_ms: 1, status: "sent" }]);
-    [m] = apply(m, { type: "delivered", peer: "A", id: "x" });
+    let m = select(emptyModel(), "A", [
+      { id: "x", dir: "out", text: "t", at_ms: 1, status: "sent", reply: null, expires_ms: null },
+    ]);
+    [m] = apply(m, { type: "delivered", peer: "A", id: "x", expires_ms: 301_000 });
     expect(m.messages[0]!.status).toBe("delivered");
+    expect(m.messages[0]!.expires_ms).toBe(301_000);
     expect(statusMark(m.messages[0]!.status)).toBe("✓✓");
+  });
+
+  it("süresi dolan mesajlar listeden kalkar; kalan süre metni", () => {
+    const msg = (id: string) => ({ id, dir: "in" as const, text: id, at_ms: 1, status: null, reply: null, expires_ms: 5000 });
+    let m = select(emptyModel(), "A", [msg("a"), msg("b"), msg("c")]);
+    [m] = apply(m, { type: "expired", peer: "B", ids: ["a"] });
+    expect(m.messages.length).toBe(3); // başka kişinin
+    [m] = apply(m, { type: "expired", peer: "A", ids: ["a", "c"] });
+    expect(m.messages.map((x) => x.id)).toEqual(["b"]);
+    expect(remainingText(null, 0)).toBe("");
+    expect(remainingText(300_000, 0)).toBe("5 dk");
+    expect(remainingText(61_000, 0)).toBe("2 dk");
+    expect(remainingText(35_000, 0)).toBe("35 sn");
+    expect(remainingText(1_000, 9_000)).toBe("0 sn");
   });
 
   it("eşleşme ve istekler arayüze iş çıkarır", () => {

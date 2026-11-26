@@ -701,7 +701,7 @@ async fn lan_chat(
         c,
         clock,
         args.session_opts(),
-        store.dir().to_path_buf(),
+        hop_app::messages::Mailbox::new(store.dir(), &store.load_identity()?),
         hop_app::chat::ChatMode::Chat,
         None,
     )?;
@@ -788,7 +788,7 @@ pub(crate) fn reject_text(r: RejectReason) -> &'static str {
 }
 
 fn print_outbox(store: &Store) -> Result<()> {
-    let mailbox = Mailbox::new(store.dir());
+    let mailbox = Mailbox::new(store.dir(), &store.load_identity()?);
     let contacts = store.load_contacts()?;
     let mut any = false;
     for peer in mailbox.outbox_peers()? {
@@ -822,42 +822,11 @@ fn print_outbox(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn print_inbox(store: &Store, only: Option<&str>) -> Result<()> {
-    let mailbox = Mailbox::new(store.dir());
-    let contacts = store.load_contacts()?;
-    let only_peer = match only {
-        Some(n) => Some(
-            store
-                .contact(n)?
-                .with_context(|| format!("'{n}' adında kişi yok"))?
-                .peer_id()
-                .to_string(),
-        ),
-        None => None,
-    };
-    let mut any = false;
-    for peer in mailbox.inbox_peers()? {
-        if only_peer.as_ref().is_some_and(|p| p != &peer) {
-            continue;
-        }
-        let name = contacts
-            .iter()
-            .find(|c| c.peer_id().to_string() == peer)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| peer.clone());
-        let now = now_ms();
-        for i in mailbox.inbox(&peer)? {
-            any = true;
-            println!(
-                "[{name}] {}  ({} önce)",
-                i.text,
-                ui::ago(now.saturating_sub(i.sent_ms) / 1000)
-            );
-        }
-    }
-    if !any {
-        println!("Gelen mesaj yok.");
-    }
+fn print_inbox(_store: &Store, _only: Option<&str>) -> Result<()> {
+    println!(
+        "Gelen mesajlar artık saklanmıyor (Faz 5, süreli mesajlar): yalnızca `hop online` ya \
+         da sohbet açıkken görünür ve ömrü dolunca silinir."
+    );
     Ok(())
 }
 

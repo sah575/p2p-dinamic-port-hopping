@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -20,7 +19,7 @@ use hop_net::lan::Connected;
 use hop_net::MonoClock;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::messages::{Draft, Mailbox};
+use crate::messages::{Draft, Mailbox, OutItem};
 use crate::wan::{Wan, WanCtl, WanNotice};
 
 /// Teslim kipinde makbuzlar en fazla bu kadar beklenir.
@@ -103,6 +102,8 @@ pub enum SessionEvent {
     Delivered {
         id: MsgId,
         text: Option<String>,
+        /// Mesajın iki tarafta silineceği an (ömrü varsa; Faz 5.2).
+        expires_ms: Option<u64>,
     },
     /// Teslim kipinde bu kadar mesajın makbuzu süresinde gelmedi.
     DeliverTimeout(usize),
@@ -195,7 +196,7 @@ pub fn start(
     c: Connected,
     clock: MonoClock,
     opts: SessionOpts,
-    mailbox_dir: PathBuf,
+    mailbox: Mailbox,
     mode: ChatMode,
     wan: Option<Wan>,
 ) -> Result<(SessionCtl, mpsc::UnboundedReceiver<SessionEvent>)> {
@@ -251,14 +252,7 @@ pub fn start(
     };
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     tokio::spawn(run(
-        handle,
-        peer_id,
-        Mailbox::new(&mailbox_dir),
-        mode,
-        wan_ctl,
-        notice_rx,
-        cmd_rx,
-        ev_tx,
+        handle, peer_id, mailbox, mode, wan_ctl, notice_rx, cmd_rx, ev_tx,
     ));
     Ok((SessionCtl { cmds: cmd_tx }, ev_rx))
 }
@@ -350,10 +344,11 @@ async fn run(
                 match ev {
                     Some(Event::Message(m)) => match AppMsg::decode(&m) {
                         Ok(AppMsg::Text { id, sent_at_ms, ttl_s, reply, text }) => {
-                            let new = match mailbox.receive(&peer_id, &id, sent_at_ms, &text) {
+                            // İçerik saklanmaz; yalnızca kimlik (yeniden gönderimde çift göstermemek için).
+                            let new = match mailbox.mark_seen(&peer_id, &id) {
                                 Ok(n) => n,
                                 Err(e) => {
-                                    tracing::warn!("gelen kutusuna yazılamadı: {e:#}");
+                                    tracing::warn!("görülen mesaj kaydedilemedi: {e:#}");
                                     true
                                 }
                             };
@@ -366,7 +361,7 @@ async fn run(
                         Ok(AppMsg::Receipt { id }) => {
                             let item = mailbox.mark_delivered(&peer_id, &id).ok().flatten();
                             let was_waiting = awaiting.remove(&id);
-                            emit(SessionEvent::Delivered { id, text: item.map(|i| i.text) });
+                            emit(SessionEvent::Delivered { id, expires_ms: item.as_ref().and_then(OutItem::expires_ms), text: item.map(|i| i.text) });
                             if was_waiting && mode == ChatMode::Deliver && awaiting.is_empty() {
                                 close_at = Some(tokio::time::Instant::now() + DELIVER_GRACE);
                             }

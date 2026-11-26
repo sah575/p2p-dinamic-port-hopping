@@ -377,7 +377,7 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
         hop_core::app::MAX_TEXT
     );
     let peer = contact.peer_id().to_string();
-    let mailbox = Mailbox::new(store.dir());
+    let mailbox = Mailbox::new(store.dir(), &store.load_identity()?);
     let queued = || {
         println!(
             "⏳ kuyrukta: {name} çevrimiçi olunca teslim edilecek (`hop online` açıkken otomatik; \
@@ -428,6 +428,34 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
             Some(NodeEvent::ConnectFailed { error, .. }) => {
                 println!("Bağlantı kurulamadı ({error}).");
             }
+            // Bu kısa oturumda karşının kuyruğu da gelebilir: gelen mesajlar saklanmadığı
+            // için (Faz 5.2) burada gösterilir.
+            Some(
+                e @ NodeEvent::Session {
+                    event: hop_app::chat::SessionEvent::Message { new: true, .. },
+                    ..
+                },
+            ) => crate::ui::print_node_event(&e),
+            Some(_) => {}
+        }
+    }
+    // Karşının bu oturumda gönderdikleri (kuyruğu) gelmeyi bitirsin: gelen mesajlar
+    // saklanmadığı için (Faz 5.2) oturum kapanana ya da kısa süre dolana kadar gösterilir.
+    let grace = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => ev,
+            _ = tokio::time::sleep_until(grace) => None,
+        };
+        match ev {
+            None => break,
+            Some(NodeEvent::SessionDown { peer: p, .. }) if p == peer => break,
+            Some(
+                e @ NodeEvent::Session {
+                    event: hop_app::chat::SessionEvent::Message { new: true, .. },
+                    ..
+                },
+            ) => crate::ui::print_node_event(&e),
             Some(_) => {}
         }
     }

@@ -19,6 +19,7 @@ pub(crate) mod netsim;
 pub mod packet;
 pub mod probe;
 pub mod schedule;
+pub mod sealed;
 pub mod session;
 pub mod stun;
 pub mod turn;

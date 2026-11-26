@@ -104,6 +104,10 @@ fn opts() -> NodeOpts {
     }
 }
 
+fn mailbox_of(dir: &Path) -> Mailbox {
+    Mailbox::new(dir, &Store::new(dir.to_path_buf()).load_identity().unwrap())
+}
+
 fn peer_of(dir: &Path) -> String {
     Store::new(dir.to_path_buf())
         .load_identity()
@@ -188,7 +192,7 @@ async fn one_node_two_sessions_at_once() {
     assert_eq!(got, vec!["anna'ya berk'ten", "anna'ya cem'den"]);
     // Makbuzlar giden kutusunda.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let mb = Mailbox::new(&a);
+    let mb = mailbox_of(&a);
     assert!(mb.undelivered(&pb).unwrap().is_empty());
     assert!(mb.undelivered(&pc).unwrap().is_empty());
     for n in [&na, &nb, &nc] {
@@ -261,8 +265,14 @@ async fn queued_message_delivered_when_friend_comes_online() {
         .then_some(())
     })
     .await;
-    assert!(Mailbox::new(&a).undelivered(&pb).unwrap().is_empty());
-    assert_eq!(Mailbox::new(&b).inbox(&pa).unwrap().len(), 1);
+    assert!(mailbox_of(&a).undelivered(&pb).unwrap().is_empty());
+    // Gelen mesaj diske yazılmaz (Faz 5.2), düğümün geçmişinde durur.
+    let h = nb.history(&pa).await;
+    assert_eq!(
+        (h.len(), h[0].incoming, h[0].text.as_str()),
+        (1, true, "sen yokken")
+    );
+    assert!(!b.join("inbox").exists());
     na.shutdown().await;
     nb.shutdown().await;
 }
@@ -809,4 +819,92 @@ async fn reply_and_ttl_reach_peer_live_and_queued() {
     assert_eq!(r.snippet.chars().count(), hop_core::app::MAX_SNIPPET_CHARS);
     na.shutdown().await;
     nb.shutdown().await;
+}
+
+fn expired_ids(e: &NodeEvent, from: &str) -> Option<Vec<hop_core::app::MsgId>> {
+    match e {
+        NodeEvent::Expired { peer, ids } if peer == from => Some(ids.clone()),
+        _ => None,
+    }
+}
+
+/// Faz 5.2 (K12–K14): mesaj teslimden sonra ömrü dolunca iki tarafta da silinir
+/// (geçmişten ve giden kutusundan); çıkışta teslim edilmişler silinir, teslim
+/// edilmemişler kalır ve sonraki açılışta gider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_expire_on_both_sides_and_on_exit() {
+    let (addr, pin) = start_server().await;
+    let a = user("ttl", "ilke", &addr, pin).await;
+    let b = user("ttl", "jale", &addr, pin).await;
+    let c = user("ttl", "kaan", &addr, pin).await;
+    befriend(&a, &b).await;
+    befriend(&a, &c).await;
+    let (pa, pb, pc) = (peer_of(&a), peer_of(&b), peer_of(&c));
+    let short = || NodeOpts {
+        msg_ttl_s: 2,
+        ..opts()
+    };
+    let (na, mut ea) = Node::start(a.clone(), short()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), short()).await.unwrap();
+    na.connect(&pb, ChatMode::Chat).await.unwrap();
+
+    na.send(&pb, "2 sn sonra yok olacak").await.unwrap();
+    let (_, ttl, _) = wait(&mut eb, "mesaj", |e| message_v2(e, &pa)).await;
+    assert_eq!(ttl, 2);
+    wait(&mut ea, "makbuz", |e| match e {
+        NodeEvent::Session {
+            event: SessionEvent::Delivered { expires_ms, .. },
+            ..
+        } => {
+            assert!(expires_ms.is_some());
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(na.history(&pb).await.len(), 1);
+    assert_eq!(nb.history(&pa).await.len(), 1);
+    let gone_b = wait(&mut eb, "B'de silindi", |e| expired_ids(e, &pa)).await;
+    let gone_a = wait(&mut ea, "A'da silindi", |e| expired_ids(e, &pb)).await;
+    assert_eq!(gone_a, gone_b);
+    assert!(na.history(&pb).await.is_empty());
+    assert!(nb.history(&pa).await.is_empty());
+    assert!(mailbox_of(&a).outbox(&pb).unwrap().is_empty());
+
+    // Süresiz (0) mesaj süreyle silinmez ama çıkışta silinir; C çevrimdışıyken yazılan
+    // mesaj çıkışta kalır.
+    na.set_msg_ttl(0).await;
+    na.send(&pb, "çıkışta silinecek").await.unwrap();
+    wait(&mut eb, "ikinci mesaj", |e| message_v2(e, &pa)).await;
+    wait(&mut ea, "ikinci makbuz", |e| {
+        matches!(
+            e,
+            NodeEvent::Session {
+                event: SessionEvent::Delivered { .. },
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    assert_eq!(
+        na.send(&pc, "kaan çevrimdışı").await.unwrap(),
+        SendOutcome::Queued { delivering: false }
+    );
+    na.shutdown().await;
+    nb.shutdown().await;
+    let mb = mailbox_of(&a);
+    assert!(mb.outbox(&pb).unwrap().is_empty(), "teslim edilmiş silindi");
+    assert_eq!(mb.undelivered(&pc).unwrap().len(), 1, "bekleyen kaldı");
+
+    // Yeniden açılınca geçmiş boş; bekleyen mesaj C gelince teslim edilir.
+    let (na, _ea) = Node::start(a.clone(), short()).await.unwrap();
+    assert!(na.history(&pb).await.is_empty());
+    let (nc, mut ec) = Node::start(c.clone(), short()).await.unwrap();
+    assert_eq!(
+        wait(&mut ec, "kuyruktan", |e| message_from(e, &pa)).await,
+        "kaan çevrimdışı"
+    );
+    na.shutdown().await;
+    nc.shutdown().await;
 }

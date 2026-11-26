@@ -21,12 +21,20 @@ export interface Contact {
 
 export type MsgStatus = "queued" | "sent" | "delivered";
 
+export interface Reply {
+  id: string;
+  snippet: string;
+}
+
 export interface Msg {
   id: string;
   dir: "in" | "out";
   text: string;
   at_ms: number;
   status: MsgStatus | null;
+  reply: Reply | null;
+  /** Silineceği an (ms); null: teslim bekleniyor ya da süresiz (Faz 5.2). */
+  expires_ms: number | null;
 }
 
 export interface PathStatus {
@@ -83,6 +91,8 @@ export interface Detail {
 export interface Settings {
   mode: "auto" | "udp" | "tcp";
   interval_s: number;
+  /** Mesajların teslimden sonraki ömrü (dk, 1–60). */
+  msg_ttl_min: number;
   notifications: boolean;
   preview: boolean;
 }
@@ -114,8 +124,9 @@ export type UiEvent =
   | { type: "session_down"; peer: string; name: string }
   | { type: "connect_failed"; peer: string; name: string; error: string }
   | { type: "started"; peer: string; path: "direct" | "relay"; peer_ip: string; relay: string | null; interval_ms: number }
-  | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number; ttl_s: number; reply: { id: string; snippet: string } | null }
-  | { type: "delivered"; peer: string; id: string }
+  | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number; ttl_s: number; reply: Reply | null; expires_ms: number | null }
+  | { type: "delivered"; peer: string; id: string; expires_ms: number | null }
+  | { type: "expired"; peer: string; ids: string[] }
   | { type: "step"; peer: string; step: number; transport: string; local_port: number | null; peer_port: number }
   | { type: "silent"; peer: string; silent: boolean }
   | { type: "emergency"; peer: string; step: number; level: number }

@@ -29,13 +29,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::chat::{self, ChatMode, SessionCtl, SessionEvent, SessionOpts};
-use crate::messages::{Draft, Mailbox};
+use crate::messages::{now_ms, Draft, Mailbox, OutItem, Status};
 use crate::netwatch::NetChange;
 use crate::store::Store;
 use crate::wan::{self, NatPlan, Wan};
 use hop_core::app::MsgId;
 use hop_core::control::ConfigChanges;
 use hop_core::session::{CloseReason, ConfigEvent, ProposeError};
+use zeroize::Zeroize;
 
 /// Düğüm seçenekleri.
 #[derive(Clone, Copy)]
@@ -58,6 +59,38 @@ pub struct NodeOpts {
 const RECONNECT_TRIES: u32 = 8;
 /// Ağ değişince sinyal bağlantısının sınanma süresi.
 const SIGNAL_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Sohbet geçmişindeki bir mesaj (Faz 5.2). Gelenler yalnızca bellekte, gidenler şifreli
+/// giden kutusunda; ömrü dolunca ya da uygulamadan çıkınca silinir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistMsg {
+    pub id: MsgId,
+    pub incoming: bool,
+    pub text: String,
+    /// Gönderenin yazdığı an (Unix ms).
+    pub at_ms: u64,
+    /// Giden mesajın durumu.
+    pub status: Option<Status>,
+    pub reply: Option<hop_core::app::Reply>,
+    pub ttl_s: u32,
+    /// Silineceği an (Unix ms); `None`: henüz başlamadı (teslim bekleniyor) ya da süresiz.
+    pub expires_ms: Option<u64>,
+}
+
+impl HistMsg {
+    fn outgoing(o: &OutItem) -> Self {
+        Self {
+            id: o.id,
+            incoming: false,
+            text: o.text.clone(),
+            at_ms: o.created_ms,
+            status: Some(o.status),
+            reply: o.reply.clone(),
+            ttl_s: o.ttl_s,
+            expires_ms: o.expires_ms(),
+        }
+    }
+}
 
 /// Düğümden bildirimler.
 #[derive(Debug, Clone)]
@@ -139,6 +172,11 @@ pub enum NodeEvent {
         peer: String,
         name: String,
     },
+    /// Ömrü dolan mesajlar iki tarafta da silindi (Faz 5.2); arayüz kaldırır.
+    Expired {
+        peer: String,
+        ids: Vec<MsgId>,
+    },
 }
 
 /// [`Node::send`] sonucu.
@@ -185,6 +223,13 @@ enum NodeCmd {
         online: bool,
     },
     Network(NetChange),
+    /// Bir kişiyle sohbet geçmişi (bellekteki gelenler + giden kutusu).
+    History {
+        peer: String,
+        reply: oneshot::Sender<Vec<HistMsg>>,
+    },
+    /// Yeni mesajların ömrü (sn).
+    SetMsgTtl(u32),
     Shutdown,
 }
 
@@ -241,8 +286,17 @@ impl Node {
         let (int_tx, int_rx) = mpsc::unbounded_channel();
         let mut opts = opts;
         opts.hello = wan::wan_hello(opts.hello);
+        let mailbox = Mailbox::new(&home, &r.identity);
+        // Önceki çalışmanın teslim edilmiş mesajları kalmaz (K12: çıkışta silinir; çökme
+        // ya da kapanma sırasında silinemediyse burada).
+        if let Err(e) = mailbox.purge_delivered() {
+            tracing::warn!("teslim edilmiş mesajlar silinemedi: {e:#}");
+        }
         let core = Core {
             home,
+            mailbox,
+            inbox: HashMap::new(),
+            out_expiry: Vec::new(),
             opts,
             me: r.identity.peer_id().to_string(),
             clock: MonoClock::new(),
@@ -486,6 +540,29 @@ impl Node {
     }
 
     /// Tüm oturumları kapatır ve sunucudan ayrılır.
+    /// Bir kişiyle sohbet geçmişi, zamana göre sıralı (Faz 5.2: yalnızca bu çalışmanın,
+    /// ömrü dolmamış mesajları).
+    pub async fn history(&self, peer: &str) -> Vec<HistMsg> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmds
+            .send(NodeCmd::History {
+                peer: peer.to_string(),
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Bundan sonra gönderilecek mesajların teslimden sonraki ömrü (sn).
+    pub async fn set_msg_ttl(&self, ttl_s: u32) {
+        let _ = self.cmds.send(NodeCmd::SetMsgTtl(ttl_s)).await;
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.cmds.send(NodeCmd::Shutdown).await;
         // Oturumların CLOSE göndermesi için kısa süre.
@@ -539,6 +616,11 @@ struct Recon {
 
 struct Core {
     home: PathBuf,
+    mailbox: Mailbox,
+    /// Gelen mesajlar (yalnızca bellekte).
+    inbox: HashMap<String, Vec<HistMsg>>,
+    /// Teslim edilmiş giden mesajların silinme zamanları: (kişi, silinme_ms).
+    out_expiry: Vec<(String, u64)>,
     opts: NodeOpts,
     me: String,
     clock: MonoClock,
@@ -569,7 +651,78 @@ impl Core {
     }
 
     fn mailbox(&self) -> Mailbox {
-        Mailbox::new(&self.home)
+        self.mailbox.clone()
+    }
+
+    /// Oturum olayından geçmişi günceller (Faz 5.2).
+    fn record(&mut self, peer: &str, event: &SessionEvent) {
+        match event {
+            SessionEvent::Message {
+                id,
+                text,
+                sent_at_ms,
+                ttl_s,
+                reply,
+                new: true,
+            } => {
+                // Ömür, alıcıda makbuzun gönderildiği an (şimdi) başlar.
+                let expires_ms = (*ttl_s > 0).then(|| now_ms() + u64::from(*ttl_s) * 1000);
+                self.inbox
+                    .entry(peer.to_string())
+                    .or_default()
+                    .push(HistMsg {
+                        id: *id,
+                        incoming: true,
+                        text: text.clone(),
+                        at_ms: *sent_at_ms,
+                        status: None,
+                        reply: reply.clone(),
+                        ttl_s: *ttl_s,
+                        expires_ms,
+                    });
+            }
+            SessionEvent::Delivered {
+                expires_ms: Some(at),
+                ..
+            } => self.out_expiry.push((peer.to_string(), *at)),
+            _ => {}
+        }
+    }
+
+    /// Ömrü dolan mesajları siler ve bildirir.
+    fn expire(&mut self) {
+        let now = now_ms();
+        let mut gone: HashMap<String, Vec<MsgId>> = HashMap::new();
+        for (peer, msgs) in self.inbox.iter_mut() {
+            for m in msgs.iter_mut() {
+                if m.expires_ms.is_some_and(|e| e <= now) {
+                    m.text.zeroize();
+                    gone.entry(peer.clone()).or_default().push(m.id);
+                }
+            }
+            msgs.retain(|m| !m.expires_ms.is_some_and(|e| e <= now));
+        }
+        self.inbox.retain(|_, v| !v.is_empty());
+        let due: Vec<String> = self
+            .out_expiry
+            .iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(p, _)| p.clone())
+            .collect();
+        self.out_expiry.retain(|(_, at)| *at > now);
+        for peer in due {
+            match self.mailbox.purge_expired(&peer, now) {
+                Ok(ids) => gone.entry(peer).or_default().extend(ids),
+                Err(e) => tracing::warn!("süresi dolan mesajlar silinemedi: {e:#}"),
+            }
+        }
+        for (peer, mut ids) in gone {
+            ids.sort();
+            ids.dedup();
+            if !ids.is_empty() {
+                self.emit(NodeEvent::Expired { peer, ids });
+            }
+        }
     }
 
     fn emit(&self, e: NodeEvent) {
@@ -604,6 +757,9 @@ impl Core {
         for peer in initial {
             self.maybe_deliver(&peer);
         }
+        // Süre dolan mesajlar saniyede bir silinir (duvar saatine göre: uykudan sonra da).
+        let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
+        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
@@ -612,11 +768,21 @@ impl Core {
                 },
                 Some(i) = int.recv() => self.on_internal(i),
                 Some(inc) = incoming.recv() => self.on_incoming(inc).await,
+                _ = expiry.tick() => self.expire(),
                 e = sig_events.recv() => match e {
                     Some(e) => if self.on_signal(e) { break },
                     None => break,
                 },
             }
+        }
+        // K12: çıkışta sohbetler silinir (gelenler zaten yalnızca bellekte).
+        for msgs in self.inbox.values_mut() {
+            for m in msgs.iter_mut() {
+                m.text.zeroize();
+            }
+        }
+        if let Err(e) = self.mailbox.purge_delivered() {
+            tracing::warn!("teslim edilmiş mesajlar silinemedi: {e:#}");
         }
         for (_, (ctl, _)) in self.sessions.drain() {
             ctl.close().await;
@@ -680,6 +846,16 @@ impl Core {
                 let _ = reply.send(self.online.contains(&peer));
             }
             NodeCmd::SetMode(m) => self.opts.hello.params.mode = m,
+            NodeCmd::SetMsgTtl(t) => self.opts.msg_ttl_s = t.min(hop_core::app::MAX_TTL_S),
+            NodeCmd::History { peer, reply } => {
+                let mut out: Vec<HistMsg> = self.inbox.get(&peer).cloned().unwrap_or_default();
+                match self.mailbox.outbox(&peer) {
+                    Ok(items) => out.extend(items.iter().map(HistMsg::outgoing)),
+                    Err(e) => tracing::warn!("giden kutusu okunamadı: {e:#}"),
+                }
+                out.sort_by_key(|m| m.at_ms);
+                let _ = reply.send(out);
+            }
             NodeCmd::SetInterval { interval_ms, reply } => {
                 self.opts.hello.params.interval_ms = interval_ms;
                 let _ = reply.send(self.sessions.len());
@@ -948,6 +1124,7 @@ impl Core {
                 self.established(peer, result, mode, waiters, true);
             }
             Internal::Session { peer, event } => {
+                self.record(&peer, &event);
                 // Bir oturumda aralık değişti (bizim ya da karşının önerisi): son değiştiren
                 // kazanır, yeni oturumlar da bu değerle kurulur.
                 if let SessionEvent::Config(ConfigEvent::Applied {
@@ -1079,7 +1256,7 @@ impl Core {
                     c,
                     self.clock,
                     self.opts.session,
-                    self.home.clone(),
+                    self.mailbox(),
                     mode,
                     Some(w),
                 )

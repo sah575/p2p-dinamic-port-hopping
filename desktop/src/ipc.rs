@@ -8,7 +8,8 @@
 //! nickname, doğrulama durumu ve mesajları görür.
 
 use hop_app::chat::SessionEvent;
-use hop_app::messages::{id_hex, InItem, OutItem, Status as OutStatus};
+use hop_app::messages::{id_hex, now_ms, Status as OutStatus};
+use hop_app::node::HistMsg;
 use hop_app::node::{NodeEvent, SendOutcome};
 use hop_app::store::Contact;
 use hop_app::wan::WanNotice;
@@ -64,6 +65,10 @@ pub struct MsgDto {
     pub at_ms: u64,
     /// Giden mesajın durumu: `"queued"` ⏳, `"sent"` ✓, `"delivered"` ✓✓.
     pub status: Option<&'static str>,
+    /// Yanıtladığı mesaj.
+    pub reply: Option<ReplyDto>,
+    /// Silineceği an (ms, Unix; Faz 5.2). `None`: teslim bekleniyor ya da süresiz.
+    pub expires_ms: Option<u64>,
 }
 
 fn status_name(s: OutStatus) -> &'static str {
@@ -75,26 +80,19 @@ fn status_name(s: OutStatus) -> &'static str {
 }
 
 /// Gelen ve giden kutusunu zamana göre birleştirir.
-pub fn history(inbox: Vec<InItem>, outbox: Vec<OutItem>) -> Vec<MsgDto> {
-    let mut v: Vec<MsgDto> = inbox
-        .into_iter()
-        .map(|i| MsgDto {
-            id: id_hex(&i.id),
-            dir: "in",
-            text: i.text,
-            at_ms: i.sent_ms,
-            status: None,
+/// Düğümün geçmişi (zaten sıralı) → arayüz.
+pub fn history(h: Vec<HistMsg>) -> Vec<MsgDto> {
+    h.into_iter()
+        .map(|m| MsgDto {
+            id: id_hex(&m.id),
+            dir: if m.incoming { "in" } else { "out" },
+            text: m.text,
+            at_ms: m.at_ms,
+            status: m.status.map(status_name),
+            reply: m.reply.as_ref().map(ReplyDto::from),
+            expires_ms: m.expires_ms,
         })
-        .chain(outbox.into_iter().map(|o| MsgDto {
-            id: id_hex(&o.id),
-            dir: "out",
-            text: o.text,
-            at_ms: o.created_ms,
-            status: Some(status_name(o.status)),
-        }))
-        .collect();
-    v.sort_by_key(|m| m.at_ms);
-    v
+        .collect()
 }
 
 /// `send` komutunun sonucu.
@@ -226,10 +224,19 @@ pub enum UiEvent {
         ttl_s: u32,
         /// Yanıtladığı mesaj (kimlik + alıntı).
         reply: Option<ReplyDto>,
+        /// Silineceği an (ms, Unix; ömür makbuzla şimdi başlar).
+        expires_ms: Option<u64>,
     },
     Delivered {
         peer: String,
         id: String,
+        /// Silineceği an (ms, Unix).
+        expires_ms: Option<u64>,
+    },
+    /// Ömrü dolan mesajlar silindi (Faz 5.2).
+    Expired {
+        peer: String,
+        ids: Vec<String>,
     },
     /// Port değişti (her adımda).
     Step {
@@ -375,6 +382,10 @@ impl UiEvent {
                 peer: peer.clone(),
                 name: name.clone(),
             },
+            NodeEvent::Expired { peer, ids } => UiEvent::Expired {
+                peer: peer.clone(),
+                ids: ids.iter().map(id_hex).collect(),
+            },
             NodeEvent::Session { peer, name, event } => {
                 return Self::from_session(peer, name, event)
             }
@@ -411,6 +422,7 @@ impl UiEvent {
                 at_ms: *sent_at_ms,
                 ttl_s: *ttl_s,
                 reply: reply.as_ref().map(ReplyDto::from),
+                expires_ms: (*ttl_s > 0).then(|| now_ms() + u64::from(*ttl_s) * 1000),
             },
             SessionEvent::Legacy(text) => UiEvent::Message {
                 peer,
@@ -419,11 +431,13 @@ impl UiEvent {
                 text: text.clone(),
                 ttl_s: 0,
                 reply: None,
+                expires_ms: None,
                 at_ms: hop_app::messages::now_ms(),
             },
-            SessionEvent::Delivered { id, .. } => UiEvent::Delivered {
+            SessionEvent::Delivered { id, expires_ms, .. } => UiEvent::Delivered {
                 peer,
                 id: id_hex(id),
+                expires_ms: *expires_ms,
             },
             SessionEvent::Step {
                 step,
@@ -522,9 +536,10 @@ mod tests {
                     id: "cd".into(),
                     snippet: "selam".into(),
                 }),
+                expires_ms: Some(9),
             }),
             json!({"type": "message", "peer": "P", "name": "ali", "id": "ab", "text": "merhaba", "at_ms": 5,
-                   "ttl_s": 300, "reply": {"id": "cd", "snippet": "selam"}})
+                   "ttl_s": 300, "reply": {"id": "cd", "snippet": "selam"}, "expires_ms": 9})
         );
         assert_eq!(
             j(&UiEvent::Step {
@@ -570,51 +585,45 @@ mod tests {
     }
 
     #[test]
-    fn history_merges_by_time() {
-        let id = |b: u8| [b; 16];
-        let h = history(
-            vec![InItem {
-                id: id(1),
-                sent_ms: 20,
-                received_ms: 21,
+    fn history_dto() {
+        let h = history(vec![
+            HistMsg {
+                id: [2; 16],
+                incoming: false,
+                text: "ilk".into(),
+                at_ms: 10,
+                status: Some(OutStatus::Delivered),
+                reply: None,
+                ttl_s: 300,
+                expires_ms: Some(310_010),
+            },
+            HistMsg {
+                id: [1; 16],
+                incoming: true,
                 text: "gelen".into(),
-            }],
-            vec![
-                OutItem {
-                    id: id(2),
-                    created_ms: 10,
-                    status: OutStatus::Delivered,
-                    delivered_ms: Some(11),
-                    text: "ilk".into(),
-                    ttl_s: 0,
-                    reply: None,
-                },
-                OutItem {
-                    id: id(3),
-                    created_ms: 30,
-                    status: OutStatus::Queued,
-                    delivered_ms: None,
-                    text: "son".into(),
-                    ttl_s: 0,
-                    reply: None,
-                },
-            ],
-        );
-        let v: Vec<(&str, &str, Option<&str>)> = h
-            .iter()
-            .map(|m| (m.dir, m.text.as_str(), m.status))
-            .collect();
-        assert_eq!(
-            v,
-            vec![
-                ("out", "ilk", Some("delivered")),
-                ("in", "gelen", None),
-                ("out", "son", Some("queued")),
-            ]
-        );
+                at_ms: 20,
+                status: None,
+                reply: Some(hop_core::app::Reply::new([2; 16], "ilk")),
+                ttl_s: 300,
+                expires_ms: Some(320_000),
+            },
+        ]);
         assert_eq!(
             j(&h[0]),
-            json!({"id": "01010101010101010101010101010101".replace("01", "02"), "dir": "out", "text": "ilk", "at_ms": 10, "status": "delivered"})
+            json!({"id": "02".repeat(16), "dir": "out", "text": "ilk", "at_ms": 10, "status": "delivered",
+                   "reply": null, "expires_ms": 310010})
+        );
+        assert_eq!(
+            j(&h[1]),
+            json!({"id": "01".repeat(16), "dir": "in", "text": "gelen", "at_ms": 20, "status": null,
+                   "reply": {"id": "02".repeat(16), "snippet": "ilk"}, "expires_ms": 320000})
+        );
+        assert_eq!(
+            j(&UiEvent::Expired {
+                peer: "P".into(),
+                ids: vec!["ab".into()]
+            }),
+            json!({"type": "expired", "peer": "P", "ids": ["ab"]})
         );
     }
 }

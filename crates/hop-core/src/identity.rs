@@ -179,6 +179,18 @@ impl Identity {
         &self.public
     }
 
+    /// Bu cihazda veri saklamak için anahtar (Faz 5.2: şifreli giden kutusu, arşiv).
+    /// Kimlik sırrından HKDF ile türetilir; `label` farklı kullanımları ayırır. Kimlik
+    /// zaten işletim sisteminin anahtar zincirinde durduğu için ek bir sır gerekmez.
+    pub fn storage_key(&self, label: &str) -> Zeroizing<[u8; 32]> {
+        let seed = Zeroizing::new(self.signing.to_bytes());
+        let hk = hkdf::Hkdf::<Sha256>::new(Some(b"hop/v2 storage"), seed.as_ref());
+        let mut out = Zeroizing::new([0u8; 32]);
+        hk.expand(label.as_bytes(), out.as_mut())
+            .expect("32 bayt HKDF sınırının altında");
+        out
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.public.peer_id()
     }

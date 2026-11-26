@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use hop_app::chat::{ChatMode, SessionOpts};
-use hop_app::messages::Mailbox;
 use hop_app::node::{Node, NodeEvent, NodeOpts};
 use hop_app::store::Store;
 use hop_core::config::SessionParams;
@@ -75,7 +74,7 @@ fn node_opts(settings: &setup::Settings) -> NodeOpts {
         accept_incoming: true,
         auto_deliver: true,
         watch_network: true,
-        msg_ttl_s: hop_app::messages::DEFAULT_TTL_S,
+        msg_ttl_s: settings.msg_ttl_min.saturating_mul(60),
     }
 }
 
@@ -114,10 +113,9 @@ async fn contacts(state: St<'_>) -> Result<Vec<ContactDto>, String> {
 
 #[tauri::command]
 async fn history(state: St<'_>, peer: String) -> Result<Vec<MsgDto>, String> {
-    let mb = Mailbox::new(&state.home);
-    let inbox = mb.inbox(&peer).map_err(|e| format!("{e:#}"))?;
-    let outbox = mb.outbox(&peer).map_err(|e| format!("{e:#}"))?;
-    Ok(ipc::history(inbox, outbox))
+    // Faz 5.2: geçmiş yalnızca çalışan düğümde (gelenler bellekte, gidenler şifreli).
+    let n = node(&state).await?;
+    Ok(ipc::history(n.history(&peer).await))
 }
 
 #[tauri::command]

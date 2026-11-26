@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { api, errText, type Contact } from "./api";
-  import { statusMark, timeText, type Model } from "./state";
+  import { remainingText, statusMark, timeText, type Model } from "./state";
   import PathPanel from "./PathPanel.svelte";
 
   let {
@@ -25,6 +25,13 @@
 
   const path = $derived(contact ? model.paths[contact.peer_id] : undefined);
   const online = $derived(contact ? (model.online[contact.peer_id] ?? contact.online) : false);
+
+  // Kalan süre göstergesi için saat (5 sn'de bir).
+  let now = $state(Date.now());
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now()), 5000);
+    return () => clearInterval(t);
+  });
 
   // Yeni mesajda en alta kaydır.
   $effect(() => {
@@ -89,10 +96,17 @@
       {#each model.messages as m (m.id + m.dir)}
         <li class={m.dir}>
           <span class="text">{m.text}</span>
-          <span class="meta">{timeText(m.at_ms)} {m.dir === "out" ? statusMark(m.status) : ""}</span>
+          {#if m.reply}<span class="quote">{m.reply.snippet}</span>{/if}
+          <span class="meta">
+            {#if m.expires_ms != null}<span class="ttl" title="Bu kadar süre sonra iki tarafta da silinir">⏱ {remainingText(m.expires_ms, now)}</span>{/if}
+            {timeText(m.at_ms)} {m.dir === "out" ? statusMark(m.status) : ""}
+          </span>
         </li>
       {:else}
-        <li class="none muted">Henüz mesaj yok. Mesajlar uçtan uca şifreli; sunucu içeriği göremez.</li>
+        <li class="none muted">
+          Henüz mesaj yok. Mesajlar uçtan uca şifreli ve sunucuda tutulmaz; teslimden sonra (Ayarlar'daki süre kadar)
+          iki tarafta da silinir, uygulamadan çıkınca da silinir. Karşı tarafın ekran görüntüsü almasını engellemez.
+        </li>
       {/each}
     </ol>
 
@@ -120,6 +134,8 @@
   li.out { align-self: flex-end; background: var(--accent); color: #fff; }
   li.none { align-self: center; background: transparent; max-width: none; text-align: center; }
   .text { white-space: pre-wrap; word-break: break-word; }
-  .meta { align-self: flex-end; font-size: 10px; opacity: 0.7; }
+  .meta { align-self: flex-end; font-size: 10px; opacity: 0.7; display: flex; gap: 6px; }
+  .ttl { font-family: var(--mono); }
+  .quote { font-size: 12px; opacity: 0.8; border-left: 3px solid currentColor; padding: 2px 8px; margin-bottom: 2px; white-space: pre-wrap; word-break: break-word; }
   form { display: flex; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); background: var(--surface); }
 </style>

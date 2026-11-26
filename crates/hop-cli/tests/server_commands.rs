@@ -322,7 +322,8 @@ async fn offline_queue_and_delivery_receipts() {
     let outbox = ok(&a, &["outbox"]).await;
     let queued = outbox.lines().filter(|l| l.starts_with("  ⏳")).count();
     assert_eq!(queued, 2, "{outbox}");
-    assert!(ok(&b, &["inbox"]).await.contains("Gelen mesaj yok"));
+    // Faz 5.2: gelen mesajlar saklanmaz; `hop inbox` bunu söyler.
+    assert!(ok(&b, &["inbox"]).await.contains("artık saklanmıyor"));
 
     // Alice çevrimiçi bekler; Bob (çevrimdışı) ona mesaj gönderir: hemen teslim.
     let mut alice = Proc::spawn(&a, &["online", "--interval", "2"]);
@@ -335,20 +336,13 @@ async fn offline_queue_and_delivery_receipts() {
     let mut bob = Proc::spawn(&b, &["online", "--interval", "2"]);
     bob.wait_for("Çevrimiçi @bob").await;
 
-    // Bob'un tarafında iki kuyruk mesajı görünür (birinin gelmesi yetmez).
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let inbox = ok(&b, &["inbox", "alice"]).await;
-        if inbox.contains("kuyruk bir") && inbox.contains("kuyruk iki 👋") {
-            // Her mesaj bir kez (yeniden gönderilse bile çift kayıt yok).
-            assert_eq!(inbox.matches("kuyruk bir").count(), 1, "{inbox}");
-            break;
+    // Bob'un tarafında iki kuyruk mesajı görünür (gelenler diske yazılmaz, `hop online`
+    // ekrana basar; çift gösterilmemesi birim testlerinde).
+    // Kuyruk, Bob'un kısa `hop send` oturumunda da gelmiş olabilir (orada da basılır).
+    for text in ["kuyruk bir", "kuyruk iki 👋"] {
+        if !sent.contains(text) {
+            bob.wait_for(&format!("[alice] {text}")).await;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "kuyruk teslim edilmedi:\n{inbox}"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     // Alice'in giden kutusunda hepsi ✓✓ olur.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -369,9 +363,8 @@ async fn offline_queue_and_delivery_receipts() {
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    // Bob'un giden kutusundaki mesaj da teslim edildi.
-    assert!(ok(&b, &["outbox"]).await.contains("✓✓"));
-    assert!(ok(&a, &["inbox", "bob"]).await.contains("bob'dan hemen"));
+    // Bob'un `hop send`'i bitti: teslim edilmiş mesajı çıkışta silindi (K12).
+    assert!(ok(&b, &["outbox"]).await.contains("Giden kutusu boş"));
     drop(alice);
     drop(bob);
 
@@ -379,7 +372,8 @@ async fn offline_queue_and_delivery_receipts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for d in [a.join("outbox"), b.join("inbox")] {
+        assert!(!b.join("inbox").exists());
+        for d in [a.join("outbox"), b.join("seen")] {
             assert_eq!(
                 std::fs::metadata(&d).unwrap().permissions().mode() & 0o777,
                 0o700
@@ -405,7 +399,7 @@ async fn live_chat_messages_get_receipts_and_history() {
     alice.wait_for("Bağlandı: bob").await;
     alice.send("canlı mesaj");
     bob.wait_for("[alice] canlı mesaj").await;
-    // Canlı mesaj da makbuzla ✓✓ olur ve Bob'un gelen kutusunda kalır.
+    // Canlı mesaj da makbuzla ✓✓ olur.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let out = ok(&a, &["outbox"]).await;
@@ -415,7 +409,8 @@ async fn live_chat_messages_get_receipts_and_history() {
         assert!(std::time::Instant::now() < deadline, "{out}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(ok(&b, &["inbox"]).await.contains("[alice] canlı mesaj"));
+    // Gelen mesaj diske yazılmaz (Faz 5.2).
+    assert!(!b.join("inbox").exists());
     // Oturum bitince `hop online` kapanmaz, beklemeye devam eder.
     alice.send("/quit");
     bob.wait_for("beklemeye devam").await;

@@ -40,6 +40,8 @@ pub struct Settings {
     pub mode: String,
     /// Port değiştirme aralığı (sn, 5–60).
     pub interval_s: u32,
+    /// Mesajların teslimden sonraki ömrü (dk; Faz 5.2, K12).
+    pub msg_ttl_min: u32,
     /// Pencere odakta değilken gelen mesaja bildirim.
     pub notifications: bool,
     /// Bildirimde mesaj içeriği gösterilsin mi (kilit ekranı gizliliği).
@@ -51,6 +53,7 @@ impl Default for Settings {
         Self {
             mode: "auto".into(),
             interval_s: 10,
+            msg_ttl_min: 5,
             notifications: true,
             preview: true,
         }
@@ -83,6 +86,9 @@ impl Settings {
         if !matches!(self.mode.as_str(), "auto" | "udp" | "tcp") {
             return Err("mod auto, udp ya da tcp olmalı".into());
         }
+        if !(1..=60).contains(&self.msg_ttl_min) {
+            return Err("mesaj ömrü 1–60 dk olmalı".into());
+        }
         if !(MIN_INTERVAL_S..=MAX_INTERVAL_S).contains(&self.interval_s) {
             return Err("port değiştirme aralığı 5–60 sn olmalı".into());
         }
@@ -111,6 +117,9 @@ pub async fn set_settings(state: St<'_>, settings: Settings) -> Result<usize, St
     if let Some(n) = state.node.lock().await.clone() {
         if old.mode() != settings.mode() {
             n.set_mode(settings.mode()).await;
+        }
+        if old.msg_ttl_min != settings.msg_ttl_min {
+            n.set_msg_ttl(settings.msg_ttl_min * 60).await;
         }
         if old.interval_s != settings.interval_s {
             sent = n.set_interval(settings.interval_s * 1000).await;
