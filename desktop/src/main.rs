@@ -15,6 +15,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod ipc;
 mod setup;
 
@@ -361,7 +362,11 @@ fn main() {
             setup::contact_detail,
             setup::set_verified,
             setup::app_info,
-            setup::set_nickname
+            setup::set_nickname,
+            archive::archive_add,
+            archive::archive_ids,
+            archive::archive_list,
+            archive::archive_remove
         ])
         .setup(move |app| {
             // Tepsi: pencere kapalıyken de çevrimiçi kalındığını gösterir.

@@ -7,6 +7,7 @@
 //! üzerine ince birer kabuktur.
 
 pub mod account;
+pub mod archive;
 pub mod chat;
 pub mod messages;
 pub mod netwatch;

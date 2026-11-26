@@ -33,7 +33,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | 5.1 (#57) ✅ | **Mesaj biçimi v2:** `TEXT` başlığına bayraklar, süre (`ttl_s`), isteğe bağlı yanıt (`reply_to` kimlik + parça); eski biçim okunmaya devam eder | — | 1 gün |
 | 5.2 (#58) ✅ | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
 | 5.3 (#59) ✅ | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
-| 5.4 (#60) | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
+| 5.4 (#60) ✅ | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
 | 5.5 (#61) | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
 | 5.6 (#62) | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
 | 5.7 (#63) | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
@@ -64,6 +64,14 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - Balonda alıntı (sahibi: "Sen" ya da kişinin adı; asıl mesaj silinmişse yalnızca alıntı). Alıntıya tıklayınca asıl mesaja kaydırır ve kısa süre vurgular; silinmişse "süresi dolmuş" uyarısı.
 - `send` komutu `reply: {id, text}` alır; alıntı çekirdekte 200 karaktere kısaltılır (arayüz önizlemesi aynı kuralla, emoji bölünmez).
 - Testler: IPC (yanıt ayrıştırma/kısaltma, hatalı kimlik), arayüz durum mantığı (kısaltma, alıntı sahibi); arayüz sahte arka uçla tarayıcıda denendi (menü, çubuk, gönderim, alıntıya atlama, silinmiş alıntı uyarısı). Yanıtın karşıya ulaşması 5.1'in düğüm testinde.
+
+## 3.4 5.4 Yerel şifreli arşiv (yapıldı, 2026-11-26, #60)
+
+- `hop_app::archive`: tek dosya `~/.hop/archive`, `hop_core::sealed` ile şifreli, anahtar `Identity::storage_key("archive")` (giden kutusu anahtarından ayrı). Kişi + kimlik başına tekil; en çok 10 000 mesaj. Arşiv süreli silmeden ve çıkıştaki silmeden muaf; sunucuya ya da karşıya hiçbir şey gitmez.
+- Masaüstü: mesaj menüsünde **★ Arşivle** ve **☐ Seç…** (onay kutularıyla birden çok mesaj, alttaki çubukta "N mesaj seçildi · ★ Arşivle · İptal"); arşivlenmiş mesajda ★. Kenar çubuğunda ★ **Arşiv** ekranı: arama (Türkçe büyük/küçük harf), kişiye göre süzme, alıntılar, tek tek silme.
+- Komutlar: `archive_add` (mesaj düğümün geçmişinden alınır; süresi dolduysa hata), `archive_ids`, `archive_list`, `archive_remove`.
+- Testler: arşiv birim testi (ekleme/tekil/şifreli/başka kimlikle ve giden kutusu anahtarıyla açılmaz/silme), IPC biçimi; arayüz sahte arka uçla tarayıcıda denendi (tek arşivleme + ★, seçimle iki mesaj, arşiv ekranı, "KIZILAY" → "Kızılay" araması, silme, doğru çağrılar).
+- Not: tam test takımında bir kez `wake_reconnects_chat` zaman aşımı (yük altında); tek başına 4/4, dosya 3/3 geçti — tekrar ederse incelenecek.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

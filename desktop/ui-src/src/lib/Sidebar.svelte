@@ -9,6 +9,7 @@
     onSelect,
     onAdd,
     onSettings,
+    onArchive,
   }: {
     contacts: Contact[];
     model: Model;
@@ -16,6 +17,7 @@
     onSelect: (peer: string) => void;
     onAdd: () => void;
     onSettings: () => void;
+    onArchive: () => void;
   } = $props();
 
   // Çevrimiçiler üstte, sonra ada göre.
@@ -37,6 +39,7 @@
         <div class="label">{model.serverOnline ? "çevrimiçi" : "bağlanılıyor…"}</div>
       </div>
     </div>
+    <button class="ghost icon" title="Arşiv" aria-label="Arşiv" onclick={onArchive}>★</button>
     <button class="ghost icon" title="Ayarlar" aria-label="Ayarlar" onclick={onSettings}>⚙</button>
   </header>
 

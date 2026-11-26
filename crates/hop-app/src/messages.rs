@@ -351,7 +351,7 @@ impl Mailbox {
     }
 }
 
-fn parse_id(s: &str) -> Result<MsgId> {
+pub(crate) fn parse_id(s: &str) -> Result<MsgId> {
     HEXLOWER
         .decode(s.as_bytes())
         .ok()
@@ -359,7 +359,7 @@ fn parse_id(s: &str) -> Result<MsgId> {
         .context("geçersiz mesaj kimliği")
 }
 
-fn parse_text(s: &str) -> Result<String> {
+pub(crate) fn parse_text(s: &str) -> Result<String> {
     Ok(String::from_utf8(BASE64URL_NOPAD.decode(s.as_bytes())?)?)
 }
 
@@ -423,7 +423,7 @@ fn list_dir(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Atomik yazma (geçici dosya + yeniden adlandırma), 0600; klasör 0700.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().expect("dosyanın klasörü var");
     fs::create_dir_all(dir)?;
     let tmp = path.with_extension("tmp");

@@ -26,6 +26,18 @@ export interface Reply {
   snippet: string;
 }
 
+/** Arşivdeki mesaj (Faz 5.4; yalnızca bu cihazda, şifreli). */
+export interface ArchItem {
+  peer: string;
+  name: string;
+  id: string;
+  dir: "in" | "out";
+  text: string;
+  at_ms: number;
+  archived_ms: number;
+  reply: Reply | null;
+}
+
 export interface Msg {
   id: string;
   dir: "in" | "out";
@@ -165,6 +177,10 @@ export const api = {
   respond: (peerId: string, accept: boolean) => invoke<string | null>("respond", { peerId, accept }),
   contactDetail: (peerId: string) => invoke<Detail>("contact_detail", { peerId }),
   setVerified: (peerId: string, verified: boolean) => invoke<void>("set_verified", { peerId, verified }),
+  archiveAdd: (peer: string, ids: string[]) => invoke<number>("archive_add", { peer, ids }),
+  archiveIds: (peer: string) => invoke<string[]>("archive_ids", { peer }),
+  archiveList: () => invoke<ArchItem[]>("archive_list"),
+  archiveRemove: (peer: string, ids: string[]) => invoke<number>("archive_remove", { peer, ids }),
   /** Dönüş: kaydedilen (küçük harfli) kullanıcı adı. */
   setNickname: (nickname: string) => invoke<string>("set_nickname", { nickname }),
   getSettings: () => invoke<Settings>("get_settings"),

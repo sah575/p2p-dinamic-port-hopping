@@ -9,12 +9,13 @@
   import AddFriend from "./lib/AddFriend.svelte";
   import ContactInfo from "./lib/ContactInfo.svelte";
   import Settings from "./lib/Settings.svelte";
+  import ArchiveView from "./lib/Archive.svelte";
 
   let setup = $state<SetupInfo | null>(null);
   let model = $state<Model>(emptyModel());
   let contacts = $state<Contact[]>([]);
   let me = $state<{ peer_id: string | null; nickname: string | null }>({ peer_id: null, nickname: null });
-  let dialog = $state<"add" | "info" | "settings" | null>(null);
+  let dialog = $state<"add" | "info" | "settings" | "archive" | null>(null);
   let toasts = $state<{ id: number; text: string }[]>([]);
   let toastId = 0;
 
@@ -99,6 +100,7 @@
       onSelect={choose}
       onAdd={() => (dialog = "add")}
       onSettings={() => (dialog = "settings")}
+      onArchive={() => (dialog = "archive")}
     />
     <Chat
       contact={selectedContact}
@@ -123,6 +125,8 @@
   <ContactInfo peer={selectedContact.peer_id} onClose={() => { dialog = null; refreshContacts(); }} onToast={toast} />
 {:else if dialog === "settings"}
   <Settings onClose={() => (dialog = null)} onToast={toast} />
+{:else if dialog === "archive"}
+  <ArchiveView onClose={() => { dialog = null; model.selected && choose(model.selected); }} onToast={toast} />
 {/if}
 
 <div class="toasts" aria-live="polite">

@@ -28,16 +28,62 @@
   /** Sağ tık / basılı tutma menüsü. */
   let menu = $state<{ x: number; y: number; msg: Msg } | null>(null);
   let flashId = $state<string | null>(null);
+  /** Arşivlenmiş mesaj kimlikleri (★; Faz 5.4). */
+  let archived = $state<Set<string>>(new Set());
+  /** Seçim kipi: birden çok mesajı arşivlemek için. */
+  let selecting = $state(false);
+  let picked = $state<Set<string>>(new Set());
 
   const path = $derived(contact ? model.paths[contact.peer_id] : undefined);
   const online = $derived(contact ? (model.online[contact.peer_id] ?? contact.online) : false);
 
-  // Kişi değişince yanıt ve menü sıfırlanır.
+  // Kişi değişince yanıt, menü ve seçim sıfırlanır; arşiv işaretleri yüklenir.
   $effect(() => {
-    void contact?.peer_id;
+    const peer = contact?.peer_id;
     replyTo = null;
     menu = null;
+    selecting = false;
+    picked = new Set();
+    archived = new Set();
+    if (peer) loadArchived(peer);
   });
+
+  async function loadArchived(peer: string) {
+    try {
+      const ids = await api.archiveIds(peer);
+      if (contact?.peer_id === peer) archived = new Set(ids);
+    } catch {
+      // Arşiv okunamazsa yalnızca ★ görünmez.
+    }
+  }
+
+  async function archiveIds(ids: string[]) {
+    if (!contact || !ids.length) return;
+    const peer = contact.peer_id;
+    try {
+      const n = await api.archiveAdd(peer, ids);
+      archived = new Set([...archived, ...ids]);
+      onError(n ? `★ ${n} mesaj arşivlendi (yalnızca bu cihazda)` : "Zaten arşivde");
+    } catch (err) {
+      onError(errText(err));
+    }
+    selecting = false;
+    picked = new Set();
+  }
+
+  function startSelect(m: Msg) {
+    menu = null;
+    selecting = true;
+    picked = new Set(canReply(m) ? [m.id] : []);
+  }
+
+  function togglePick(m: Msg) {
+    if (!selecting || !canReply(m)) return;
+    const p = new Set(picked);
+    if (p.has(m.id)) p.delete(m.id);
+    else p.add(m.id);
+    picked = p;
+  }
 
   // Yanıtlanan mesajın süresi dolup silinirse yanıt çubuğu da kalkar.
   $effect(() => {
@@ -150,7 +196,10 @@
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape") {
       if (menu) menu = null;
-      else if (replyTo) replyTo = null;
+      else if (selecting) {
+        selecting = false;
+        picked = new Set();
+      } else if (replyTo) replyTo = null;
     }
   }
 </script>
@@ -185,12 +234,20 @@
         <li
           class={m.dir}
           class:flash={flashId === m.id}
+          class:picked={picked.has(m.id)}
+          class:selecting
           data-id={m.id}
           oncontextmenu={(e) => openMenu(e, m)}
           onpointerdown={(e) => pressStart(e, m)}
           onpointerup={pressEnd}
           onpointerleave={pressEnd}
         >
+          {#if selecting && canReply(m)}
+            <label class="pick">
+              <input type="checkbox" checked={picked.has(m.id)} onchange={() => togglePick(m)} aria-label="Mesajı seç" />
+              seç
+            </label>
+          {/if}
           {#if m.reply}
             {@const who = quoteAuthor(m.reply.id, model.messages, contact.name)}
             <button class="quote" type="button" onclick={() => jumpTo(m.reply!.id)} title="Asıl mesaja git">
@@ -200,10 +257,11 @@
           {/if}
           <span class="text">{m.text}</span>
           <span class="meta">
+            {#if archived.has(m.id)}<span class="star" title="Arşivde (bu cihazda kalır)">★</span>{/if}
             {#if m.expires_ms != null}<span class="ttl" title="Bu kadar süre sonra iki tarafta da silinir">⏱ {remainingText(m.expires_ms, now)}</span>{/if}
             {timeText(m.at_ms)} {m.dir === "out" ? statusMark(m.status) : ""}
           </span>
-          {#if canReply(m)}
+          {#if canReply(m) && !selecting}
             <button class="reply-btn" type="button" onclick={() => startReply(m)} aria-label="Yanıtla" title="Yanıtla">↩</button>
           {/if}
         </li>
@@ -220,10 +278,20 @@
       <div class="menu" role="menu" style:left="{menu.x}px" style:top="{menu.y}px">
         {#if canReply(menu.msg)}<button role="menuitem" onclick={() => startReply(menu!.msg)}>↩ Yanıtla</button>{/if}
         <button role="menuitem" onclick={() => copy(menu!.msg)}>⧉ Kopyala</button>
+        {#if canReply(menu.msg)}
+          <button role="menuitem" onclick={() => archiveIds([menu!.msg.id])}>★ Arşivle</button>
+          <button role="menuitem" onclick={() => startSelect(menu!.msg)}>☐ Seç…</button>
+        {/if}
       </div>
     {/if}
 
-    {#if replyTo}
+    {#if selecting}
+      <div class="reply-bar">
+        <div class="reply-body"><span class="who">{picked.size} mesaj seçildi</span><span class="snip">Arşivlenecek mesajları işaretle</span></div>
+        <button disabled={!picked.size} onclick={() => archiveIds([...picked])}>★ Arşivle</button>
+        <button class="ghost" onclick={() => { selecting = false; picked = new Set(); }}>İptal</button>
+      </div>
+    {:else if replyTo}
       <div class="reply-bar">
         <div class="reply-body">
           <span class="who">{replyTo.dir === "out" ? "Sen" : contact.name}</span>
@@ -257,6 +325,10 @@
   li.out { align-self: flex-end; background: var(--accent); color: #fff; }
   li.none { align-self: center; background: transparent; max-width: none; text-align: center; }
   li.flash { box-shadow: 0 0 0 3px #fbbf24; }
+  .pick { display: flex; gap: 6px; align-items: center; font-size: 11px; opacity: 0.85; cursor: pointer; }
+  .pick input { width: auto; flex: none; margin: 0; padding: 0; }
+  li.picked { box-shadow: 0 0 0 2px #fbbf24; }
+  .star { color: #fbbf24; opacity: 1; }
   .text { white-space: pre-wrap; word-break: break-word; }
   .meta { align-self: flex-end; font-size: 10px; opacity: 0.7; display: flex; gap: 6px; }
   .ttl { font-family: var(--mono); }
