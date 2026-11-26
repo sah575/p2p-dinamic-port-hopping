@@ -15,6 +15,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ✅ Bitti (3.1–3.10) |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | 🟡 Sürüyor (4.1–4.6 tamam, 4.7 kaldı) |
 | **Faz 5** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
+| **Faz 6** — Mesajlaşma özellikleri | Kalıcı olmayan (süreli) mesajlar + yerel arşiv, mesaja yanıt (WhatsApp gibi basılı tut → yanıtla), P2P dosya aktarımı (sunucuda durmaz), sesli mesaj, sesli arama | ⚪ Planlanacak (sıra: Android'den önce mi sonra mı — karar bekliyor) |
 
 ---
 
