@@ -168,6 +168,16 @@ enum Cmd {
     Online {
         #[command(flatten)]
         session: SessionArgs,
+        /// Gelen dosyaları sormadan bu klasöre kaydet (verilmezse dosya teklifleri reddedilir)
+        #[arg(long, value_name = "KLASÖR")]
+        accept_files: Option<std::path::PathBuf>,
+    },
+    /// Arkadaşa dosya gönderir (P2P; iki taraf da çevrimiçi olmalı, sunucuda durmaz)
+    Sendfile {
+        /// Kişi adı
+        name: String,
+        /// Dosya yolu
+        path: std::path::PathBuf,
     },
     /// Mesaj gönderir: karşı taraf çevrimiçiyse hemen, değilse kuyruğa (⏳) alır
     Send {
@@ -455,7 +465,11 @@ async fn main() -> Result<()> {
         Cmd::Nat => remote::nat(&store).await?,
         Cmd::Qr => remote::qr(&store).await?,
         Cmd::Scan { link } => remote::scan(&store, &link).await?,
-        Cmd::Online { session } => remote::online(&store, session).await?,
+        Cmd::Online {
+            session,
+            accept_files,
+        } => remote::online(&store, session, accept_files).await?,
+        Cmd::Sendfile { name, path } => remote::sendfile(&store, &name, path).await?,
         Cmd::Send { name, text } => remote::send(&store, &name, &text.join(" ")).await?,
         Cmd::Outbox => print_outbox(&store)?,
         Cmd::Inbox { name } => print_inbox(&store, name.as_deref())?,

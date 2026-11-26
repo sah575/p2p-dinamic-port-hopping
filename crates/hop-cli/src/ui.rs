@@ -16,6 +16,29 @@ use crate::{changes_text, parse_config_command, print_help, reject_text};
 /// Oturum olayını yazar. `interactive`: sohbet (teslim kipinde bağlantı satırları yazılmaz).
 pub fn print_session_event(peer: &str, ev: &SessionEvent, interactive: bool) {
     match ev {
+        SessionEvent::FileOffered { name, size, .. } => {
+            println!("[{peer}] 📎 dosya gönderiyor: {name} ({})", hop_app::files::human(*size))
+        }
+        SessionEvent::FileSending { name, size, .. } => {
+            println!("📎 {name} ({}) teklif edildi; karşı tarafın kabulü bekleniyor", hop_app::files::human(*size))
+        }
+        SessionEvent::FileProgress { done, size, incoming, .. } => {
+            let pct = done * 100 / (*size).max(1);
+            if pct % 10 == 0 || done == size {
+                println!("  {} %{pct} ({} / {})", if *incoming { "↓" } else { "↑" }, hop_app::files::human(*done), hop_app::files::human(*size));
+            }
+        }
+        SessionEvent::FileDone { name, incoming: true, path, .. } => println!(
+            "[{peer}] ✓ dosya alındı ve doğrulandı: {}",
+            path.as_ref().map_or(name.clone(), |p| p.display().to_string())
+        ),
+        SessionEvent::FileDone { name, incoming: false, .. } => {
+            println!("✓ {name} karşıya ulaştı ve doğrulandı")
+        }
+        SessionEvent::FileFailed { reason, incoming, .. } => println!(
+            "✗ dosya {}: {reason}",
+            if *incoming { "alınamadı" } else { "gönderilemedi" }
+        ),
         SessionEvent::Started {
             peer: id,
             wan,

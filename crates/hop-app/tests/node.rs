@@ -101,6 +101,7 @@ fn opts() -> NodeOpts {
         auto_deliver: true,
         watch_network: false,
         msg_ttl_s: hop_app::messages::DEFAULT_TTL_S,
+        accept_files_dir: None,
     }
 }
 
@@ -914,4 +915,116 @@ async fn messages_expire_on_both_sides_and_on_exit() {
     );
     na.shutdown().await;
     nc.shutdown().await;
+}
+
+fn file_event(e: &NodeEvent, from: &str) -> Option<SessionEvent> {
+    match e {
+        NodeEvent::Session { peer, event, .. }
+            if peer == from
+                && matches!(
+                    event,
+                    SessionEvent::FileOffered { .. }
+                        | SessionEvent::FileDone { .. }
+                        | SessionEvent::FileFailed { .. }
+                ) =>
+        {
+            Some(event.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Faz 5.5: dosya P2P gider, alıcıda doğrulanıp kaydedilir; aktarım sürerken sohbet
+/// mesajı beklemez; ret gönderene bildirilir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_transfer_end_to_end() {
+    use hop_core::app::FileKind;
+    let (addr, pin) = start_server().await;
+    let a = user("file", "lale", &addr, pin).await;
+    let b = user("file", "mert", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let inbox = b.join("gelen");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(
+        b.clone(),
+        NodeOpts {
+            accept_files_dir: Some(inbox.clone()),
+            ..opts()
+        },
+    )
+    .await
+    .unwrap();
+    wait(&mut ea, "B çevrimiçi", |e| {
+        matches!(e, NodeEvent::Presence { online: true, .. }).then_some(())
+    })
+    .await;
+
+    let src = a.join("rapor ünicode.bin");
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    let t0 = std::time::Instant::now();
+    let fid = na
+        .send_file(&pb, src.clone(), FileKind::File)
+        .await
+        .unwrap();
+    // Aktarım sürerken sohbet mesajı.
+    na.send(&pb, "dosya geliyor").await.unwrap();
+    assert_eq!(
+        wait(&mut eb, "mesaj", |e| message_from(e, &pa)).await,
+        "dosya geliyor"
+    );
+    let msg_at = t0.elapsed();
+    let saved = wait(&mut eb, "dosya B'de", |e| match file_event(e, &pa) {
+        Some(SessionEvent::FileDone { path, .. }) => path,
+        Some(SessionEvent::FileFailed { reason, .. }) => panic!("{reason}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(saved, inbox.join("rapor ünicode.bin"));
+    assert_eq!(std::fs::read(&saved).unwrap(), data);
+    wait(&mut ea, "A'da bitti", |e| match file_event(e, &pb) {
+        Some(SessionEvent::FileDone {
+            fid: f,
+            incoming: false,
+            ..
+        }) if f == fid => Some(()),
+        _ => None,
+    })
+    .await;
+    let done_at = t0.elapsed();
+    assert!(
+        msg_at <= done_at,
+        "mesaj dosyanın arkasında kaldı: {msg_at:?} > {done_at:?}"
+    );
+
+    // Ret: kabul klasörü olmayan A'ya B gönderir, A reddeder.
+    let back = b.join("geri.txt");
+    std::fs::write(&back, b"merhaba").unwrap();
+    let fid2 = nb.send_file(&pa, back, FileKind::File).await.unwrap();
+    let offered = wait(&mut ea, "teklif A'da", |e| match file_event(e, &pb) {
+        Some(SessionEvent::FileOffered {
+            fid, name, size, ..
+        }) => Some((fid, name, size)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(offered, (fid2, "geri.txt".to_string(), 7));
+    na.reject_file(&pb, fid2).await.unwrap();
+    let reason = wait(&mut eb, "ret B'de", |e| match file_event(e, &pa) {
+        Some(SessionEvent::FileFailed { fid, reason, .. }) if fid == fid2 => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert!(reason.contains("reddetti"), "{reason}");
+    // Çevrimdışı kişiye dosya gönderilmez.
+    nb.shutdown().await;
+    wait(&mut ea, "B çevrimdışı", |e| {
+        matches!(e, NodeEvent::Presence { online: false, .. }).then_some(())
+    })
+    .await;
+    let err = na.send_file(&pb, src, FileKind::File).await.unwrap_err();
+    assert!(err.to_string().contains("çevrimdışı"), "{err}");
+    na.shutdown().await;
 }

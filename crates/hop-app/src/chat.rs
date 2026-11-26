@@ -10,15 +10,17 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use hop_core::app::{AppMsg, MsgId, Reply};
+use hop_core::app::{AppMsg, FileId, FileKind, MsgId, Reply};
 use hop_core::config::Mode;
 use hop_core::control::{ConfigChanges, Transport};
 use hop_core::session::{CloseReason, ConfigEvent, ProposeError, Session, Status};
 use hop_net::driver::{self, Command, Event};
 use hop_net::lan::Connected;
 use hop_net::MonoClock;
+use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::files::{self, Action, Prepared, Transfers};
 use crate::messages::{Draft, Mailbox, OutItem};
 use crate::wan::{Wan, WanCtl, WanNotice};
 
@@ -66,6 +68,21 @@ pub enum SessionCmd {
     ),
     /// Ağ değişti (Faz 4.2).
     NetworkChanged,
+    /// Dosya gönder (Faz 5.5); cevap: aktarım kimliği (teklif gidince).
+    SendFile {
+        path: PathBuf,
+        kind: FileKind,
+        ttl_s: u32,
+        reply: oneshot::Sender<Result<FileId>>,
+    },
+    /// Gelen dosyayı `dest`'e kaydetmek üzere kabul et.
+    AcceptFile {
+        fid: FileId,
+        dest: PathBuf,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RejectFile(FileId),
+    CancelFile(FileId),
     Close,
 }
 
@@ -125,6 +142,40 @@ pub enum SessionEvent {
     },
     Config(ConfigEvent),
     Relay(WanNotice),
+    /// Karşı taraf dosya gönderiyor (kabul ya da ret bekleniyor; Faz 5.5).
+    FileOffered {
+        fid: FileId,
+        name: String,
+        size: u64,
+        kind: FileKind,
+        ttl_s: u32,
+    },
+    /// Dosya teklifimiz gitti.
+    FileSending {
+        fid: FileId,
+        name: String,
+        size: u64,
+        kind: FileKind,
+    },
+    /// Aktarım ilerlemesi (yüzde adımlarıyla).
+    FileProgress {
+        fid: FileId,
+        incoming: bool,
+        done: u64,
+        size: u64,
+    },
+    /// Aktarım bitti; gelen dosyanın kaydedildiği yer.
+    FileDone {
+        fid: FileId,
+        incoming: bool,
+        name: String,
+        path: Option<PathBuf>,
+    },
+    FileFailed {
+        fid: FileId,
+        incoming: bool,
+        reason: String,
+    },
     /// Çözülemeyen uygulama mesajı (uyarı).
     BadMessage(String),
     Closed(CloseReason),
@@ -184,6 +235,42 @@ impl SessionCtl {
     /// Ağ değişti: yol hemen sınanır (Faz 4.2).
     pub async fn network_changed(&self) {
         let _ = self.cmds.send(SessionCmd::NetworkChanged).await;
+    }
+
+    /// Dosya gönderir (özet hesaplanıp teklif gidince döner).
+    pub async fn send_file(&self, path: PathBuf, kind: FileKind, ttl_s: u32) -> Result<FileId> {
+        let (tx, rx) = oneshot::channel();
+        self.cmds
+            .send(SessionCmd::SendFile {
+                path,
+                kind,
+                ttl_s,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("oturum kapandı"))?;
+        rx.await.map_err(|_| anyhow::anyhow!("oturum kapandı"))?
+    }
+
+    pub async fn accept_file(&self, fid: FileId, dest: PathBuf) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmds
+            .send(SessionCmd::AcceptFile {
+                fid,
+                dest,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("oturum kapandı"))?;
+        rx.await.map_err(|_| anyhow::anyhow!("oturum kapandı"))?
+    }
+
+    pub async fn reject_file(&self, fid: FileId) {
+        let _ = self.cmds.send(SessionCmd::RejectFile(fid)).await;
+    }
+
+    pub async fn cancel_file(&self, fid: FileId) {
+        let _ = self.cmds.send(SessionCmd::CancelFile(fid)).await;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -252,7 +339,15 @@ pub fn start(
     };
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     tokio::spawn(run(
-        handle, peer_id, mailbox, mode, wan_ctl, notice_rx, cmd_rx, ev_tx,
+        handle,
+        peer_id,
+        mailbox,
+        mode,
+        wan_ctl,
+        notice_rx,
+        cmd_rx,
+        ev_tx,
+        relay.is_some(),
     ));
     Ok((SessionCtl { cmds: cmd_tx }, ev_rx))
 }
@@ -267,10 +362,31 @@ async fn run(
     mut notices: mpsc::UnboundedReceiver<WanNotice>,
     mut cmds: mpsc::Receiver<SessionCmd>,
     out: mpsc::UnboundedSender<SessionEvent>,
+    on_relay: bool,
 ) {
     let emit = |e: SessionEvent| {
         let _ = out.send(e);
     };
+    // Dosya aktarımları (Faz 5.5): özet arka planda hesaplanır, sonuç buraya döner.
+    let mut files = Transfers::new(on_relay);
+    type Ready = (Result<Prepared>, oneshot::Sender<Result<FileId>>);
+    let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<Ready>();
+    async fn apply(
+        files: &mut Transfers,
+        commands: &mpsc::Sender<Command>,
+        out: &mpsc::UnboundedSender<SessionEvent>,
+    ) {
+        for a in files.take() {
+            match a {
+                Action::Send(b) => {
+                    commands.send(Command::Send(b)).await.ok();
+                }
+                Action::Emit(e) => {
+                    let _ = out.send(e);
+                }
+            }
+        }
+    }
     // Oturum başında bu kişi için bekleyen (makbuzu gelmemiş) mesajları gönder.
     let mut awaiting: HashSet<MsgId> = HashSet::new();
     match mailbox.undelivered(&peer_id) {
@@ -308,7 +424,21 @@ async fn run(
                 awaiting.clear();
                 h.commands.send(Command::Close).await.ok();
             }
-            Some(n) = notices.recv() => emit(SessionEvent::Relay(n)),
+            Some(n) = notices.recv() => {
+                if matches!(n, WanNotice::RelayActive(_)) {
+                    files.set_relay(true);
+                    apply(&mut files, &h.commands, &out).await;
+                }
+                emit(SessionEvent::Relay(n))
+            }
+            Some((prepared, reply)) = prep_rx.recv() => {
+                let r = prepared.and_then(|p| {
+                    let fid = p.fid;
+                    files.offer(p).map(|_| fid)
+                });
+                apply(&mut files, &h.commands, &out).await;
+                let _ = reply.send(r);
+            }
             cmd = cmds.recv(), if cmds_open => match cmd {
                 Some(SessionCmd::Send { draft, reply }) => {
                     match mailbox.record_sent(&peer_id, &draft) {
@@ -332,6 +462,29 @@ async fn run(
                 }
                 Some(SessionCmd::NetworkChanged) => {
                     h.commands.send(Command::NetworkChanged).await.ok();
+                }
+                Some(SessionCmd::SendFile { path, kind, ttl_s, reply }) => {
+                    if mode != ChatMode::Chat {
+                        let _ = reply.send(Err(anyhow::anyhow!("bu oturumda dosya gönderilemez")));
+                    } else {
+                        let tx = prep_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send((files::prepare(&path, kind, ttl_s), reply));
+                        });
+                    }
+                }
+                Some(SessionCmd::AcceptFile { fid, dest, reply }) => {
+                    let r = files.accept(fid, &dest);
+                    apply(&mut files, &h.commands, &out).await;
+                    let _ = reply.send(r);
+                }
+                Some(SessionCmd::RejectFile(fid)) => {
+                    files.reject(fid);
+                    apply(&mut files, &h.commands, &out).await;
+                }
+                Some(SessionCmd::CancelFile(fid)) => {
+                    files.cancel(fid);
+                    apply(&mut files, &h.commands, &out).await;
                 }
                 // Tüm tutamaçlar bırakıldı: oturum kendi kendine (teslim kipi) ya da karşı
                 // kapatana kadar sürer.
@@ -366,6 +519,10 @@ async fn run(
                                 close_at = Some(tokio::time::Instant::now() + DELIVER_GRACE);
                             }
                         }
+                        Ok(AppMsg::File(m)) => {
+                            files.on_msg(m);
+                            apply(&mut files, &h.commands, &out).await;
+                        }
                         Ok(AppMsg::Legacy(t)) => emit(SessionEvent::Legacy(t)),
                         Err(e) => emit(SessionEvent::BadMessage(e.to_string())),
                     },
@@ -383,10 +540,14 @@ async fn run(
                     }
                     Some(Event::Signal(_) | Event::NeedRelay | Event::RelayFailed) => {}
                     Some(Event::Closed(reason)) => {
+                        files.close();
+                        apply(&mut files, &h.commands, &out).await;
                         emit(SessionEvent::Closed(reason));
                         return;
                     }
                     None => {
+                        files.close();
+                        apply(&mut files, &h.commands, &out).await;
                         emit(SessionEvent::Closed(CloseReason::Local));
                         return;
                     }

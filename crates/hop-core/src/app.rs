@@ -14,6 +14,17 @@
 //! [`MAX_SNIPPET_CHARS`] karakterlik bir parçasını taşır (asıl mesaj silinmiş olsa da
 //! görünsün diye). Gönderilen her metin `TEXT2`'dir; `TEXT` eski sürümlerden okunur.
 //!
+//! Dosya aktarımı (Faz 5.5, `docs/FAZ5-PLAN.md` §4, K17) `0xA2` ile başlar:
+//!
+//! ```text
+//! FILE_OFFER     0xA2 ‖ 0x01 ‖ fid[16] ‖ boyut u64 ‖ sha256[32] ‖ tür u8 ‖ ttl_s u32 ‖ ad (UTF-8)
+//! FILE_ACCEPT    0xA2 ‖ 0x02 ‖ fid[16] ‖ kabul u8
+//! FILE_CHUNK     0xA2 ‖ 0x03 ‖ fid[16] ‖ ofset u64 ‖ veri (≤ MAX_CHUNK)
+//! FILE_DONE      0xA2 ‖ 0x04 ‖ fid[16]
+//! FILE_CANCEL    0xA2 ‖ 0x05 ‖ fid[16] ‖ sebep u8
+//! FILE_PROGRESS  0xA2 ‖ 0x06 ‖ fid[16] ‖ alınan u64      (alıcı → gönderen; akış denetimi)
+//! ```
+//!
 //! Kimlik, aynı mesajın (bağlantı koptuğu için) yeniden gönderilmesinde alıcının çift
 //! kaydı önlemesini ve gönderenin hangi mesajın teslim edildiğini bilmesini sağlar.
 //! `0xA1` ile başlamayan veri eski sürümlerin düz metin mesajıdır ([`AppMsg::Legacy`]);
@@ -23,6 +34,12 @@ use crate::wire::{Reader, Writer};
 use crate::DecodeError;
 
 pub const TAG: u8 = 0xA1;
+/// Dosya aktarımı mesajlarının başı.
+pub const FILE_TAG: u8 = 0xA2;
+/// Bir dosya parçasının en fazla boyu.
+pub const MAX_CHUNK: usize = 64 * 1024;
+/// Dosya adının en fazla bayt uzunluğu.
+pub const MAX_FILE_NAME: usize = 255;
 /// Bir metin mesajının en fazla boyu (bayt).
 pub const MAX_TEXT: usize = 16 * 1024;
 
@@ -76,8 +93,105 @@ pub enum AppMsg {
     },
     /// Alıcı mesajı kaydetti (✓✓).
     Receipt { id: MsgId },
+    /// Dosya aktarımı (Faz 5.5).
+    File(FileMsg),
     /// Kimliksiz düz metin (eski sürüm).
     Legacy(String),
+}
+
+pub type FileId = [u8; 16];
+
+/// Aktarılan şeyin türü.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    /// Sesli mesaj (Faz 5.7).
+    Voice,
+}
+
+/// Aktarımın iptal sebebi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// Kullanıcı vazgeçti.
+    User,
+    /// Alıcı reddetti ya da yer yok / yazamadı.
+    Refused,
+    /// Boyut sınırı (ör. relay yolunda).
+    TooLarge,
+    /// Bütünlük denetimi tutmadı.
+    Corrupt,
+    /// Protokol hatası (beklenmeyen ofset vb.).
+    Protocol,
+    Other(u8),
+}
+
+impl CancelReason {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::User => 1,
+            Self::Refused => 2,
+            Self::TooLarge => 3,
+            Self::Corrupt => 4,
+            Self::Protocol => 5,
+            Self::Other(v) => v,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::User,
+            2 => Self::Refused,
+            3 => Self::TooLarge,
+            4 => Self::Corrupt,
+            5 => Self::Protocol,
+            v => Self::Other(v),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileMsg {
+    Offer {
+        fid: FileId,
+        size: u64,
+        sha256: [u8; 32],
+        kind: FileKind,
+        ttl_s: u32,
+        name: String,
+    },
+    Accept {
+        fid: FileId,
+        accept: bool,
+    },
+    Chunk {
+        fid: FileId,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    Done {
+        fid: FileId,
+    },
+    Cancel {
+        fid: FileId,
+        reason: CancelReason,
+    },
+    Progress {
+        fid: FileId,
+        received: u64,
+    },
+}
+
+impl FileMsg {
+    pub fn fid(&self) -> &FileId {
+        match self {
+            Self::Offer { fid, .. }
+            | Self::Accept { fid, .. }
+            | Self::Chunk { fid, .. }
+            | Self::Done { fid }
+            | Self::Cancel { fid, .. }
+            | Self::Progress { fid, .. } => fid,
+        }
+    }
 }
 
 impl AppMsg {
@@ -109,6 +223,45 @@ impl AppMsg {
             AppMsg::Receipt { id } => {
                 w.u8(TAG).u8(kind::RECEIPT).bytes(id);
             }
+            AppMsg::File(f) => {
+                w.u8(FILE_TAG);
+                match f {
+                    FileMsg::Offer {
+                        fid,
+                        size,
+                        sha256,
+                        kind,
+                        ttl_s,
+                        name,
+                    } => {
+                        w.u8(1)
+                            .bytes(fid)
+                            .u64(*size)
+                            .bytes(sha256)
+                            .u8(match kind {
+                                FileKind::File => 0,
+                                FileKind::Voice => 1,
+                            })
+                            .u32((*ttl_s).min(MAX_TTL_S))
+                            .bytes(name.as_bytes());
+                    }
+                    FileMsg::Accept { fid, accept } => {
+                        w.u8(2).bytes(fid).u8(u8::from(*accept));
+                    }
+                    FileMsg::Chunk { fid, offset, data } => {
+                        w.u8(3).bytes(fid).u64(*offset).bytes(data);
+                    }
+                    FileMsg::Done { fid } => {
+                        w.u8(4).bytes(fid);
+                    }
+                    FileMsg::Cancel { fid, reason } => {
+                        w.u8(5).bytes(fid).u8(reason.to_u8());
+                    }
+                    FileMsg::Progress { fid, received } => {
+                        w.u8(6).bytes(fid).u64(*received);
+                    }
+                }
+            }
             AppMsg::Legacy(t) => {
                 w.bytes(t.as_bytes());
             }
@@ -117,6 +270,9 @@ impl AppMsg {
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, DecodeError> {
+        if data.first() == Some(&FILE_TAG) {
+            return decode_file(&data[1..]).map(AppMsg::File);
+        }
         if data.first() != Some(&TAG) {
             return Ok(AppMsg::Legacy(String::from_utf8_lossy(data).into_owned()));
         }
@@ -175,6 +331,73 @@ impl AppMsg {
             _ => Err(DecodeError::InvalidValue("uygulama mesaj türü")),
         }
     }
+}
+
+fn decode_file(data: &[u8]) -> Result<FileMsg, DecodeError> {
+    let mut r = Reader::new(data);
+    let m = match r.u8()? {
+        1 => {
+            let fid = r.array()?;
+            let size = r.u64()?;
+            let sha256 = r.array()?;
+            let kind = match r.u8()? {
+                0 => FileKind::File,
+                1 => FileKind::Voice,
+                _ => return Err(DecodeError::InvalidValue("dosya türü")),
+            };
+            let ttl_s = r.u32()?;
+            if ttl_s > MAX_TTL_S {
+                return Err(DecodeError::InvalidValue("süre çok uzun"));
+            }
+            let raw = r.rest();
+            if raw.is_empty() || raw.len() > MAX_FILE_NAME {
+                return Err(DecodeError::InvalidValue("dosya adı uzunluğu"));
+            }
+            let name = std::str::from_utf8(raw)
+                .map_err(|_| DecodeError::InvalidValue("dosya adı UTF-8 değil"))?
+                .to_string();
+            r.skip_rest();
+            FileMsg::Offer {
+                fid,
+                size,
+                sha256,
+                kind,
+                ttl_s,
+                name,
+            }
+        }
+        2 => FileMsg::Accept {
+            fid: r.array()?,
+            accept: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(DecodeError::InvalidValue("kabul")),
+            },
+        },
+        3 => {
+            let fid = r.array()?;
+            let offset = r.u64()?;
+            let data = r.rest();
+            if data.is_empty() || data.len() > MAX_CHUNK {
+                return Err(DecodeError::InvalidValue("parça boyu"));
+            }
+            let data = data.to_vec();
+            r.skip_rest();
+            FileMsg::Chunk { fid, offset, data }
+        }
+        4 => FileMsg::Done { fid: r.array()? },
+        5 => FileMsg::Cancel {
+            fid: r.array()?,
+            reason: CancelReason::from_u8(r.u8()?),
+        },
+        6 => FileMsg::Progress {
+            fid: r.array()?,
+            received: r.u64()?,
+        },
+        _ => return Err(DecodeError::InvalidValue("dosya mesajı türü")),
+    };
+    r.finish()?;
+    Ok(m)
 }
 
 fn text(rest: &[u8]) -> Result<String, DecodeError> {
@@ -314,5 +537,65 @@ mod tests {
         let mut bad = ok.clone();
         bad[49] = 0xff;
         assert!(AppMsg::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn file_messages_roundtrip_and_reject_bad() {
+        let fid = [6; 16];
+        let all = [
+            FileMsg::Offer {
+                fid,
+                size: 3_000_000_000,
+                sha256: [7; 32],
+                kind: FileKind::Voice,
+                ttl_s: 300,
+                name: "ses kaydı 🎤.ogg".into(),
+            },
+            FileMsg::Accept { fid, accept: true },
+            FileMsg::Chunk {
+                fid,
+                offset: 65_536,
+                data: vec![1; MAX_CHUNK],
+            },
+            FileMsg::Done { fid },
+            FileMsg::Cancel {
+                fid,
+                reason: CancelReason::TooLarge,
+            },
+            FileMsg::Progress { fid, received: 42 },
+        ];
+        for m in all {
+            let enc = AppMsg::File(m.clone()).encode();
+            assert_eq!(enc[0], FILE_TAG);
+            assert_eq!(AppMsg::decode(&enc).unwrap(), AppMsg::File(m));
+        }
+        let bad = |b: Vec<u8>| assert!(AppMsg::decode(&b).is_err(), "{b:?}");
+        bad(vec![FILE_TAG]);
+        bad(vec![FILE_TAG, 9]);
+        // Boş ve çok büyük parça.
+        let mut c = vec![FILE_TAG, 3];
+        c.extend_from_slice(&[0; 24]);
+        bad(c.clone());
+        c.extend(vec![0; MAX_CHUNK + 1]);
+        bad(c);
+        // Boş ve çok uzun ad, bilinmeyen tür.
+        let mut o = vec![FILE_TAG, 1];
+        o.extend_from_slice(&[0; 16 + 8 + 32]);
+        o.push(0);
+        o.extend_from_slice(&0u32.to_be_bytes());
+        bad(o.clone());
+        let mut long = o.clone();
+        long.extend(vec![b'a'; MAX_FILE_NAME + 1]);
+        bad(long);
+        let mut kind = o.clone();
+        kind[2 + 56] = 7;
+        kind.push(b'a');
+        bad(kind);
+        // Fazla bayt.
+        let mut done = AppMsg::File(FileMsg::Done { fid }).encode();
+        done.push(0);
+        bad(done);
+        // Bilinmeyen iptal sebebi korunur.
+        assert_eq!(CancelReason::from_u8(77).to_u8(), 77);
     }
 }

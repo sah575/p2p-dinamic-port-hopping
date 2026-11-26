@@ -34,7 +34,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | 5.2 (#58) ✅ | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
 | 5.3 (#59) ✅ | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
 | 5.4 (#60) ✅ | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
-| 5.5 (#61) | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
+| 5.5 (#61) ✅ | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
 | 5.6 (#62) | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
 | 5.7 (#63) | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
 | 5.8 (#64) | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
@@ -72,6 +72,15 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - Komutlar: `archive_add` (mesaj düğümün geçmişinden alınır; süresi dolduysa hata), `archive_ids`, `archive_list`, `archive_remove`.
 - Testler: arşiv birim testi (ekleme/tekil/şifreli/başka kimlikle ve giden kutusu anahtarıyla açılmaz/silme), IPC biçimi; arayüz sahte arka uçla tarayıcıda denendi (tek arşivleme + ★, seçimle iki mesaj, arşiv ekranı, "KIZILAY" → "Kızılay" araması, silme, doğru çağrılar).
 - Not: tam test takımında bir kez `wake_reconnects_chat` zaman aşımı (yük altında); tek başına 4/4, dosya 3/3 geçti — tekrar ederse incelenecek.
+
+## 3.5 5.5 P2P dosya aktarımı çekirdeği (yapıldı, 2026-11-26, #61)
+
+- `hop_core::app`: `0xA2` dosya mesajları (TEKLİF / KABUL / PARÇA ≤ 64 KiB / BİTTİ / İPTAL / İLERLEME); bozuk girdiler reddedilir; fuzz `app_msg` dosya mesajlarını da kapsar (46 sn, 15,5 milyon girdi, çökme yok).
+- `hop_app::files::Transfers`: ağdan bağımsız durum makinesi (gönderilecek baytlar + olaylar). Gönderen özet (SHA-256) arka planda çıkarılınca teklif eder; kabulden sonra 32 KiB parçalar, alıcının onayından en çok 256 KiB önde (sohbet mesajları dosyanın arkasında beklemez); son onay alıcı özeti doğruladıktan sonra gider (gönderen başarıyı ancak o zaman görür — test sırasında bulunan hata). Alıcı `.part` dosyasına yazar, ofset/boyut denetler, özet tutarsa asıl adına taşır (var olanın üzerine yazmaz). Ad temizlenir (yol, denetim karakteri, baştaki nokta), çakışmada `ad (1).uzantı`.
+- Sınırlar (K17): doğrudan 2 GB, relay 50 MB; yol aktarım sırasında relay'e düşerse büyük aktarım iki tarafta iptal; aynı anda en çok 4 aktarım; yalnızca iki taraf çevrimiçiyken (`Node::send_file` çevrimdışıda hata). Oturum koparsa yarım `.part` silinir.
+- `Node::send_file / accept_file / reject_file / cancel_file`, `NodeOpts::accept_files_dir`; `SessionEvent::File{Offered,Sending,Progress,Done,Failed}`. CLI: `hop sendfile AD YOL`, `hop online --accept-files KLASÖR` (yoksa teklifler reddedilir). Masaüstü arayüzü 5.6'da.
+- Testler: durum makinesi (uçtan uca, pencere, bozuk özet, ret, iptal, relay sınırı, kopma, ad temizleme), düğüm uçtan uca (3 MB, aktarım sırasında sohbet mesajı önce gelir, ret, çevrimdışı); 290 test.
+- Gerçek deneme (Mac → Kali, aynı ev, IPv6 doğrudan, test hesapları): 25 MB rastgele dosya ~20 sn'de (≈ 1,2 MB/sn), aktarım sırasında port değişti (adım 1), iki tarafta SHA-256 aynı. Hız LAN için düşük — pencere/ARQ ayarı 5.8'de ya da ayrı iş olarak bakılacak.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

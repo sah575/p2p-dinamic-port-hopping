@@ -39,7 +39,7 @@ use hop_core::session::{CloseReason, ConfigEvent, ProposeError};
 use zeroize::Zeroize;
 
 /// Düğüm seçenekleri.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct NodeOpts {
     /// Oturum parametreleri (adım aralığı, taşıma modu); `caps.ipv6` kendiliğinden açılır.
     pub hello: LocalHello,
@@ -53,6 +53,9 @@ pub struct NodeOpts {
     pub watch_network: bool,
     /// Gönderilen mesajların teslimden sonraki ömrü (sn; Faz 5, K12). 0 = süresiz.
     pub msg_ttl_s: u32,
+    /// Verilirse gelen dosyalar sormadan bu klasöre kaydedilir (CLI `--accept-files`);
+    /// yoksa `FileOffered` olayıyla arayüz sorar (Faz 5.5).
+    pub accept_files_dir: Option<PathBuf>,
 }
 
 /// Kopan sohbetin yeniden kurulması için en fazla deneme (1, 2, 4, 8, 16, 30… sn arayla).
@@ -230,6 +233,7 @@ enum NodeCmd {
     },
     /// Yeni mesajların ömrü (sn).
     SetMsgTtl(u32),
+    MsgTtl(oneshot::Sender<u32>),
     Shutdown,
 }
 
@@ -286,6 +290,7 @@ impl Node {
         let (int_tx, int_rx) = mpsc::unbounded_channel();
         let mut opts = opts;
         opts.hello = wan::wan_hello(opts.hello);
+        let watch_network = opts.watch_network;
         let mailbox = Mailbox::new(&home, &r.identity);
         // Önceki çalışmanın teslim edilmiş mesajları kalmaz (K12: çıkışta silinir; çökme
         // ya da kapanma sırasında silinemediyse burada).
@@ -313,7 +318,7 @@ impl Node {
             reconnect: HashMap::new(),
             woke_closing: HashSet::new(),
         };
-        if opts.watch_network {
+        if watch_network {
             let mut changes = crate::netwatch::spawn(crate::netwatch::POLL);
             let tx = cmd_tx.clone();
             tokio::spawn(async move {
@@ -540,6 +545,57 @@ impl Node {
     }
 
     /// Tüm oturumları kapatır ve sunucudan ayrılır.
+    /// Kişiye dosya gönderir (oturum yoksa kurulur; iki taraf da çevrimiçi olmalı).
+    /// Dönüş: aktarım kimliği; ilerleme `SessionEvent::File*` olaylarıyla.
+    pub async fn send_file(
+        &self,
+        peer: &str,
+        path: PathBuf,
+        kind: hop_core::app::FileKind,
+    ) -> Result<hop_core::app::FileId> {
+        anyhow::ensure!(
+            self.is_online(peer).await,
+            "karşı taraf çevrimdışı; dosyalar yalnızca iki taraf da çevrimiçiyken gider"
+        );
+        let ctl = self.connect(peer, ChatMode::Chat).await?;
+        let ttl = self.msg_ttl().await;
+        ctl.send_file(path, kind, ttl).await
+    }
+
+    async fn session_ctl(&self, peer: &str) -> Result<SessionCtl> {
+        self.session(peer)
+            .await
+            .ok_or_else(|| anyhow!("bu kişiyle açık oturum yok"))
+    }
+
+    /// Gelen dosyayı `dest`'e kaydetmek üzere kabul eder.
+    pub async fn accept_file(
+        &self,
+        peer: &str,
+        fid: hop_core::app::FileId,
+        dest: PathBuf,
+    ) -> Result<()> {
+        self.session_ctl(peer).await?.accept_file(fid, dest).await
+    }
+
+    pub async fn reject_file(&self, peer: &str, fid: hop_core::app::FileId) -> Result<()> {
+        self.session_ctl(peer).await?.reject_file(fid).await;
+        Ok(())
+    }
+
+    pub async fn cancel_file(&self, peer: &str, fid: hop_core::app::FileId) -> Result<()> {
+        self.session_ctl(peer).await?.cancel_file(fid).await;
+        Ok(())
+    }
+
+    async fn msg_ttl(&self) -> u32 {
+        let (tx, rx) = oneshot::channel();
+        if self.cmds.send(NodeCmd::MsgTtl(tx)).await.is_err() {
+            return crate::messages::DEFAULT_TTL_S;
+        }
+        rx.await.unwrap_or(crate::messages::DEFAULT_TTL_S)
+    }
+
     /// Bir kişiyle sohbet geçmişi, zamana göre sıralı (Faz 5.2: yalnızca bu çalışmanın,
     /// ömrü dolmamış mesajları).
     pub async fn history(&self, peer: &str) -> Vec<HistMsg> {
@@ -685,6 +741,20 @@ impl Core {
                 expires_ms: Some(at),
                 ..
             } => self.out_expiry.push((peer.to_string(), *at)),
+            // Otomatik kabul (CLI `--accept-files`).
+            SessionEvent::FileOffered { fid, name, .. } => {
+                if let (Some(dir), Some((ctl, _))) =
+                    (self.opts.accept_files_dir.clone(), self.sessions.get(peer))
+                {
+                    let (ctl, fid) = (ctl.clone(), *fid);
+                    let dest = crate::files::unique_path(&dir, name);
+                    tokio::spawn(async move {
+                        if let Err(e) = ctl.accept_file(fid, dest).await {
+                            tracing::warn!("dosya kabul edilemedi: {e:#}");
+                        }
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -847,6 +917,9 @@ impl Core {
             }
             NodeCmd::SetMode(m) => self.opts.hello.params.mode = m,
             NodeCmd::SetMsgTtl(t) => self.opts.msg_ttl_s = t.min(hop_core::app::MAX_TTL_S),
+            NodeCmd::MsgTtl(reply) => {
+                let _ = reply.send(self.opts.msg_ttl_s);
+            }
             NodeCmd::History { peer, reply } => {
                 let mut out: Vec<HistMsg> = self.inbox.get(&peer).cloned().unwrap_or_default();
                 match self.mailbox.outbox(&peer) {

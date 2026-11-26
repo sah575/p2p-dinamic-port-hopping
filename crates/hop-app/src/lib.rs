@@ -9,6 +9,7 @@
 pub mod account;
 pub mod archive;
 pub mod chat;
+pub mod files;
 pub mod messages;
 pub mod netwatch;
 pub mod node;

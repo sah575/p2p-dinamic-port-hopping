@@ -309,14 +309,24 @@ fn node_opts(args: crate::SessionArgs) -> Result<NodeOpts> {
         auto_deliver: true,
         watch_network: true,
         msg_ttl_s: hop_app::messages::DEFAULT_TTL_S,
+        accept_files_dir: None,
     })
 }
 
 /// Sunucuya bağlı kalır: arkadaşlardan gelen bağlantıları kabul eder (sohbet), çevrimiçi
 /// olan arkadaşlara kuyruktaki mesajları teslim eder. Aynı anda birden çok oturum olabilir;
 /// klavyeden yazılanlar son açılan sohbet oturumuna gider.
-pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
-    let (node, mut events) = Node::start(store.dir().to_path_buf(), node_opts(args)?).await?;
+pub async fn online(
+    store: &Store,
+    args: crate::SessionArgs,
+    accept_files: Option<std::path::PathBuf>,
+) -> Result<()> {
+    if let Some(d) = &accept_files {
+        std::fs::create_dir_all(d).with_context(|| format!("{} oluşturulamadı", d.display()))?;
+    }
+    let mut opts = node_opts(args)?;
+    opts.accept_files_dir = accept_files.clone();
+    let (node, mut events) = Node::start(store.dir().to_path_buf(), opts).await?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
     // Klavyenin gittiği oturum: (peer_id, ad).
@@ -326,6 +336,17 @@ pub async fn online(store: &Store, args: crate::SessionArgs) -> Result<()> {
             ev = events.recv() => {
                 let Some(ev) = ev else { bail!("sunucu oturumu durdu") };
                 crate::ui::print_node_event(&ev);
+                // Kabul klasörü yoksa dosya teklifleri reddedilir.
+                if accept_files.is_none() {
+                    if let NodeEvent::Session {
+                        peer,
+                        event: hop_app::chat::SessionEvent::FileOffered { fid, .. },
+                        ..
+                    } = &ev
+                    {
+                        let _ = node.reject_file(peer, *fid).await;
+                    }
+                }
                 match &ev {
                     NodeEvent::SessionUp { peer, name, mode: ChatMode::Chat, .. } => {
                         current = Some((peer.clone(), name.clone()));
@@ -465,6 +486,52 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
     } else {
         queued();
     }
+    Ok(())
+}
+
+/// Dosya gönderir ve bitene kadar ilerlemeyi yazar.
+pub async fn sendfile(store: &Store, name: &str, path: std::path::PathBuf) -> Result<()> {
+    let contact = store
+        .contact(name)?
+        .with_context(|| format!("'{name}' adında kişi yok (`hop contacts`)"))?;
+    let peer = contact.peer_id().to_string();
+    let (node, mut events) = Node::start(
+        store.dir().to_path_buf(),
+        node_opts(crate::SessionArgs::default())?,
+    )
+    .await?;
+    let fid = match node
+        .send_file(&peer, path, hop_core::app::FileKind::File)
+        .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            node.shutdown().await;
+            return Err(e);
+        }
+    };
+    let result = loop {
+        let Some(ev) = events.recv().await else {
+            break Err(anyhow::anyhow!("düğüm durdu"));
+        };
+        if let NodeEvent::Session { peer: p, event, .. } = &ev {
+            if *p != peer {
+                continue;
+            }
+            use hop_app::chat::SessionEvent as S;
+            match event {
+                S::FileDone { fid: f, .. } if *f == fid => break Ok(()),
+                S::FileFailed { fid: f, reason, .. } if *f == fid => {
+                    break Err(anyhow::anyhow!("dosya gönderilemedi: {reason}"))
+                }
+                S::Closed(_) => break Err(anyhow::anyhow!("oturum kapandı")),
+                _ => crate::ui::print_node_event(&ev),
+            }
+        }
+    };
+    node.shutdown().await;
+    result?;
+    println!("✓ dosya karşıya ulaştı ve doğrulandı");
     Ok(())
 }
 

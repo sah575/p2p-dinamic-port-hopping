@@ -76,6 +76,7 @@ fn node_opts(settings: &setup::Settings) -> NodeOpts {
         auto_deliver: true,
         watch_network: true,
         msg_ttl_s: settings.msg_ttl_min.saturating_mul(60),
+        accept_files_dir: None,
     }
 }
 

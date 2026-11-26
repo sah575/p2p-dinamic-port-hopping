@@ -526,6 +526,12 @@ impl UiEvent {
             | SessionEvent::Rekeyed { .. }
             | SessionEvent::Config(_)
             | SessionEvent::BadMessage(_) => return None,
+            // Dosya aktarımı arayüzü Faz 5.6'da.
+            SessionEvent::FileOffered { .. }
+            | SessionEvent::FileSending { .. }
+            | SessionEvent::FileProgress { .. }
+            | SessionEvent::FileDone { .. }
+            | SessionEvent::FileFailed { .. } => return None,
         })
     }
 }
