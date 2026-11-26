@@ -75,6 +75,7 @@ fn node_opts(settings: &setup::Settings) -> NodeOpts {
         accept_incoming: true,
         auto_deliver: true,
         watch_network: true,
+        msg_ttl_s: hop_app::messages::DEFAULT_TTL_S,
     }
 }
 

@@ -55,8 +55,12 @@ pub fn print_session_event(peer: &str, ev: &SessionEvent, interactive: bool) {
             text,
             sent_at_ms,
             new,
+            reply,
             ..
         } => {
+            if let (true, Some(r)) = (*new, reply) {
+                println!("[{peer}] ↪ “{}”", r.snippet);
+            }
             if *new {
                 let age_s = now_ms().saturating_sub(*sent_at_ms) / 1000;
                 if age_s >= 60 {

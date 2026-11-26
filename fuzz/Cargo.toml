@@ -91,3 +91,10 @@ path = "fuzz_targets/turn.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "app_msg"
+path = "fuzz_targets/app_msg.rs"
+test = false
+doc = false
+bench = false

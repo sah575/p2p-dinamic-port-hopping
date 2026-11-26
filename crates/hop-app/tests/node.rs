@@ -100,6 +100,7 @@ fn opts() -> NodeOpts {
         accept_incoming: true,
         auto_deliver: true,
         watch_network: false,
+        msg_ttl_s: hop_app::messages::DEFAULT_TTL_S,
     }
 }
 
@@ -754,6 +755,58 @@ async fn interval_change_last_writer_wins() {
     .expect("aralık iki tarafta aynı değere oturmadı");
     assert_eq!(last.0, last.1);
     assert!([2_500, 3_000].contains(&last.0), "{last:?}");
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
+fn message_v2(e: &NodeEvent, from: &str) -> Option<(String, u32, Option<hop_core::app::Reply>)> {
+    match e {
+        NodeEvent::Session {
+            peer,
+            event: SessionEvent::Message {
+                text, ttl_s, reply, ..
+            },
+            ..
+        } if peer == from => Some((text.clone(), *ttl_s, reply.clone())),
+        _ => None,
+    }
+}
+
+/// Faz 5.1: yanıt ve ömür karşıya ulaşır — canlı oturumda ve çevrimdışı kuyruktan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_and_ttl_reach_peer_live_and_queued() {
+    use hop_core::app::Reply;
+    let (addr, pin) = start_server().await;
+    let a = user("v2", "gul", &addr, pin).await;
+    let b = user("v2", "hakan", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+
+    // B çevrimdışı: yanıtlı mesaj kuyruğa girer.
+    let quoted = Reply::new([9; 16], "yarın sinemaya?");
+    assert_eq!(
+        na.send_reply(&pb, "olur", Some(quoted.clone()))
+            .await
+            .unwrap(),
+        SendOutcome::Queued { delivering: false }
+    );
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    let (text, ttl, reply) = wait(&mut eb, "kuyruktan yanıt", |e| message_v2(e, &pa)).await;
+    assert_eq!(text, "olur");
+    assert_eq!(ttl, hop_app::messages::DEFAULT_TTL_S);
+    assert_eq!(reply, Some(quoted));
+
+    // Canlı: B, A'nın bir mesajını yanıtlar (uzun alıntı kısaltılır).
+    let long = "ç".repeat(400);
+    nb.send_reply(&pa, "tamam", Some(Reply::new([1; 16], &long)))
+        .await
+        .unwrap();
+    let (text, _, reply) = wait(&mut ea, "canlı yanıt", |e| message_v2(e, &pb)).await;
+    assert_eq!(text, "tamam");
+    let r = reply.unwrap();
+    assert_eq!(r.id, [1; 16]);
+    assert_eq!(r.snippet.chars().count(), hop_core::app::MAX_SNIPPET_CHARS);
     na.shutdown().await;
     nb.shutdown().await;
 }

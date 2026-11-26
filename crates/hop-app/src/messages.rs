@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! ~/.hop/outbox/<PeerId>   <id> <yazılma_ms> <q|s|d> <teslim_ms|-> <metin base64url>
+//!                           <ömür_sn> <yanıt_id|-> <alıntı base64url|->   (Faz 5.1; eski satırlar 5 alan)
 //! ~/.hop/inbox/<PeerId>    <id> <gönderilme_ms> <alınma_ms> <metin base64url>
 //! ```
 //!
@@ -17,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use hop_core::app::MsgId;
+use hop_core::app::{AppMsg, MsgId, Reply};
 
 const DELIVERED_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
 
@@ -63,6 +64,29 @@ impl Status {
     }
 }
 
+/// Varsayılan mesaj ömrü: teslimden sonra 5 dk (Faz 5, K12).
+pub const DEFAULT_TTL_S: u32 = 300;
+
+/// Gönderilecek mesaj: metin, ömür, yanıtladığı mesaj.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub text: String,
+    /// Teslimden sonra ömür (sn); 0 = süresiz.
+    pub ttl_s: u32,
+    pub reply: Option<Reply>,
+}
+
+impl Draft {
+    /// Varsayılan ömürlü, yanıtsız.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ttl_s: DEFAULT_TTL_S,
+            reply: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutItem {
     pub id: MsgId,
@@ -70,6 +94,21 @@ pub struct OutItem {
     pub status: Status,
     pub delivered_ms: Option<u64>,
     pub text: String,
+    pub ttl_s: u32,
+    pub reply: Option<Reply>,
+}
+
+impl OutItem {
+    /// Gönderilecek uygulama mesajı.
+    pub fn to_msg(&self) -> AppMsg {
+        AppMsg::Text {
+            id: self.id,
+            sent_at_ms: self.created_ms,
+            ttl_s: self.ttl_s,
+            reply: self.reply.clone(),
+            text: self.text.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,12 +158,17 @@ impl Mailbox {
             })
             .map(|i| {
                 format!(
-                    "{} {} {} {} {}",
+                    "{} {} {} {} {} {} {} {}",
                     id_hex(&i.id),
                     i.created_ms,
                     i.status.code(),
                     i.delivered_ms.map_or("-".into(), |d| d.to_string()),
-                    BASE64URL_NOPAD.encode(i.text.as_bytes())
+                    BASE64URL_NOPAD.encode(i.text.as_bytes()),
+                    i.ttl_s,
+                    i.reply.as_ref().map_or("-".into(), |r| id_hex(&r.id)),
+                    i.reply
+                        .as_ref()
+                        .map_or("-".into(), |r| BASE64URL_NOPAD.encode(r.snippet.as_bytes())),
                 )
             })
             .collect();
@@ -132,28 +176,30 @@ impl Mailbox {
     }
 
     /// Kuyruğa ⏳ olarak ekler.
-    pub fn enqueue(&self, peer: &str, text: &str) -> Result<MsgId> {
-        self.add(peer, text, Status::Queued)
+    pub fn enqueue(&self, peer: &str, draft: &Draft) -> Result<MsgId> {
+        Ok(self.add(peer, draft, Status::Queued)?.id)
     }
 
     /// Canlı sohbette gönderilen mesaj: makbuz gelene kadar ✓ olarak tutulur (oturum
     /// koparsa sonraki bağlantıda yeniden gönderilir).
-    pub fn record_sent(&self, peer: &str, text: &str) -> Result<MsgId> {
-        self.add(peer, text, Status::Sent)
+    pub fn record_sent(&self, peer: &str, draft: &Draft) -> Result<OutItem> {
+        self.add(peer, draft, Status::Sent)
     }
 
-    fn add(&self, peer: &str, text: &str, status: Status) -> Result<MsgId> {
+    fn add(&self, peer: &str, draft: &Draft, status: Status) -> Result<OutItem> {
         let mut items = self.outbox(peer)?;
-        let id = new_id();
-        items.push(OutItem {
-            id,
+        let item = OutItem {
+            id: new_id(),
             created_ms: now_ms(),
             status,
             delivered_ms: None,
-            text: text.to_string(),
-        });
+            text: draft.text.clone(),
+            ttl_s: draft.ttl_s,
+            reply: draft.reply.clone(),
+        };
+        items.push(item.clone());
         self.save_outbox(peer, &items)?;
-        Ok(id)
+        Ok(item)
     }
 
     /// Makbuzu gelmemiş mesajlar (⏳ ve ✓), yazılma sırasıyla.
@@ -255,8 +301,23 @@ fn parse_text(s: &str) -> Result<String> {
 
 fn parse_out(line: &str) -> Result<OutItem> {
     let f: Vec<&str> = line.split(' ').collect();
-    anyhow::ensure!(f.len() == 5, "alan sayısı");
+    // 5 alan: Faz 5 öncesi (süresiz, yanıtsız); 8 alan: + ömür, yanıt kimliği, alıntı.
+    anyhow::ensure!(f.len() == 5 || f.len() == 8, "alan sayısı");
+    let (ttl_s, reply) = if f.len() == 8 {
+        let reply = match (f[6], f[7]) {
+            ("-", _) => None,
+            (id, snip) => Some(Reply {
+                id: parse_id(id)?,
+                snippet: parse_text(snip)?,
+            }),
+        };
+        (f[5].parse()?, reply)
+    } else {
+        (0, None)
+    };
     Ok(OutItem {
+        ttl_s,
+        reply,
         id: parse_id(f[0])?,
         created_ms: f[1].parse()?,
         status: match f[2] {
@@ -341,9 +402,11 @@ mod tests {
     #[test]
     fn outbox_lifecycle() {
         let (m, d) = mailbox("out");
-        let a = m.enqueue("BOB", "ilk mesaj").unwrap();
-        let b = m.enqueue("BOB", "ikinci, boşluk ve ünicode 👋").unwrap();
-        let c = m.record_sent("BOB", "canlı").unwrap();
+        let a = m.enqueue("BOB", &Draft::new("ilk mesaj")).unwrap();
+        let b = m
+            .enqueue("BOB", &Draft::new("ikinci, boşluk ve ünicode 👋"))
+            .unwrap();
+        let c = m.record_sent("BOB", &Draft::new("canlı")).unwrap().id;
         let u = m.undelivered("BOB").unwrap();
         assert_eq!(u.len(), 3);
         assert_eq!(u[1].text, "ikinci, boşluk ve ünicode 👋");
@@ -364,6 +427,54 @@ mod tests {
         let u = m.undelivered("BOB").unwrap();
         assert_eq!(u.iter().map(|i| i.id).collect::<Vec<_>>(), vec![b, c]);
         assert_eq!(m.outbox_peers().unwrap(), vec!["BOB".to_string()]);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Faz 5.1: ömür ve yanıt giden kutusunda saklanır (kuyruktan yeniden gönderilince
+    /// kaybolmaz); eski 5 alanlı satırlar okunmaya devam eder.
+    #[test]
+    fn outbox_keeps_ttl_and_reply_and_reads_old_lines() {
+        let (m, d) = mailbox("v2");
+        let quoted = new_id();
+        let draft = Draft {
+            text: "evet".into(),
+            ttl_s: 120,
+            reply: Some(Reply::new(quoted, "yarın gel mi?")),
+        };
+        let id = m.enqueue("ALI", &draft).unwrap();
+        let empty_quote = Draft {
+            text: "boş alıntı".into(),
+            ttl_s: 0,
+            reply: Some(Reply::new(quoted, "")),
+        };
+        m.enqueue("ALI", &empty_quote).unwrap();
+        let u = m.undelivered("ALI").unwrap();
+        assert_eq!((u[0].id, u[0].ttl_s), (id, 120));
+        assert_eq!(u[0].reply, draft.reply);
+        assert_eq!(u[1].reply, empty_quote.reply);
+        match u[0].to_msg() {
+            AppMsg::Text {
+                ttl_s, reply, text, ..
+            } => {
+                assert_eq!(
+                    (ttl_s, reply, text.as_str()),
+                    (120, draft.reply.clone(), "evet")
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        // Eski biçim.
+        let old = format!(
+            "{} 7 q - {}",
+            id_hex(&quoted),
+            BASE64URL_NOPAD.encode(b"eski")
+        );
+        write_private(&d.join("outbox/ESKI"), &[old]).unwrap();
+        let o = m.outbox("ESKI").unwrap();
+        assert_eq!(
+            (o[0].text.as_str(), o[0].ttl_s, o[0].reply.clone()),
+            ("eski", 0, None)
+        );
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -393,6 +504,8 @@ mod tests {
             status: Status::Delivered,
             delivered_ms: Some(1),
             text: "eski".into(),
+            ttl_s: 0,
+            reply: None,
         };
         let pending = OutItem {
             id: new_id(),
@@ -400,6 +513,8 @@ mod tests {
             status: Status::Queued,
             delivered_ms: None,
             text: "çok eski ama teslim edilmedi".into(),
+            ttl_s: 0,
+            reply: None,
         };
         m.save_outbox("X", &[old, pending.clone()]).unwrap();
         assert_eq!(m.outbox("X").unwrap(), vec![pending]);

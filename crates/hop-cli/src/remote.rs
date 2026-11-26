@@ -308,6 +308,7 @@ fn node_opts(args: crate::SessionArgs) -> Result<NodeOpts> {
         accept_incoming: true,
         auto_deliver: true,
         watch_network: true,
+        msg_ttl_s: hop_app::messages::DEFAULT_TTL_S,
     })
 }
 
@@ -391,7 +392,7 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
     let (node, mut events) = match started {
         Ok(x) => x,
         Err(e) => {
-            mailbox.enqueue(&peer, text)?;
+            mailbox.enqueue(&peer, &hop_app::messages::Draft::new(text))?;
             println!("Sunucuya bağlanılamadı ({e:#}).");
             queued();
             return Ok(());

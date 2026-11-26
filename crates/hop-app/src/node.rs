@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::chat::{self, ChatMode, SessionCtl, SessionEvent, SessionOpts};
-use crate::messages::Mailbox;
+use crate::messages::{Draft, Mailbox};
 use crate::netwatch::NetChange;
 use crate::store::Store;
 use crate::wan::{self, NatPlan, Wan};
@@ -50,6 +50,8 @@ pub struct NodeOpts {
     /// Ağ değişimi ve uyku/uyanma kendiliğinden izlensin mi ([`crate::netwatch`]). Kapalıysa
     /// kabuk [`Node::network_changed`] ile bildirir (testler, işletim sistemi bildirimleri).
     pub watch_network: bool,
+    /// Gönderilen mesajların teslimden sonraki ömrü (sn; Faz 5, K12). 0 = süresiz.
+    pub msg_ttl_s: u32,
 }
 
 /// Kopan sohbetin yeniden kurulması için en fazla deneme (1, 2, 4, 8, 16, 30… sn arayla).
@@ -157,6 +159,8 @@ enum NodeCmd {
     Send {
         peer: String,
         text: String,
+        /// Yanıtlanan mesaj.
+        quote: Option<hop_core::app::Reply>,
         reply: oneshot::Sender<Result<SendOutcome>>,
     },
     Session {
@@ -309,7 +313,18 @@ impl Node {
     }
 
     /// Mesaj: açık oturum varsa ondan, yoksa kuyruğa (karşı çevrimiçiyse teslim edilir).
+    /// Varsayılan ömürle (`NodeOpts::msg_ttl_s`), yanıtsız metin.
     pub async fn send(&self, peer: &str, text: &str) -> Result<SendOutcome> {
+        self.send_reply(peer, text, None).await
+    }
+
+    /// Bir mesaja yanıt (ya da `reply: None` ile düz metin).
+    pub async fn send_reply(
+        &self,
+        peer: &str,
+        text: &str,
+        reply: Option<hop_core::app::Reply>,
+    ) -> Result<SendOutcome> {
         anyhow::ensure!(!text.trim().is_empty(), "boş mesaj");
         anyhow::ensure!(
             text.len() <= hop_core::app::MAX_TEXT,
@@ -321,6 +336,7 @@ impl Node {
             .send(NodeCmd::Send {
                 peer: peer.to_string(),
                 text: text.to_string(),
+                quote: reply,
                 reply: tx,
             })
             .await
@@ -627,11 +643,21 @@ impl Core {
                 }
                 self.dial(&peer, mode, vec![reply]);
             }
-            NodeCmd::Send { peer, text, reply } => {
+            NodeCmd::Send {
+                peer,
+                text,
+                quote,
+                reply,
+            } => {
+                let draft = Draft {
+                    text,
+                    ttl_s: self.opts.msg_ttl_s,
+                    reply: quote,
+                };
                 if let Some((ctl, ChatMode::Chat)) = self.sessions.get(&peer) {
                     let ctl = ctl.clone();
                     tokio::spawn(async move {
-                        let _ = reply.send(ctl.send(&text).await.map(SendOutcome::Sent));
+                        let _ = reply.send(ctl.send_draft(draft).await.map(SendOutcome::Sent));
                     });
                     return;
                 }
@@ -639,7 +665,7 @@ impl Core {
                     let _ = reply.send(Err(anyhow!("{peer} kişi listesinde yok")));
                     return;
                 }
-                if let Err(e) = self.mailbox().enqueue(&peer, &text) {
+                if let Err(e) = self.mailbox().enqueue(&peer, &draft) {
                     let _ = reply.send(Err(e));
                     return;
                 }

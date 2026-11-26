@@ -30,7 +30,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 
 | # | Görev | Bağımlı | Tahmin |
 |---|---|---|---|
-| 5.1 (#57) | **Mesaj biçimi v2:** `TEXT` başlığına bayraklar, süre (`ttl_s`), isteğe bağlı yanıt (`reply_to` kimlik + parça); eski biçim okunmaya devam eder | — | 1 gün |
+| 5.1 (#57) ✅ | **Mesaj biçimi v2:** `TEXT` başlığına bayraklar, süre (`ttl_s`), isteğe bağlı yanıt (`reply_to` kimlik + parça); eski biçim okunmaya devam eder | — | 1 gün |
 | 5.2 (#58) | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
 | 5.3 (#59) | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
 | 5.4 (#60) | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
@@ -40,6 +40,13 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | 5.8 (#64) | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
 
 Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) → 5.4, 5.6 → 5.7 → 5.8.
+
+## 3.1 5.1 Mesaj biçimi v2 (yapıldı, 2026-11-26, #57)
+
+- `hop_core::app`: `TEXT2` (ömür `ttl_s` ≤ 7 gün, isteğe bağlı yanıt: kimlik + ≤ 200 karakterlik alıntı, karakter sınırında kısaltılır); eski `TEXT` okunur (süresiz). Bozuk girdiler reddedilir; yeni fuzz hedefi `app_msg` (60 sn, 20 milyon girdi, çökme yok).
+- `hop-app`: `Draft` (metin + ömür + yanıt); giden kutusu satırı ömrü ve yanıtı saklar (kuyruktan yeniden gönderimde kaybolmaz; eski 5 alanlı satırlar okunur); `Node::send_reply`, `NodeOpts::msg_ttl_s` (varsayılan 300 sn); `SessionEvent::Message` ömür ve yanıtı taşır. CLI yanıtı `↪ “alıntı”` satırıyla gösterir; masaüstü olayı `ttl_s` + `reply` taşır (arayüz 5.3'te).
+- Silme henüz yok (5.2). Testler: kodlama/çözme, giden kutusu, düğüm uçtan uca (canlı + çevrimdışı kuyruk). Gerçek deneme 5.2 ile birlikte (Kali o an erişilemedi).
+- Uyumluluk: eski sürüm `TEXT2`'yi çözemez (uyarı verir, mesaj görünmez) — iki taraf da güncel olmalı.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

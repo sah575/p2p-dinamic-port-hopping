@@ -133,6 +133,22 @@ impl From<Status> for PathDto {
 }
 
 /// Arayüze giden olay (`hop://event`).
+/// Yanıtlanan mesaj (arayüz).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReplyDto {
+    pub id: String,
+    pub snippet: String,
+}
+
+impl From<&hop_core::app::Reply> for ReplyDto {
+    fn from(r: &hop_core::app::Reply) -> Self {
+        Self {
+            id: id_hex(&r.id),
+            snippet: r.snippet.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
@@ -206,6 +222,10 @@ pub enum UiEvent {
         id: String,
         text: String,
         at_ms: u64,
+        /// Teslimden sonra ömür (sn); 0 = süresiz.
+        ttl_s: u32,
+        /// Yanıtladığı mesaj (kimlik + alıntı).
+        reply: Option<ReplyDto>,
     },
     Delivered {
         peer: String,
@@ -380,6 +400,8 @@ impl UiEvent {
                 id,
                 text,
                 sent_at_ms,
+                ttl_s,
+                reply,
                 new: true,
             } => UiEvent::Message {
                 peer,
@@ -387,12 +409,16 @@ impl UiEvent {
                 id: id_hex(id),
                 text: text.clone(),
                 at_ms: *sent_at_ms,
+                ttl_s: *ttl_s,
+                reply: reply.as_ref().map(ReplyDto::from),
             },
             SessionEvent::Legacy(text) => UiEvent::Message {
                 peer,
                 name: name.to_string(),
                 id: String::new(),
                 text: text.clone(),
+                ttl_s: 0,
+                reply: None,
                 at_ms: hop_app::messages::now_ms(),
             },
             SessionEvent::Delivered { id, .. } => UiEvent::Delivered {
@@ -491,8 +517,14 @@ mod tests {
                 id: "ab".into(),
                 text: "merhaba".into(),
                 at_ms: 5,
+                ttl_s: 300,
+                reply: Some(ReplyDto {
+                    id: "cd".into(),
+                    snippet: "selam".into(),
+                }),
             }),
-            json!({"type": "message", "peer": "P", "name": "ali", "id": "ab", "text": "merhaba", "at_ms": 5})
+            json!({"type": "message", "peer": "P", "name": "ali", "id": "ab", "text": "merhaba", "at_ms": 5,
+                   "ttl_s": 300, "reply": {"id": "cd", "snippet": "selam"}})
         );
         assert_eq!(
             j(&UiEvent::Step {
@@ -554,6 +586,8 @@ mod tests {
                     status: OutStatus::Delivered,
                     delivered_ms: Some(11),
                     text: "ilk".into(),
+                    ttl_s: 0,
+                    reply: None,
                 },
                 OutItem {
                     id: id(3),
@@ -561,6 +595,8 @@ mod tests {
                     status: OutStatus::Queued,
                     delivered_ms: None,
                     text: "son".into(),
+                    ttl_s: 0,
+                    reply: None,
                 },
             ],
         );

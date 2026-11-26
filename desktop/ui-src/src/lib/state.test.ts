@@ -43,9 +43,9 @@ describe("olaylardan model", () => {
   it("seçili olmayan kişinin mesajı okunmamış sayılır; seçince sıfırlanır", () => {
     let m = emptyModel();
     m = select(m, "A", []);
-    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "1", text: "selam", at_ms: 1 });
-    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "2", text: "naber", at_ms: 2 });
-    [m] = apply(m, { type: "message", peer: "A", name: "a", id: "3", text: "burada", at_ms: 3 });
+    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "1", text: "selam", at_ms: 1, ttl_s: 300, reply: null });
+    [m] = apply(m, { type: "message", peer: "B", name: "b", id: "2", text: "naber", at_ms: 2, ttl_s: 300, reply: null });
+    [m] = apply(m, { type: "message", peer: "A", name: "a", id: "3", text: "burada", at_ms: 3, ttl_s: 300, reply: null });
     expect(m.unread.B).toBe(2);
     expect(m.messages.map((x) => x.text)).toEqual(["burada"]);
     m = select(m, "B", []);

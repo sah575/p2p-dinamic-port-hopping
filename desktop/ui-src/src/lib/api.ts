@@ -114,7 +114,7 @@ export type UiEvent =
   | { type: "session_down"; peer: string; name: string }
   | { type: "connect_failed"; peer: string; name: string; error: string }
   | { type: "started"; peer: string; path: "direct" | "relay"; peer_ip: string; relay: string | null; interval_ms: number }
-  | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number }
+  | { type: "message"; peer: string; name: string; id: string; text: string; at_ms: number; ttl_s: number; reply: { id: string; snippet: string } | null }
   | { type: "delivered"; peer: string; id: string }
   | { type: "step"; peer: string; step: number; transport: string; local_port: number | null; peer_port: number }
   | { type: "silent"; peer: string; silent: boolean }

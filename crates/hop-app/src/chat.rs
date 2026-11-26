@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use hop_core::app::{AppMsg, MsgId};
+use hop_core::app::{AppMsg, MsgId, Reply};
 use hop_core::config::Mode;
 use hop_core::control::{ConfigChanges, Transport};
 use hop_core::session::{CloseReason, ConfigEvent, ProposeError, Session, Status};
@@ -20,7 +20,7 @@ use hop_net::lan::Connected;
 use hop_net::MonoClock;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::messages::{now_ms, Mailbox};
+use crate::messages::{Draft, Mailbox};
 use crate::wan::{Wan, WanCtl, WanNotice};
 
 /// Teslim kipinde makbuzlar en fazla bu kadar beklenir.
@@ -57,7 +57,7 @@ impl Default for SessionOpts {
 pub enum SessionCmd {
     /// Metin mesajı (makbuz gelene kadar giden kutusunda ✓).
     Send {
-        text: String,
+        draft: Draft,
         reply: oneshot::Sender<Result<MsgId>>,
     },
     Status(oneshot::Sender<Status>),
@@ -91,6 +91,10 @@ pub enum SessionEvent {
         id: MsgId,
         text: String,
         sent_at_ms: u64,
+        /// Teslimden sonra ömür (sn); 0 = süresiz (eski sürüm).
+        ttl_s: u32,
+        /// Yanıtladığı mesaj.
+        reply: Option<Reply>,
         new: bool,
     },
     /// Eski sürümden gelen yalın metin.
@@ -140,13 +144,15 @@ impl std::fmt::Debug for SessionCtl {
 }
 
 impl SessionCtl {
+    /// Varsayılan ömürle, yanıtsız metin.
     pub async fn send(&self, text: &str) -> Result<MsgId> {
+        self.send_draft(Draft::new(text)).await
+    }
+
+    pub async fn send_draft(&self, draft: Draft) -> Result<MsgId> {
         let (tx, rx) = oneshot::channel();
         self.cmds
-            .send(SessionCmd::Send {
-                text: text.to_string(),
-                reply: tx,
-            })
+            .send(SessionCmd::Send { draft, reply: tx })
             .await
             .map_err(|_| anyhow::anyhow!("oturum kapandı"))?;
         rx.await.map_err(|_| anyhow::anyhow!("oturum kapandı"))?
@@ -276,12 +282,10 @@ async fn run(
     match mailbox.undelivered(&peer_id) {
         Ok(pending) => {
             for m in &pending {
-                let msg = AppMsg::Text {
-                    id: m.id,
-                    sent_at_ms: m.created_ms,
-                    text: m.text.clone(),
-                };
-                h.commands.send(Command::Send(msg.encode())).await.ok();
+                h.commands
+                    .send(Command::Send(m.to_msg().encode()))
+                    .await
+                    .ok();
                 awaiting.insert(m.id);
             }
             let ids: Vec<MsgId> = pending.iter().map(|m| m.id).collect();
@@ -312,14 +316,11 @@ async fn run(
             }
             Some(n) = notices.recv() => emit(SessionEvent::Relay(n)),
             cmd = cmds.recv(), if cmds_open => match cmd {
-                Some(SessionCmd::Send { text, reply }) => {
-                    let r = mailbox.record_sent(&peer_id, &text).map(|id| {
-                        (id, AppMsg::Text { id, sent_at_ms: now_ms(), text })
-                    });
-                    match r {
-                        Ok((id, msg)) => {
-                            h.commands.send(Command::Send(msg.encode())).await.ok();
-                            let _ = reply.send(Ok(id));
+                Some(SessionCmd::Send { draft, reply }) => {
+                    match mailbox.record_sent(&peer_id, &draft) {
+                        Ok(item) => {
+                            h.commands.send(Command::Send(item.to_msg().encode())).await.ok();
+                            let _ = reply.send(Ok(item.id));
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e));
@@ -348,7 +349,7 @@ async fn run(
                 }
                 match ev {
                     Some(Event::Message(m)) => match AppMsg::decode(&m) {
-                        Ok(AppMsg::Text { id, sent_at_ms, text }) => {
+                        Ok(AppMsg::Text { id, sent_at_ms, ttl_s, reply, text }) => {
                             let new = match mailbox.receive(&peer_id, &id, sent_at_ms, &text) {
                                 Ok(n) => n,
                                 Err(e) => {
@@ -360,7 +361,7 @@ async fn run(
                             if let Some(t) = close_at.as_mut() {
                                 *t = tokio::time::Instant::now() + DELIVER_GRACE;
                             }
-                            emit(SessionEvent::Message { id, text, sent_at_ms, new });
+                            emit(SessionEvent::Message { id, text, sent_at_ms, ttl_s, reply, new });
                         }
                         Ok(AppMsg::Receipt { id }) => {
                             let item = mailbox.mark_delivered(&peer_id, &id).ok().flatten();
