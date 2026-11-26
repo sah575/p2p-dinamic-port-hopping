@@ -119,9 +119,15 @@ async fn history(state: St<'_>, peer: String) -> Result<Vec<MsgDto>, String> {
 }
 
 #[tauri::command]
-async fn send(state: St<'_>, peer: String, text: String) -> Result<&'static str, String> {
+async fn send(
+    state: St<'_>,
+    peer: String,
+    text: String,
+    reply: Option<ipc::ReplyIn>,
+) -> Result<&'static str, String> {
     let n = node(&state).await?;
-    n.send(&peer, &text)
+    let reply = reply.map(ipc::ReplyIn::into_reply).transpose()?;
+    n.send_reply(&peer, &text, reply)
         .await
         .map(ipc::send_outcome)
         .map_err(|e| format!("{e:#}"))

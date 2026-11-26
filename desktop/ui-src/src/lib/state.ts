@@ -164,6 +164,21 @@ export function groupSafety(n: string): string[] {
   return out;
 }
 
+/** Çekirdekteki alıntı sınırı (`hop_core::app::MAX_SNIPPET_CHARS`). */
+export const MAX_SNIPPET_CHARS = 200;
+
+/** Alıntı önizlemesi: çekirdekle aynı kısaltma (karakter sınırı, sonda `…`). */
+export function snippetOf(text: string): string {
+  const chars = [...text];
+  return chars.length > MAX_SNIPPET_CHARS ? chars.slice(0, MAX_SNIPPET_CHARS - 1).join("") + "…" : text;
+}
+
+/** Alıntının sahibi: mesaj hâlâ listedeyse "Sen" ya da kişinin adı; silinmişse null. */
+export function quoteAuthor(replyId: string, messages: Msg[], contactName: string): string | null {
+  const q = messages.find((x) => x.id === replyId);
+  return q ? (q.dir === "out" ? "Sen" : contactName) : null;
+}
+
 /** Silinmesine kalan süre ("4 dk", "35 sn"); süresizse boş. */
 export function remainingText(expiresMs: number | null, nowMs: number): string {
   if (expiresMs == null) return "";

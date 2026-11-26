@@ -146,7 +146,9 @@ export const api = {
   status: () => invoke<Status>("status"),
   contacts: () => invoke<Contact[]>("contacts"),
   history: (peer: string) => invoke<Msg[]>("history", { peer }),
-  send: (peer: string, text: string) => invoke<"sent" | "queued" | "delivering">("send", { peer, text }),
+  /** `reply`: yanıtlanan mesaj (kimlik + metni; çekirdek 200 karaktere kısaltır). */
+  send: (peer: string, text: string, reply: { id: string; text: string } | null = null) =>
+    invoke<"sent" | "queued" | "delivering">("send", { peer, text, reply }),
   connect: (peer: string) => invoke<void>("connect", { peer }),
   pathStatus: (peer: string) => invoke<PathStatus | null>("path_status", { peer }),
   pairOffer: () => invoke<PairOffer>("pair_offer"),

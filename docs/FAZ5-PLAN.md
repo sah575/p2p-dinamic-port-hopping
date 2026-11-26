@@ -32,7 +32,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 |---|---|---|---|
 | 5.1 (#57) ✅ | **Mesaj biçimi v2:** `TEXT` başlığına bayraklar, süre (`ttl_s`), isteğe bağlı yanıt (`reply_to` kimlik + parça); eski biçim okunmaya devam eder | — | 1 gün |
 | 5.2 (#58) ✅ | **Süreli mesajlar:** gelen kutusu bellekte; teslim + süre dolunca iki tarafta silme; çıkışta silme; teslim edilmemiş giden kutusu şifreli; 7 günlük saklama kalkar; arayüzde kalan süre göstergesi ve ayar | 5.1 | 2 gün |
-| 5.3 (#59) | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
+| 5.3 (#59) ✅ | **Yanıt:** sağ tık / basılı tut → Yanıtla, yazma alanının üstünde alıntı çubuğu, balonda alıntı, alıntıya tıklayınca asıl mesaja kaydırma (hâlâ duruyorsa) | 5.1 | 1,5 gün |
 | 5.4 (#60) | **Arşiv:** mesaj(lar)ı seç → Arşivle; şifreli yerel arşiv; arşiv ekranı (kişiye göre, arama, silme) | 5.2 | 1,5 gün |
 | 5.5 (#61) | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
 | 5.6 (#62) | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
@@ -57,6 +57,13 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - **CLI:** `hop inbox` artık içerik göstermez (açıklama yazar); `hop send` kısa oturumda gelen mesajları ekrana basar (saklanmadıkları için).
 - Testler: şifreleme/açma ve kurcalama, anahtar türetme, giden kutusu şifreli + taşıma + çıkışta silme, görülen kimlikler, düğümde iki tarafta silinme + çıkış + yeniden açılışta kuyruk, CLI uçtan uca; 284 test.
 - Gerçek deneme (2026-11-26, Mac ↔ Kali, CLI, ayrı test hesapları t_mac5/t_kali5): canlı teslim ✓✓ ve gönderenin çıkışında silme; Kali kapalıyken kuyruk diskte şifreli (`HOPS1`, ne düz metin ne base64), Kali açılınca teslim; 5 dk sonra iki silinme Mac günlüğünde tam zamanında (gönderen tarafı 11:15:47, alıcı tarafı 11:15:51); Kali'de gelen içerik yok, yalnızca kimlikler. Bulunan hata: kişi listesinde olup sunucuda arkadaş olmayan biri için "İstek gönder" gizleniyordu → düzeltildi (`Found::friend`).
+
+## 3.3 5.3 Mesaja yanıt (yapıldı, 2026-11-26, #59)
+
+- Masaüstü: mesaja **sağ tık** ya da **basılı tut** (500 ms) → menü (↩ Yanıtla, ⧉ Kopyala); balonun yanında üzerine gelince ↩ düğmesi (klavyeyle de odaklanır). Yazma alanının üstünde alıntı çubuğu (kimin mesajı + alıntı, ✕ / Esc ile iptal); yanıtlanan mesajın süresi dolarsa çubuk kalkar.
+- Balonda alıntı (sahibi: "Sen" ya da kişinin adı; asıl mesaj silinmişse yalnızca alıntı). Alıntıya tıklayınca asıl mesaja kaydırır ve kısa süre vurgular; silinmişse "süresi dolmuş" uyarısı.
+- `send` komutu `reply: {id, text}` alır; alıntı çekirdekte 200 karaktere kısaltılır (arayüz önizlemesi aynı kuralla, emoji bölünmez).
+- Testler: IPC (yanıt ayrıştırma/kısaltma, hatalı kimlik), arayüz durum mantığı (kısaltma, alıntı sahibi); arayüz sahte arka uçla tarayıcıda denendi (menü, çubuk, gönderim, alıntıya atlama, silinmiş alıntı uyarısı). Yanıtın karşıya ulaşması 5.1'in düğüm testinde.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

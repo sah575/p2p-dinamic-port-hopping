@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { apply, emptyModel, groupSafety, remainingText, select, statusMark } from "./state";
+import { apply, emptyModel, groupSafety, quoteAuthor, remainingText, select, snippetOf, statusMark } from "./state";
 
 describe("olaylardan model", () => {
   it("port değişimlerini panel için tutar (en çok 12)", () => {
@@ -60,6 +60,22 @@ describe("olaylardan model", () => {
     expect(m.messages[0]!.status).toBe("delivered");
     expect(m.messages[0]!.expires_ms).toBe(301_000);
     expect(statusMark(m.messages[0]!.status)).toBe("✓✓");
+  });
+
+  it("yanıt: alıntı kısaltma çekirdekle aynı; alıntının sahibi", () => {
+    expect(snippetOf("kısa")).toBe("kısa");
+    const long = "ğ".repeat(250);
+    const s = snippetOf(long);
+    expect([...s].length).toBe(200);
+    expect(s.endsWith("…")).toBe(true);
+    expect([...snippetOf("👋".repeat(201))].length).toBe(200); // emoji bölünmez
+    const msgs = [
+      { id: "a", dir: "out" as const, text: "benden", at_ms: 1, status: null, reply: null, expires_ms: null },
+      { id: "b", dir: "in" as const, text: "ondan", at_ms: 2, status: null, reply: null, expires_ms: null },
+    ];
+    expect(quoteAuthor("a", msgs, "ali")).toBe("Sen");
+    expect(quoteAuthor("b", msgs, "ali")).toBe("ali");
+    expect(quoteAuthor("silindi", msgs, "ali")).toBeNull();
   });
 
   it("süresi dolan mesajlar listeden kalkar; kalan süre metni", () => {

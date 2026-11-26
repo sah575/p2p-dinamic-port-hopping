@@ -131,6 +131,24 @@ impl From<Status> for PathDto {
 }
 
 /// Arayüze giden olay (`hop://event`).
+/// Arayüzden gelen yanıt: alıntılanan mesajın kimliği (hex) ve metni (çekirdek kısaltır).
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ReplyIn {
+    pub id: String,
+    pub text: String,
+}
+
+impl ReplyIn {
+    pub fn into_reply(self) -> Result<hop_core::app::Reply, String> {
+        let id: hop_core::app::MsgId = data_encoding::HEXLOWER
+            .decode(self.id.as_bytes())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or("yanıtlanan mesajın kimliği geçersiz")?;
+        Ok(hop_core::app::Reply::new(id, &self.text))
+    }
+}
+
 /// Yanıtlanan mesaj (arayüz).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ReplyDto {
@@ -582,6 +600,28 @@ mod tests {
             }),
             json!({"type": "peer_interval", "peer": "P", "name": "ali", "interval_ms": 5000})
         );
+    }
+
+    #[test]
+    fn reply_in_parses_and_truncates() {
+        let r = ReplyIn {
+            id: "ab".repeat(16),
+            text: "ş".repeat(300),
+        }
+        .into_reply()
+        .unwrap();
+        assert_eq!(r.id, [0xab; 16]);
+        assert_eq!(r.snippet.chars().count(), hop_core::app::MAX_SNIPPET_CHARS);
+        for bad in ["", "zz", &"ab".repeat(15)] {
+            assert!(ReplyIn {
+                id: bad.into(),
+                text: "x".into()
+            }
+            .into_reply()
+            .is_err());
+        }
+        let v: ReplyIn = serde_json::from_value(json!({"id": "00", "text": "t"})).unwrap();
+        assert_eq!(v.text, "t");
     }
 
     #[test]
