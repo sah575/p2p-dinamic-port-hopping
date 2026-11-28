@@ -37,7 +37,7 @@ Mobil" artık **Faz 6**; sesli arama **Faz 7** (Android'den sonra).
 | 5.5 (#61) ✅ | **Dosya aktarımı çekirdeği:** ayrı kanal; TEKLİF / KABUL / PARÇA / BİTTİ / İPTAL; akış denetimi ve sohbetin dosya arkasında beklememesi (öncelik); SHA-256; yol türüne göre sınır; kopma ve uykuda temiz iptal | 5.1 | 3 gün |
 | 5.6 (#62) ✅ | **Dosya arayüzü:** sürükle-bırak / ataş düğmesi, ilerleme çubuğu, kabul/ret, kaydetme yeri, iptal | 5.5 | 1,5 gün |
 | 5.7 (#63) ✅ | **Sesli mesaj:** mikrofon izni (macOS `NSMicrophoneUsageDescription`, Linux WebKitGTK), kayıt (basılı tut), Opus, balonda oynatıcı, süreli silme | 5.5, 5.2 | 2 gün |
-| 5.8 (#64) | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
+| 5.8 (#64) ✅ | Testler (çekirdek + düğüm + arayüz), gerçek deneme (Mac ↔ Kali ↔ uzak arkadaş), belgeler | hepsi | 1,5 gün |
 
 Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) → 5.4, 5.6 → 5.7 → 5.8.
 
@@ -97,14 +97,21 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - Testler: WAV kodlama/seyreltme/base64 (vitest), arayüz durumu (sesli teklifte kabul sorulmaz, süresi dolunca kalkar), düğüm uçtan uca (otomatik alma, iki tarafta oynatılabilir dosya, ömür dolunca iki tarafta silme, büyük kayıt reddi, çıkışta temizlik); arayüz tarayıcıda **sahte mikrofonla** (osilatör) denendi: kayıt çubuğu, 7,5 sn'lik geçerli WAV, gelen sesli mesaj, oynatıcının dosyayı çözmesi, süresi dolunca kalkma. Linux derlemesi Kali'de (clippy temiz).
 - **Denenmedi:** gerçek mikrofonla kayıt (macOS izin penceresi ve Linux mikrofonu kullanıcı gerektirir) — paket kurulunca denenecek.
 
-## 3.8 5.8 Son testler ve hız (sürüyor, #64)
+## 3.8 5.8 Son testler ve hız (yapıldı, 2026-11-28, #64)
 
 - **Dosya hızı:** yerelde 76 MB/sn idi, gerçek Wi-Fi'de (Mac ↔ Kali, RTT ort. 85 ms, dalgalı) 1,2 MB/sn. Sebep: güvenilir kanal kaybı yalnızca zaman aşımıyla (≥ 200 ms) fark ediyordu ve tek seferde 256 parçalık hızlandırılmamış patlamalar gidiyordu. Yapılan (4f1735c):
   - **Hızlı yeniden gönderim** (RFC 9002 paket eşiği = 3): sonraki parçalar onaylanınca aradaki kayıp hemen yeniden gönderilir → ölçüm 1,2 → ≈ 2 MB/sn.
   - **Tıkanıklık penceresi** (Reno benzeri): 32 parçadan başlar, onaylarla büyür (en çok 1024), kayıpta yarıya, zaman aşımında 4'e iner; zaman aşımında da en çok bir pencere kadar yeniden gönderilir. **Kontrol kanalı** (acil durum, adaylar) pencereden muaftır — yoksa ağ değişiminde kurtarma mesajları kayıp sohbet verisinin arkasında kalıyordu (netsim testi yakaladı).
   - Dosya penceresi 256 KB → 1 MB (85 ms RTT'de üst sınır ≈ 12 MB/sn). Yerelde 60 MB/sn. **Gerçek Wi-Fi ölçümü Kali erişilince** (2026-11-28'de erişilemedi).
 - **Bulunan gerçek hata (düzeltildi):** bir taraf oturumu kaybedip (uyku, çökme; CLOSE yolda kaybolmuş) yeniden bağlanınca karşı taraf bayat oturumu yüzünden "meşgul" diyordu; bayat oturum zaman aşımına uğrayana kadar (20 sn'den uzun) bağlanılamıyordu. Ara sıra düşen `wake_reconnects_chat` testinin kökü buydu. Artık var olan oturum varken gelen yeni el sıkışma eskisinin yerini alır (oturum kuşağı ile eski oturumun olayları yenisini etkilemez). Test: `stale_session_is_replaced_by_new_handshake` (düzeltme olmadan düşer); yük altında 6/6.
-- Kalan: gerçek deneme turu (dosya hızı, süreli silme, yanıt, arşiv, sesli mesaj — test hesaplarıyla; mikrofon kullanıcıyla), Faz 5 sonuç belgesi.
+- **Gerçek ölçüm (2026-11-28, Mac → Kali, aynı ev, IPv6 doğrudan, RTT ≈ 6 ms):** 25 MB üç kez 16–20 sn (≈ 1,2–1,6 MB/sn), üçünde de SHA-256 aynı. Aynı bağlantıda düz `scp` (TCP) 2,8 MB/sn — ağın kendisi yavaş (≈ 22 Mbit/sn); hop TCP'nin ≈ %55'inde. Pencere artık darboğaz değil (6 ms RTT'de 1 MB pencere yeter); kalan fark büyük olasılıkla küçük UDP paketleri (≈ 1,2 KB) ve Wi-Fi'nin UDP patlamalarına davranışı — paket boyu / hızlandırma (pacing) ileride.
+- **Ara sıra düşen test:** `periodic_rekey_keeps_session_alive` ≈ 200'de 1 (bu değişiklikten önce de aynı) — #66.
+- **Masaüstü uçtan uca testi** (Linux CI, `desktop/e2e`): hesap aç → arkadaş ekle → iki yönlü mesaj; ilk çalışmada gerçek bir hata buldu (hesap açınca ekran "Başla"da kalıyordu) — düzeltildi.
+- Gerçek denemeler: süreli silme ve şifreli kuyruk (5.2), dosya aktarımı (5.5 + yukarıdaki ölçüm) test hesaplarıyla Mac ↔ Kali; yanıt, arşiv, dosya ve sesli mesaj arayüzü tarayıcıda sahte arka uç/mikrofonla. **Gerçek mikrofonla kayıt kullanıcıda denenecek.**
+
+## 3.9 Faz 5 sonucu
+
+Faz 5 tamamlandı (2026-11-28): mesaj biçimi v2 (ömür + yanıt), süreli ve sunucuda hiç tutulmayan mesajlar (gelenler yalnızca bellekte, giden kutusu şifreli), yerel şifreli arşiv, WhatsApp benzeri yanıt, P2P dosya aktarımı (2 GB / relay 50 MB, SHA-256 doğrulamalı), sesli mesaj (WAV, mikrofon izni yalnızca mikrofon). Yan kazanımlar: güvenilir kanalda hızlı yeniden gönderim + tıkanıklık denetimi, bayat oturum hatası, hesap silme, sunucu sıkılaştırma (#55), masaüstü uçtan uca CI testi. Açık: gerçek mikrofon denemesi, #66, dosya hızında UDP paket boyu/pacing.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 

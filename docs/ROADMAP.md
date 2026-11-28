@@ -14,7 +14,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | **Faz 2** — Sunucu | Rendezvous + coturn, arkadaşlık, sunucu üzerinden oturum, çevrimdışı kuyruk | ✅ Tamamlandı (2.1–2.12); QR eşleştirme (#26) Faz 4'e taşındı |
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ✅ Bitti (3.1–3.10) |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | 🟡 Sürüyor (4.1–4.6 tamam, 4.7 kaldı) |
-| **Faz 5** — Mesajlaşma özellikleri | Süreli (kalıcı olmayan) mesajlar + yerel arşiv, mesaja yanıt, P2P dosya aktarımı (sunucuda durmaz), sesli mesaj — [FAZ5-PLAN.md](FAZ5-PLAN.md) | ⚪ Sıradaki (Android'den önce, kullanıcı kararı) |
+| **Faz 5** — Mesajlaşma özellikleri | Süreli (kalıcı olmayan) mesajlar + yerel arşiv, mesaja yanıt, P2P dosya aktarımı (sunucuda durmaz), sesli mesaj — [FAZ5-PLAN.md](FAZ5-PLAN.md) | ✅ Tamamlandı (5.1–5.8, 2026-11-28) |
 | **Faz 6** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
 | **Faz 7** — Sesli arama | Gerçek zamanlı ses (datagram kanalı, Opus), masaüstü + Android | ⚪ Android'den sonra |
 
