@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: sürüyor (6.1–6.5 tamam), 2026-11-29. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: sürüyor (6.1–6.6 tamam), 2026-11-29. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -156,6 +156,41 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
   mikrofonla kaydedilen sesli mesaj arkadaşa gider. Cihaz testlerinin hepsi (5) emülatörde geçti.
 - Gerçek telefon denemesi (gerçek mikrofon, büyük dosya, mobil veri, relay sınırı 50 MB) 6.7'deki
   toplu turda.
+
+## 3.6 6.6 FCM ile uyandırma (yapıldı, 2026-11-29, #38)
+
+- **Protokol:** `set_push_token {platform, token}` → `ok`; `wake {to}` → `woken {status}`
+  (`sent`, `online`, `no_token`, `unavailable`, `rate_limited`). Eski sunucu bunları tanımaz;
+  istemci sessizce geçer.
+- **Sunucu:** jeton DB'de (`push_tokens`, v1'den beri hazırdı; hesap silinince silinir).
+  `wake`: yalnızca arkadaşlar, alıcı çevrimdışıysa; sınırlar: aynı çifte 30 sn'de bir, gönderen
+  başına saatte 60. FCM HTTP v1 (`push.rs`): hizmet hesabı anahtarıyla RS256 JWT (`ring`) →
+  OAuth2 erişim belirteci (önbellekte) → **içeriksiz** `{"t":"wake"}`, `priority: HIGH`,
+  ömür 60 sn; gönderen/mesaj/kimlik yazılmaz. FCM "UNREGISTERED" → jeton silinir.
+  `--fcm-credentials`; `deploy/install.sh` `/var/lib/hop/fcm.json` varsa açar (600, hop).
+- **Çekirdek:** çevrimdışı arkadaşa mesaj kuyruğa girince `wake` (kişi başına 30 sn'de bir);
+  jeton `<home>/push_token`, düğüm her açılışta sunucuya bildirir (`Service::set_push_token`,
+  FFI `set_push_token`). Masaüstü de (jetonu olmadığı halde) telefonları uyandırır.
+- **Android:** Firebase Messaging (BOM 35.1.0), **google-services.json yok** (K25): değerler
+  `android/local.properties`'te `hop.fcm.*` (depoya girmez) → BuildConfig → `FirebaseApp` koddan
+  başlatılır; otomatik başlatma ve analitik kapalı. Ayar yoksa FCM'siz derlenir.
+  `HopFcmService`: jeton → çekirdek; `wake` → ön plan servisi (`HopService.wake`; "arka planda
+  çevrimiçi kal" kapalıysa 90 sn sonra durur).
+- **Testler:** sunucu — sahte Google (JWT RS256 imzası doğrulanır): içeriksiz bildirim, yüksek
+  öncelik, hız sınırı, arkadaş olmayan reddedilir, belirteç önbelleği, geçersiz jeton, jeton
+  kuralları ve hesap silmede silinme; hizmet katmanı — çevrimdışı arkadaşa mesaj → doğru jetona
+  bildirim, içerik/gönderen sızmaz, 30 sn'de tek. Test RSA anahtarı çalışmada üretilir (depoda
+  anahtar yok).
+- **Gerçek FCM (2026-11-29, emülatör + Mac'te yerel sunucu, kullanıcının Firebase projesi):**
+  uygulama süreci öldürüldü (`am kill`, arka plan servisi kapalı) → Mac CLI mesaj yazdı →
+  sunucu gerçek FCM'e gönderdi → uygulama **2 sn'de** uyandı, 0,5 sn sonra çevrimiçi. (Teslim
+  bu ortamda olmadı: emülatörün sanal NAT'ı Mac'le doğrudan yola izin vermiyor, yerel sunucuda
+  TURN yok — gerçek sunucuda TURN var.) Betik: `target/realtest/push-local.sh`.
+- **VDS (2026-11-29, kullanıcı onayıyla):** yeni hop-server (Mac'te `cargo zigbuild`, glibc
+  2.39; CI fatura nedeniyle kapalı), `fcm.json` (içeriği okunmadan, 600 hop), `install.sh`:
+  yedek alındı, "FCM ile uyandırma açık", parmak izi aynı, başarısız servis yok.
+- Açık soru: FCM çalıştığına göre "arka planda çevrimiçi kal" varsayılanı kapalı mı olsun (pil)?
+  Gerçek telefonda Doze + FCM ölçümü 6.7'de.
 
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 

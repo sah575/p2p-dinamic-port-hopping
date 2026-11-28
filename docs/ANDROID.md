@@ -121,3 +121,18 @@ etiketiyle yazar. Bilgisayar tarafını `target/realtest/android-real.sh <telefo
   kaydet (SAF), WAV kodlama; `VoiceRecorder` (AudioRecord, 16 kHz), `VoicePlayer` (MediaPlayer).
 - Gelen dosyalar: `getExternalFilesDir(null)/gelen` (uygulamaya özel; "Kaydet…" ile dışarı).
 - Çekirdek çağrıları `Hop.call` üzerinden ve `Dispatchers.IO`'da yapılmalı (bkz. FAZ6-PLAN §3.5).
+
+### FCM (6.6)
+
+`android/local.properties` (depoya girmez) — Firebase konsolundaki Android uygulamasının
+(`hop.p2p`) `google-services.json`'undaki değerler:
+
+```properties
+hop.fcm.projectId=<project_info.project_id>
+hop.fcm.senderId=<project_info.project_number>
+hop.fcm.appId=<client.client_info.mobilesdk_app_id>
+hop.fcm.apiKey=<client.api_key.current_key>
+```
+
+Sunucu: hizmet hesabı anahtarı VDS'te `/var/lib/hop/fcm.json` (600, hop) → `install.sh`
+`--fcm-credentials` ekler. Yerel deneme: `target/realtest/push-local.sh` (emülatör).

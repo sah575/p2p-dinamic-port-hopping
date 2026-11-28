@@ -101,3 +101,16 @@ Açık kalanlar:
   - İkili WebSocket çerçevesi bağlantıyı kapatır (sınırsız hata cevabı üretilemez).
   - STUN: tablo dolunca sıfırlanmaz (yalnız boşta kovalar atılır, yer yoksa yeni IP'ye cevap yok), genel tavan saniyede 2000 cevap, `SOFTWARE` alanı yok.
   - rustls "Illegal SNI" uyarıları susturuldu (`info,rustls=error`).
+
+## FCM ile uyandırma (Faz 6.6)
+
+Firebase konsolu → Proje ayarları → Hizmet hesapları → "Yeni özel anahtar oluştur". Dosya
+**gizli**: yalnızca sunucuya, içeriği gösterilmeden kopyalanır ve yerel kopyası silinir:
+
+```bash
+ssh root@<VDS> 'install -o hop -g hop -m 600 /dev/stdin /var/lib/hop/fcm.json' < <anahtar>.json
+```
+
+Sonra `install.sh` yeniden çalıştırılır; `/var/lib/hop/fcm.json` varsa sunucu
+`--fcm-credentials` ile başlar (günlükte "FCM ile uyandırma açık"). Kapatmak için dosyayı silip
+`install.sh`'i yeniden çalıştırın.
