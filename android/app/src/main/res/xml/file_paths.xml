@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Yalnızca gelen dosyalar klasörü paylaşılabilir (Media.open). -->
+<paths>
+    <external-files-path name="gelen" path="gelen/" />
+    <files-path name="gelen-ic" path="gelen/" />
+</paths>

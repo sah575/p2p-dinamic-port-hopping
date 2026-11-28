@@ -114,3 +114,10 @@ etiketiyle yazar. Bilgisayar tarafını `target/realtest/android-real.sh <telefo
 - Gerçek deneme: `RealBackgroundTest` (`hopSteps=net,doze` ile adım seçimi) +
   `target/realtest/android-bg.sh <telefon-nick>`; cihaz ayarları (ekran, şarj görünümü, Doze,
   Wi‑Fi) sonunda eski hâline getirilir. Telefon test başlarken kilitsiz olmalı.
+
+### Dosya ve ses (6.5)
+
+- `Media`: seçici içeriğini önbelleğe kopyalama, aç (FileProvider, `res/xml/file_paths.xml`),
+  kaydet (SAF), WAV kodlama; `VoiceRecorder` (AudioRecord, 16 kHz), `VoicePlayer` (MediaPlayer).
+- Gelen dosyalar: `getExternalFilesDir(null)/gelen` (uygulamaya özel; "Kaydet…" ile dışarı).
+- Çekirdek çağrıları `Hop.call` üzerinden ve `Dispatchers.IO`'da yapılmalı (bkz. FAZ6-PLAN §3.5).

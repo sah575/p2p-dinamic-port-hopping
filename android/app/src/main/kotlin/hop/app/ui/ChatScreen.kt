@@ -62,10 +62,15 @@ import hop.app.pathText
 import hop.app.quoteAuthor
 import hop.app.remainingText
 import hop.app.statusMark
+import hop.app.timeline
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PlayArrow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private val timeFmt = SimpleDateFormat("HH:mm", Locale.forLanguageTag("tr-TR"))
 
@@ -81,6 +86,50 @@ fun ChatScreen(ui: UiState, peer: String, vm: AppVm) {
     var text by rememberSaveable(peer) { mutableStateOf("") }
     var replyTo by remember(peer) { mutableStateOf<Msg?>(null) }
     val messages = ui.chat.messages
+    val timeline = ui.chat.timeline()
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    // Dosya seçici (Storage Access Framework; geniş depolama izni gerekmez).
+    val pick = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri -> if (uri != null) vm.sendFile(peer, uri) }
+    // Sesli mesaj: mikrofon izni ilk kayıtta sorulur.
+    var recorder by remember(peer) { mutableStateOf<hop.app.VoiceRecorder?>(null) }
+    var recSec by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    fun startRec() {
+        runCatching { hop.app.VoiceRecorder().also { it.start() } }
+            .onSuccess { recorder = it }
+            .onFailure { vm.toast("Mikrofon açılamadı: ${it.message}") }
+    }
+    val askMic = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { ok -> if (ok) startRec() else vm.toast("Sesli mesaj için mikrofon izni gerekli") }
+    LaunchedEffect(recorder) {
+        while (recorder != null) {
+            recSec = recorder!!.seconds
+            if (recSec >= hop.app.Media.MAX_SECONDS) {
+                recorder?.stop(true)?.let { vm.sendVoice(peer, it) }
+                recorder = null
+            }
+            delay(250)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(peer) {
+        onDispose { recorder?.stop(false); hop.app.VoicePlayer.stop() }
+    }
+    // Gelen dosyayı kullanıcının seçtiği yere kaydetme.
+    var saving by remember { mutableStateOf<hop.app.Xfer?>(null) }
+    val saveAs = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri ->
+        val x = saving
+        saving = null
+        if (uri != null && x?.path != null) {
+            runCatching { hop.app.Media.saveTo(ctx, x.path, uri) }
+                .onSuccess { vm.toast("✓ ${x.file} kaydedildi") }
+                .onFailure { vm.toast("Kaydedilemedi: ${it.message}") }
+        }
+    }
     // Yanıtlanan mesaj silinirse yanıt çubuğu kalkar.
     if (replyTo != null && messages.none { it.id == replyTo!!.id }) replyTo = null
 
@@ -93,8 +142,8 @@ fun ChatScreen(ui: UiState, peer: String, vm: AppVm) {
         }
     }
     val list = rememberLazyListState()
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1)
+    LaunchedEffect(timeline.size) {
+        if (timeline.isNotEmpty()) list.animateScrollToItem(timeline.size - 1)
     }
 
     Scaffold(
@@ -149,7 +198,33 @@ fun ChatScreen(ui: UiState, peer: String, vm: AppVm) {
                         IconButton(onClick = { replyTo = null }) { Icon(Icons.Filled.Close, "yanıtı kaldır") }
                     }
                 }
+                if (recorder != null) {
+                    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp).testTag("rec-bar"), verticalAlignment = Alignment.CenterVertically) {
+                        Text("● ", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "Kaydediliyor · ${clock(recSec)} / ${clock(hop.app.Media.MAX_SECONDS)}",
+                            Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                        )
+                        TextButton(onClick = { recorder?.stop(false); recorder = null }) { Text("İptal") }
+                        androidx.compose.material3.Button(
+                            onClick = { recorder?.stop(true)?.let { vm.sendVoice(peer, it) }; recorder = null },
+                            modifier = Modifier.testTag("rec-send"),
+                        ) { Text("Gönder") }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { pick.launch(arrayOf("*/*")) }, modifier = Modifier.testTag("attach")) {
+                        Icon(Icons.Filled.AttachFile, "dosya gönder")
+                    }
+                    IconButton(
+                        onClick = {
+                            if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) ==
+                                android.content.pm.PackageManager.PERMISSION_GRANTED
+                            ) startRec() else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+                        },
+                        enabled = recorder == null,
+                        modifier = Modifier.testTag("mic"),
+                    ) { Icon(Icons.Filled.Mic, "sesli mesaj kaydet") }
                     OutlinedTextField(
                         text, { text = it }, placeholder = { Text("Mesaj") }, maxLines = 5,
                         modifier = Modifier.weight(1f).testTag("input"),
@@ -168,7 +243,7 @@ fun ChatScreen(ui: UiState, peer: String, vm: AppVm) {
             }
         },
     ) { pad ->
-        if (messages.isEmpty()) {
+        if (timeline.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(pad).padding(24.dp), contentAlignment = Alignment.Center) {
                 Text(
                     "Mesajlar teslimden ${ui.settings.msg_ttl_min} dk sonra iki tarafta da silinir; " +
@@ -184,12 +259,28 @@ fun ChatScreen(ui: UiState, peer: String, vm: AppVm) {
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items(messages, key = { it.id + it.dir }) { m ->
-                Bubble(
-                    m, name, messages, archived = m.id in ui.archived, now = now,
-                    onReply = { replyTo = m },
-                    onArchive = { vm.archive(peer, listOf(m.id)) },
-                )
+            items(timeline, key = { it.key }) { item ->
+                when (item) {
+                    is hop.app.Item.M -> {
+                        val m = item.m
+                        Bubble(
+                            m, name, messages, archived = m.id in ui.archived, now = now,
+                            onReply = { replyTo = m },
+                            onArchive = { vm.archive(peer, listOf(m.id)) },
+                        )
+                    }
+                    is hop.app.Item.X -> XferCard(
+                        item.x, vm,
+                        onPlay = { x ->
+                            scope.launch {
+                                val p = vm.voicePath(x.fid) ?: return@launch
+                                runCatching { hop.app.VoicePlayer.play(x.fid, p) { } }
+                                    .onFailure { vm.toast("Çalınamadı: ${it.message}") }
+                            }
+                        },
+                        onSave = { x -> saving = x; saveAs.launch(x.file) },
+                    )
+                }
             }
         }
     }
@@ -246,6 +337,63 @@ private fun Bubble(
             DropdownMenuItem(text = { Text("Kopyala") }, onClick = { menu = false; clipboard.setText(AnnotatedString(m.text)) })
             if (!archived) {
                 DropdownMenuItem(text = { Text("Arşivle ★") }, onClick = { menu = false; onArchive() }, modifier = Modifier.testTag("menu-archive"))
+            }
+        }
+    }
+}
+
+private fun clock(s: Int) = "%d:%02d".format(s / 60, s % 60)
+
+/** Dosya / sesli mesaj kartı (masaüstündeki aktarım kartlarının karşılığı). */
+@Composable
+private fun XferCard(x: hop.app.Xfer, vm: AppVm, onPlay: (hop.app.Xfer) -> Unit, onSave: (hop.app.Xfer) -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val mine = !x.incoming
+    Box(Modifier.fillMaxWidth(), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
+        Surface(
+            color = if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.widthIn(max = 300.dp).testTag("xfer-${x.file}"),
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (x.voice) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val ready = x.state == "done" || (mine && x.state != "failed")
+                        IconButton(onClick = { onPlay(x) }, enabled = ready && x.state == "done", modifier = Modifier.testTag("play")) {
+                            Icon(Icons.Filled.PlayArrow, "çal")
+                        }
+                        Text("🎤 sesli mesaj · ${clock(hop.app.Media.voiceSeconds(x.size))}")
+                    }
+                } else {
+                    Text("📎 ${x.file}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(hop.app.sizeText(x.size), style = MaterialTheme.typography.labelSmall)
+                }
+                when (x.state) {
+                    "offered" -> Text("Kabul edersen dosya bu cihaza indirilir.", style = MaterialTheme.typography.bodySmall)
+                    "waiting" -> Text("Karşının kabulü bekleniyor…", style = MaterialTheme.typography.bodySmall)
+                    "active" -> androidx.compose.material3.LinearProgressIndicator(
+                        progress = { if (x.size > 0) x.done.toFloat() / x.size else 0f },
+                        modifier = Modifier.fillMaxWidth().testTag("progress"),
+                    )
+                    "done" -> Text(if (x.incoming) "✓ alındı" else "✓ gönderildi", style = MaterialTheme.typography.labelSmall, modifier = Modifier.testTag("done-${x.file}"))
+                    "failed" -> Text("✗ ${x.reason ?: "başarısız"}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (x.state == "offered") {
+                        androidx.compose.material3.Button(onClick = { vm.acceptFile(x) }, modifier = Modifier.testTag("accept-file")) { Text("Kabul et") }
+                        TextButton(onClick = { vm.rejectFile(x) }) { Text("Reddet") }
+                    }
+                    if ((x.state == "waiting" || x.state == "active") && !x.voice) {
+                        TextButton(onClick = { vm.cancelFile(x) }) { Text("İptal") }
+                    }
+                    if (x.state == "done" && x.incoming && !x.voice && x.path != null) {
+                        TextButton(onClick = { runCatching { hop.app.Media.open(ctx, x.path) }.onFailure { vm.toast("Açacak uygulama yok") } }) { Text("Aç") }
+                        TextButton(onClick = { onSave(x) }, modifier = Modifier.testTag("save-file")) { Text("Kaydet…") }
+                    }
+                    if ((x.state == "done" && !x.voice) || x.state == "failed") {
+                        TextButton(onClick = { vm.dismissFile(x.fid) }) { Text("Kapat") }
+                    }
+                }
             }
         }
     }

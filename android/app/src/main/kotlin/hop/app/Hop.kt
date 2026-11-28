@@ -63,8 +63,13 @@ class Hop(private val ctx: Context) {
 
     /** Komut çalıştırır ve sonucu çözer; hata metni [HopError] olarak gelir. */
     suspend inline fun <reified T> call(cmd: String, noinline args: JsonObjectBuilder.() -> Unit = {}): T {
+        val body = buildJsonObject(args).toString()
+        // Çağrı her zaman Kotlin iş havuzunda: Rust'ın "hazır" geri çağırması coroutine'i kendi
+        // (tokio) iş parçacığında satır içinde sürdürmesin; sürdürülen kod yeniden Rust'a
+        // girerse JNA iş parçacığını yanlış anda ayırmaya çalışıp süreci çökertir (Faz 6.5'te
+        // emülatörde görüldü: "attempting to detach while still running code").
         val raw = try {
-            core.call(cmd, buildJsonObject(args).toString())
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { core.call(cmd, body) }
         } catch (e: HopException.Failed) {
             throw HopError(e.msg)
         }

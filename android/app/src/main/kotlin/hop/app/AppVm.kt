@@ -302,6 +302,46 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(toast = if (on) "Arka planda çevrimiçi kalınacak" else "Uygulama kapanınca çevrimdışı olursun") }
     }
 
+    // ------------------------------------------------------------ dosya ve ses (6.5)
+
+    /** Seçicideki dosyayı gönderir (önce önbelleğe kopyalanır). */
+    fun sendFile(peer: String, uri: android.net.Uri) = act {
+        val f = try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Media.copyToCache(ctx, uri) }
+        } catch (e: Exception) {
+            throw HopError("dosya okunamadı: ${e.message}")
+        }
+        hop.call<String>("send_file") { put("peer", peer); put("path", f.path) }
+    }
+
+    fun acceptFile(x: Xfer) = act {
+        hop.call<String>("accept_file") { put("peer", x.peer); put("fid", x.fid); put("name", x.file) }
+    }
+
+    fun rejectFile(x: Xfer) = act {
+        hop.run("reject_file") { put("peer", x.peer); put("fid", x.fid) }
+        _ui.update { it.copy(chat = it.chat.dismiss(x.fid)) }
+    }
+
+    fun cancelFile(x: Xfer) = act {
+        hop.run("cancel_file") { put("peer", x.peer); put("fid", x.fid) }
+    }
+
+    fun dismissFile(fid: String) = _ui.update { it.copy(chat = it.chat.dismiss(fid)) }
+
+    fun sendVoice(peer: String, wav: ByteArray) = act {
+        val b64 = android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)
+        hop.call<String>("send_voice") { put("peer", peer); put("wav_b64", b64) }
+    }
+
+    /** Sesli mesajın dosya yolu (süresi dolduysa hata). */
+    suspend fun voicePath(fid: String): String? = try {
+        hop.call<String>("voice_path") { put("fid", fid) }
+    } catch (e: HopError) {
+        _ui.update { it.copy(toast = e.message) }
+        null
+    }
+
     fun clearToast() = _ui.update { it.copy(toast = null) }
     fun clearFound() = _ui.update { it.copy(found = null, searched = false, error = null) }
     fun toast(t: String) = _ui.update { it.copy(toast = t) }

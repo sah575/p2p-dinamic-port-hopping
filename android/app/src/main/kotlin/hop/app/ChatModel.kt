@@ -46,6 +46,26 @@ data class PathInfo(
     val reconnecting: Int? = null,
 )
 
+/** Bir dosya / sesli mesaj aktarımı (Faz 6.5; masaüstündeki `Xfer`). */
+data class Xfer(
+    val fid: String,
+    val peer: String,
+    val file: String,
+    val size: Long,
+    val done: Long = 0,
+    val incoming: Boolean,
+    /** "file" ya da "voice". */
+    val kind: String,
+    /** offered: kabul bekliyor (gelen) · waiting: karşının kabulü bekleniyor · active · done · failed */
+    val state: String,
+    val path: String? = null,
+    val reason: String? = null,
+    /** Zaman çizelgesinde sıralama için. */
+    val at_ms: Long,
+) {
+    val voice get() = kind == "voice"
+}
+
 data class Chat(
     /** peer → yol (yalnızca açık oturumlar). */
     val paths: Map<String, PathInfo> = emptyMap(),
@@ -54,21 +74,57 @@ data class Chat(
     /** Açık sohbetin mesajları. */
     val messages: List<Msg> = emptyList(),
     val selected: String? = null,
+    /** fid → aktarım. */
+    val files: Map<String, Xfer> = emptyMap(),
 )
 
 private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
 private fun JsonObject.long(k: String): Long? = (this[k] as? JsonPrimitive)?.longOrNull
 private fun JsonObject.bool(k: String): Boolean? = (this[k] as? JsonPrimitive)?.booleanOrNull
 
-/** Olayı uygular; ikinci değer kullanıcıya gösterilecek kısa bilgi (varsa). */
-fun Chat.apply(e: Event): Pair<Chat, String?> {
+/** Olayı uygular; ikinci değer kullanıcıya gösterilecek kısa bilgi (varsa). `now`: aktarım
+ *  kartlarının zamanı (test için verilebilir). */
+fun Chat.apply(e: Event, now: Long = System.currentTimeMillis()): Pair<Chat, String?> {
     val b = e.body
     val peer = b.str("peer")
     fun path(f: PathInfo.() -> PathInfo): Chat {
         val p = peer ?: return this
         return copy(paths = paths + (p to (paths[p] ?: PathInfo()).f()))
     }
+    fun xfer(f: Xfer.() -> Xfer): Chat {
+        val id = b.str("fid") ?: return this
+        val x = files[id] ?: return this
+        return copy(files = files + (id to x.f()))
+    }
     return when (e.type) {
+        "file_offered" -> {
+            if (peer == null) return this to null
+            val fid = b.str("fid") ?: return this to null
+            // Sesli mesajı düğüm kendiliğinden alır: kabul sorulmaz.
+            val voice = b.str("kind") == "voice"
+            val x = Xfer(
+                fid = fid, peer = peer, file = b.str("file") ?: "", size = b.long("size") ?: 0, incoming = true,
+                kind = b.str("kind") ?: "file", state = if (voice) "active" else "offered", at_ms = now,
+            )
+            val c = copy(files = files + (fid to x), unread = if (peer != selected) unread + (peer to (unread[peer] ?: 0) + 1) else unread)
+            c to if (voice) null else "📎 ${b.str("name")} dosya göndermek istiyor: ${x.file} (${sizeText(x.size)})"
+        }
+        "file_sending" -> {
+            if (peer == null) return this to null
+            val fid = b.str("fid") ?: return this to null
+            val x = Xfer(
+                fid = fid, peer = peer, file = b.str("file") ?: "", size = b.long("size") ?: 0, incoming = false,
+                kind = b.str("kind") ?: "file", state = "waiting", at_ms = now,
+            )
+            copy(files = files + (fid to x)) to null
+        }
+        "file_progress" -> xfer { copy(done = b.long("done") ?: done, state = "active") } to null
+        "file_done" -> {
+            val x = files[b.str("fid")]
+            xfer { copy(done = size, state = "done", path = b.str("path")) } to
+                if (x != null && x.incoming && !x.voice) "✓ ${x.file} kaydedildi" else null
+        }
+        "file_failed" -> xfer { copy(state = "failed", reason = b.str("reason")) } to null
         "started" -> path {
             copy(
                 kind = b.str("path"), peerIp = b.str("peer_ip"), relay = b.str("relay"),
@@ -112,9 +168,10 @@ fun Chat.apply(e: Event): Pair<Chat, String?> {
             ) to null
         }
         "expired" -> {
-            if (peer != selected) return this to null
+            // Süresi dolan mesajlar ve sesli mesajlar iki tarafta da silindi (5.2, 5.7).
             val gone = (b["ids"]?.jsonArray ?: return this to null).map { it.jsonPrimitive.content }.toSet()
-            copy(messages = messages.filterNot { it.id in gone }) to null
+            val c = copy(files = files - gone)
+            (if (peer != selected) c else c.copy(messages = messages.filterNot { it.id in gone })) to null
         }
         "peer_interval" -> this to "${b.str("name")} port değiştirme aralığını ${(b.long("interval_ms") ?: 0) / 1000} sn yaptı"
         "reconnect_gave_up" -> this to "${b.str("name")} ile bağlantı kurulamadı; mesajlar kuyrukta"
@@ -128,6 +185,33 @@ fun Chat.select(peer: String, history: List<Msg>): Chat =
     copy(selected = peer, messages = history, unread = unread - peer)
 
 fun Chat.close(): Chat = copy(selected = null, messages = emptyList())
+
+/** Kartı kapat (bitmiş ya da başarısız aktarım). */
+fun Chat.dismiss(fid: String): Chat = copy(files = files - fid)
+
+/** Zaman çizelgesi öğesi: mesaj ya da aktarım kartı. */
+sealed interface Item {
+    val key: String
+    val at: Long
+    data class M(val m: Msg) : Item { override val key get() = "m" + m.id + m.dir; override val at get() = m.at_ms }
+    data class X(val x: Xfer) : Item { override val key get() = "x" + x.fid; override val at get() = x.at_ms }
+}
+
+/** Açık sohbetin mesajları ve aktarımları, zamana göre tek liste (eşit zamanda mesaj önce). */
+fun Chat.timeline(): List<Item> {
+    val peer = selected ?: return emptyList()
+    val items = messages.map { Item.M(it) } + files.values.filter { it.peer == peer }.map { Item.X(it) }
+    return items.withIndex().sortedWith(compareBy({ it.value.at }, { it.index })).map { it.value }
+}
+
+/** Okunur boyut ("1.5 MB"). */
+fun sizeText(n: Long): String {
+    val u = listOf("B", "KB", "MB", "GB")
+    var v = n.toDouble()
+    var i = 0
+    while (v >= 1024 && i < u.size - 1) { v /= 1024; i++ }
+    return if (i == 0) "$n B" else String.format(java.util.Locale.ROOT, "%.1f %s", v, u[i])
+}
 
 /** Silinmesine kalan süre ("4 dk", "35 sn"); süresizse boş. */
 fun remainingText(expiresMs: Long?, nowMs: Long): String {

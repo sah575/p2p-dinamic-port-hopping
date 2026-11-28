@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: sürüyor (6.1–6.4 tamam), 2026-11-29. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: sürüyor (6.1–6.5 tamam), 2026-11-29. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -35,7 +35,7 @@ mesaj). Telefona özgü iki iş: **arka planda yaşamak** (uyku/Doze, ağ deği�
 | 6.4 | **Arka plan:** ön plan servisi (K23), ağ değişimi (`ConnectivityManager` → düğümün ağ değişimi yolu), Doze/uyku sonrası yeniden bağlanma, pil optimizasyonu yönlendirmesi, bildirimler (yeni mesaj) | 6.2 | 2,5 gün |
 | 6.5 | **Dosya + sesli mesaj:** SAF seçici, ilerleme, kabul/ret/iptal, kaydetme; mikrofon izni, basılı tut kayıt, oynatıcı | 6.3 | 2 gün |
 | 6.6 | **FCM uyandırma (#38):** Firebase projesi (kullanıcı), sunucuda push jetonu + `wake` mesajı + hız sınırı + FCM HTTP v1; düğümde çevrimdışı arkadaşa `wake`; uygulamada FirebaseMessagingService → servis başlat; VDS'e dağıtım | 6.4 | 3 gün |
-| 6.7 | Testler (Rust + Kotlin birim, emülatörde enstrümantasyon, CI), **uzun oturum port değiştirme testi** (önce emülatörde, sonra telefonda gerçek ağda: 2–3 dk, ~15 adım, iki yönlü mesaj, kayıp kontrolü), gerçek deneme (telefon ↔ Mac ↔ Kali: hücresel ağ, Wi-Fi↔4G geçişi, ekran kapalı, uygulama kapalıyken FCM), imzalı APK sürümü, belgeler | hepsi | 2,5 gün |
+| 6.7 | Testler (Rust + Kotlin birim, emülatörde enstrümantasyon, CI), **uzun oturum port değiştirme testi** ve 6.5'in telefon denemesi (gerçek mikrofon, büyük dosya, mobil veri) (önce emülatörde, sonra telefonda gerçek ağda: 2–3 dk, ~15 adım, iki yönlü mesaj, kayıp kontrolü), gerçek deneme (telefon ↔ Mac ↔ Kali: hücresel ağ, Wi-Fi↔4G geçişi, ekran kapalı, uygulama kapalıyken FCM), imzalı APK sürümü, belgeler | hepsi | 2,5 gün |
 
 Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) → 6.5 → 6.6 → 6.7.
 
@@ -133,6 +133,29 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
   | Mobil → Wi‑Fi (Wi‑Fi'de başlayınca) | Mac'te ✓✓ (kullanıcı uygulamayı açmıştı, bildirim gereksizdi) |
   | Telefondan Mac'e | 0,5 sn (Mac çevrimdışıyken kuyruk, açılınca 12 sn'de teslim) |
   | Doze | **ölçülemedi:** bu Samsung'da `deviceidle force-idle deep` derin uykuya geçmiyor |
+
+## 3.5 6.5 Dosya + sesli mesaj (yapıldı, 2026-11-29, #71)
+
+- **Model:** `Xfer` + `Chat.files`; dosya olayları (`file_offered/sending/progress/done/failed`,
+  `expired`) ve mesajlarla dosya kartlarını zamana göre birleştiren `timeline()` (masaüstündeki
+  `timelineOf` ile aynı kural); birim testli.
+- **Dosya:** 📎 → sistem dosya seçici (SAF, geniş depolama izni yok) → içerik önbelleğe asıl adıyla
+  kopyalanıp gönderilir (`Media.copyToCache`; açılışta temizlenir). Kartta kabul/ret, ilerleme
+  çubuğu, iptal; gelen dosya uygulamanın `gelen/` klasörüne iner, **Aç** (FileProvider ile geçici
+  izin; yalnızca `gelen/` paylaşılır) ve **Kaydet…** (kullanıcının seçtiği yere).
+- **Sesli mesaj (K27):** 🎤 → `AudioRecord` 16 kHz tek kanal → WAV (masaüstüyle aynı biçim, en çok
+  5 dk); kayıt çubuğunda süre, Gönder / İptal (masaüstüyle aynı akış). Mikrofon izni ilk kayıtta
+  istenir. Gelen sesli mesaj kendiliğinden alınır, ▶ ile çalınır (`voice_path` → MediaPlayer),
+  süresi dolunca iki tarafta silinir.
+- **Bulunan hata (düzeltildi):** çekirdek çağrısı arayüzün coroutine kapsamından yapılınca Rust'ın
+  "hazır" geri çağırması coroutine'i tokio iş parçacığında satır içinde sürdürüyor, yeniden Rust'a
+  girilince JNA süreci çökertiyordu. `Hop.call` artık her zaman `Dispatchers.IO`'da çağırıyor.
+- **Testler:** birim (aktarım yaşam döngüsü, ses kendiliğinden alma ve silinme, başarısızlık,
+  zaman çizelgesi, boyut metni); emülatörde `FileVoiceTest`: gelen 300 KB dosya kabul → içerik
+  bayt bayt aynı; seçici kopyası; giden dosya arkadaşa ulaşır; gelen sesli mesaj çalınır;
+  mikrofonla kaydedilen sesli mesaj arkadaşa gider. Cihaz testlerinin hepsi (5) emülatörde geçti.
+- Gerçek telefon denemesi (gerçek mikrofon, büyük dosya, mobil veri, relay sınırı 50 MB) 6.7'deki
+  toplu turda.
 
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 

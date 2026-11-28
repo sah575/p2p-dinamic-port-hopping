@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Faz 6.5: sesli mesaj kaydı (yalnızca kayıt sırasında kullanılır). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Yedekleme kapalı: kimlik ve kişiler buluta ya da başka cihaza kopyalanmamalı. -->
     <application
@@ -27,6 +29,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Gelen dosyaları "Aç" ile başka uygulamaya geçici izinle vermek için. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- Düğümü arka planda çalışır tutar (K23). Android 14+: remoteMessaging türü. -->
         <service

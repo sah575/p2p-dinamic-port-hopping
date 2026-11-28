@@ -80,3 +80,55 @@ class ChatModelTest {
         assertFalse(deleteConfirmed("veli", "ali"))
     }
 }
+
+/** Aktarımlar ve zaman çizelgesi (Faz 6.5; masaüstündeki state.test.ts karşılıkları). */
+class XferModelTest {
+    private fun ev(s: String) = eventOf(s)
+
+    @Test
+    fun fileLifecycle() {
+        var c = Chat().select("A", listOf(Msg("m1", "in", "önce", 100)))
+        val (c1, t) = c.apply(ev("""{"type":"file_offered","peer":"A","name":"ali","fid":"f1","file":"rapor.pdf","size":2048,"kind":"file","ttl_s":300}"""), now = 200)
+        assertEquals("📎 ali dosya göndermek istiyor: rapor.pdf (2.0 KB)", t)
+        assertEquals("offered", c1.files["f1"]?.state)
+        c = c1.apply(ev("""{"type":"file_progress","peer":"A","fid":"f1","incoming":true,"done":1024,"size":2048}""")).first
+        assertEquals("active", c.files["f1"]?.state)
+        assertEquals(1024L, c.files["f1"]?.done)
+        val (c2, t2) = c.apply(ev("""{"type":"file_done","peer":"A","fid":"f1","incoming":true,"file":"rapor.pdf","path":"/x/rapor.pdf"}"""))
+        assertEquals("done", c2.files["f1"]?.state)
+        assertEquals(2048L, c2.files["f1"]?.done)
+        assertEquals("✓ rapor.pdf kaydedildi", t2)
+        // Zaman çizelgesi: önce mesaj (100), sonra dosya (200).
+        assertEquals(listOf("mm1in", "xf1"), c2.timeline().map { it.key })
+        assertNull(c2.dismiss("f1").files["f1"])
+    }
+
+    @Test
+    fun voiceIsAutoAcceptedAndExpires() {
+        var c = Chat().select("A", emptyList())
+        val (c1, t) = c.apply(ev("""{"type":"file_offered","peer":"A","name":"ali","fid":"v1","file":"ses.wav","size":32044,"kind":"voice","ttl_s":300}"""), now = 5)
+        assertNull(t)
+        assertEquals("active", c1.files["v1"]?.state)
+        c = c1.apply(ev("""{"type":"expired","peer":"A","ids":["v1"]}""")).first
+        assertNull(c.files["v1"])
+    }
+
+    @Test
+    fun sendingAndFailure() {
+        var c = Chat().select("A", emptyList())
+        c = c.apply(ev("""{"type":"file_sending","peer":"A","fid":"f2","file":"a.txt","size":10,"kind":"file"}"""), now = 1).first
+        assertEquals("waiting", c.files["f2"]?.state)
+        c = c.apply(ev("""{"type":"file_failed","peer":"A","fid":"f2","incoming":false,"reason":"reddedildi"}""")).first
+        assertEquals("failed", c.files["f2"]?.state)
+        assertEquals("reddedildi", c.files["f2"]?.reason)
+        // Başka kişinin aktarımı açık sohbetin çizelgesinde görünmez.
+        c = c.apply(ev("""{"type":"file_sending","peer":"B","fid":"f3","file":"b","size":1,"kind":"file"}"""), now = 2).first
+        assertEquals(listOf("xf2"), c.timeline().map { it.key })
+    }
+
+    @Test
+    fun sizes() {
+        assertEquals("512 B", sizeText(512))
+        assertEquals("1.5 MB", sizeText(1_572_864))
+    }
+}

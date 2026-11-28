@@ -47,6 +47,9 @@ abstract class FlowBase {
     @Before
     fun clean() {
         assumeTrue("hopServer/hopPin verilmedi", server != null && pin != null)
+        // Bildirim izni sorusu (Android 13+, sistem penceresi) akışın önüne geçmesin.
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("pm grant ${ctx.packageName} android.permission.POST_NOTIFICATIONS").close()
         // Önceki testin düğümü (aynı süreçte, uygulama ömrü) kapatılır.
         val hop = (ctx.applicationContext as HopApp).hop
         HopService.stop(ctx)
