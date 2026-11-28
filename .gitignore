@@ -12,3 +12,6 @@ keys/
 .DS_Store
 .idea/
 .vscode/
+
+# Claude Code alt ajan çalışma kopyaları
+.claude/worktrees/
