@@ -111,7 +111,7 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 
 ## 3.9 Faz 5 sonucu
 
-Faz 5 tamamlandı (2026-11-28): mesaj biçimi v2 (ömür + yanıt), süreli ve sunucuda hiç tutulmayan mesajlar (gelenler yalnızca bellekte, giden kutusu şifreli), yerel şifreli arşiv, WhatsApp benzeri yanıt, P2P dosya aktarımı (2 GB / relay 50 MB, SHA-256 doğrulamalı), sesli mesaj (WAV, mikrofon izni yalnızca mikrofon). Yan kazanımlar: güvenilir kanalda hızlı yeniden gönderim + tıkanıklık denetimi, bayat oturum hatası, hesap silme, sunucu sıkılaştırma (#55), masaüstü uçtan uca CI testi. Açık: gerçek mikrofon denemesi, #66, dosya hızında UDP paket boyu/pacing.
+Faz 5 tamamlandı (2026-11-28): mesaj biçimi v2 (ömür + yanıt), süreli ve sunucuda hiç tutulmayan mesajlar (gelenler yalnızca bellekte, giden kutusu şifreli), yerel şifreli arşiv, WhatsApp benzeri yanıt, P2P dosya aktarımı (2 GB / relay 50 MB, SHA-256 doğrulamalı), sesli mesaj (WAV, mikrofon izni yalnızca mikrofon). Yan kazanımlar: güvenilir kanalda hızlı yeniden gönderim + tıkanıklık denetimi, bayat oturum hatası, hesap silme, sunucu sıkılaştırma (#55), masaüstü uçtan uca CI testi. Sonradan kapananlar (2026-11-28): gerçek mikrofon denemesi (4.7 turunda), #66 (benzetimde port çakışması; gerçek sürücü zaten yedek porta geçiyordu), dosya hızı: kayıpta 0,7 küçülme + RTT başına +4 ile aynı Wi-Fi'de 4,0 → 6,1 MB/sn (TCP 12 MB/sn). Kalan fark: küçük UDP paketleri (1200 bayt) ve tek iş parçacıklı sürücü — ileride.
 
 ## 4. Protokol eklemeleri (`hop-core::app`)
 
