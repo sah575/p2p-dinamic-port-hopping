@@ -47,6 +47,19 @@ pub async fn register(
     Ok(res?)
 }
 
+/// Hesap silme sırası (CLI `hop account delete`, masaüstü "Hesabı sil"): önce
+/// `SignalClient::delete_account` (sunucu), sonra çalışan düğüm durdurulur, en son
+/// [`Store::wipe_profile`] (bu cihaz). Sunucuda silinemezse yerelde hiçbir şeye dokunulmaz:
+/// kimlik kaybolup hesap sunucuda sahipsiz kalmasın.
+///
+/// Hesap silme onayı: yazılan ad (`@` ve boşluklar atılır, büyük/küçük harf fark etmez)
+/// beklenenle aynı mı. Boş beklenen hiçbir zaman onaylanmaz.
+pub fn delete_confirmed(typed: &str, expected: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_start_matches('@').to_lowercase();
+    let e = norm(expected);
+    !e.is_empty() && norm(typed) == e
+}
+
 /// Nickname araması sonucu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -204,4 +217,20 @@ pub fn set_verified(store: &Store, peer_id: &str, verified: bool) -> Result<()> 
         .find(|c| c.peer_id().to_string() == peer_id)
         .context("kişi listesinde yok")?;
     store.set_verified(&c.name, verified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_confirmation_rules() {
+        assert!(delete_confirmed("ali", "ali"));
+        assert!(delete_confirmed("  @Ali ", "ali"));
+        assert!(delete_confirmed("ali", "@ali"));
+        assert!(!delete_confirmed("al", "ali"));
+        assert!(!delete_confirmed("ali2", "ali"));
+        assert!(!delete_confirmed("", ""));
+        assert!(!delete_confirmed("@", ""));
+    }
 }

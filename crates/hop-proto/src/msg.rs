@@ -103,6 +103,11 @@ pub enum ClientMsg {
     },
     /// coturn REST kimlik bilgisi → `turn_credentials`. En az bir arkadaş gerekir.
     TurnCredentials,
+    /// Kendi hesabını sil → `account_deleted`, ardından sunucu bağlantıyı kapatır. Hesap,
+    /// arkadaşlıklar ve bekleyen istekler (iki yönde) silinir; nickname 30 gün başkasına
+    /// verilmez (aynı kimlik geri alabilir). Çevrimiçi arkadaşlara `presence {online:false}`
+    /// gider. Hesap zaten yoksa da `account_deleted` döner (yeniden denemek güvenli).
+    DeleteAccount,
     Ping,
 }
 
@@ -180,6 +185,8 @@ pub enum ServerMsg {
         /// ör. `turn:188.132.198.43:3478?transport=udp`
         urls: Vec<String>,
     },
+    /// `delete_account` cevabı; sunucu ardından bağlantıyı kapatır.
+    AccountDeleted,
     /// Cevabı olmayan isteklerin onayı (ör. ret, sinyal).
     Ok,
     Pong,
@@ -297,6 +304,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s, r#"{"t":"set_nickname","nickname":"ali"}"#);
+        assert_eq!(
+            serde_json::to_string(&ClientMsg::DeleteAccount).unwrap(),
+            r#"{"t":"delete_account"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Envelope::new(Some(4), ServerMsg::AccountDeleted)).unwrap(),
+            r#"{"id":4,"t":"account_deleted"}"#
+        );
     }
 
     #[test]

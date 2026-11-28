@@ -57,6 +57,20 @@ chmod +x hop_0.1.0_amd64.AppImage
 Veriler `~/.hop` klasöründedir (komut satırı istemcisi `hop` ile ortak). Başka bir klasör için
 uygulamayı `HOP_HOME=/yol` ortam değişkeniyle başlat.
 
+## Hesabı silme
+
+**Ayarlar → Hesabı sil…** iki adımlıdır: önce ne olacağı anlatılır, sonra kullanıcı adını aynen
+yazarak onaylarsın. Geri alınamaz:
+
+- Sunucudaki hesap, arkadaşlıkların ve bekleyen isteklerin silinir; çevrimiçi arkadaşların seni
+  çevrimdışı görür ve listelerinden düşersin.
+- Kullanıcı adın 30 gün boyunca kimseye verilmez (kimse seni taklit edemesin).
+- Sonra bu cihazdaki kimlik (anahtar zinciri kaydı dahil), kişiler, giden kutusu, arşiv ve
+  sesli mesajlar silinir. Sunucu ayarı ve uygulama ayarları (`desktop.json`) kalır.
+- Uygulama kurulum ekranına döner; istersen yeni bir kimlik ve hesapla baştan başlarsın.
+
+Sunucuya ulaşılamazsa hiçbir şey silinmez. Komut satırında aynısı: `hop account delete --yes`.
+
 Pencere kapatılınca uygulama **tepside çevrimiçi kalır** (mesaj almaya devam eder); tamamen
 kapatmak için tepsi simgesi → **Çık**.
 

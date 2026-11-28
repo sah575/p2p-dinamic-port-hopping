@@ -390,6 +390,54 @@ async fn offline_queue_and_delivery_receipts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_delete_needs_yes_then_wipes_server_and_profile() {
+    let (addr, pin, server) = start_server().await;
+    let (a, b) = friends_pair("del", &server, &addr, &pin).await;
+    ok(&a, &["send", "bob", "kuyrukta kalsin"]).await;
+    assert!(a.join("outbox").exists());
+    std::fs::write(a.join("notlarim.txt"), b"benim").unwrap();
+
+    // --yes olmadan yalnızca anlatır, hiçbir şey silinmez.
+    let plan = ok(&a, &["account", "delete"]).await;
+    assert!(
+        plan.contains("GERİ ALINAMAZ") && plan.contains("@alice") && plan.contains("--yes"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("identity") && plan.contains("outbox"),
+        "{plan}"
+    );
+    assert!(a.join("identity").exists());
+    assert!(ok(&b, &["friends"]).await.contains("alice"));
+
+    let done = ok(&a, &["account", "delete", "--yes"]).await;
+    assert!(done.contains("Sunucudaki hesap silindi: @alice"), "{done}");
+    for gone in ["identity", "contacts", "outbox"] {
+        assert!(!a.join(gone).exists(), "{gone} silinmeli");
+    }
+    // Sunucu ayarı ve kullanıcının dosyası kalır.
+    assert!(a.join("server").exists() && a.join("notlarim.txt").exists());
+
+    // Bob artık Alice'i ne arkadaş listesinde ne aramada görür.
+    assert!(ok(&b, &["friends"]).await.contains("Arkadaş yok"));
+    let (success, text) = run(&b, &["find", "alice"]).await;
+    assert!(!success && text.contains("bulunamadı"), "{text}");
+
+    // Yeni kimlikle aynı ad 30 gün alınamaz (taklit edilemez).
+    ok(&a, &["init", "--key-store", "file"]).await;
+    let inv = server.db.create_invite(0, 4_000_000_000).unwrap();
+    let (success, text) = run(&a, &["register", "alice", "--invite", &inv]).await;
+    assert!(!success && text.contains("alınmış"), "{text}");
+    // Hesabı olmayan kimlik için silme: yalnızca yerel veriler.
+    let plan = ok(&a, &["account", "delete"]).await;
+    assert!(plan.contains("hesabı yok"), "{plan}");
+
+    for h in [a, b] {
+        std::fs::remove_dir_all(h).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_chat_messages_get_receipts_and_history() {
     let (addr, pin, server) = start_server().await;
     let (a, b) = friends_pair("live", &server, &addr, &pin).await;

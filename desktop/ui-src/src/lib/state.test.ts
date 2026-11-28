@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   apply,
+  deleteConfirmed,
   dismissFile,
   emptyModel,
   filesOf,
@@ -155,6 +156,15 @@ describe("olaylardan model", () => {
     expect(eff).toEqual({ kind: "toast", text: "@zeynep arkadaşlık isteği gönderdi" });
     [m, eff] = apply(m, { type: "paired", peer: "Y", name: "yusuf" });
     expect(eff?.kind).toBe("refresh_contacts");
+  });
+
+  it("hesap silme onayı kullanıcı adının aynısını ister", () => {
+    expect(deleteConfirmed("ali", "ali")).toBe(true);
+    expect(deleteConfirmed("  @ALI ", "ali")).toBe(true);
+    expect(deleteConfirmed("al", "ali")).toBe(false);
+    expect(deleteConfirmed("ali2", "ali")).toBe(false);
+    expect(deleteConfirmed("", "")).toBe(false);
+    expect(deleteConfirmed("x", null)).toBe(false);
   });
 
   it("güvenlik numarası 5'li gruplar", () => {

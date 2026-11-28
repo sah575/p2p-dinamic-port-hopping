@@ -77,6 +77,80 @@ pub async fn register(store: &Store, nickname: &str, invite: Option<&str>) -> Re
     out
 }
 
+/// `hop account delete`: `yes` değilse yalnızca ne olacağını yazar. Önce sunucudaki hesap,
+/// sonra bu cihazdaki profil silinir; sunucuda silinemezse yerelde hiçbir şeye dokunulmaz.
+pub async fn delete_account(store: &Store, yes: bool) -> Result<()> {
+    let me = store.load_identity()?;
+    let (addr, _) = store.server()?;
+    let r = connect(store).await?;
+    let (registered, nickname) = match r.sig.state() {
+        hop_net::signaling::ConnState::Connected {
+            registered,
+            nickname,
+            ..
+        } => (registered, nickname),
+        _ => (false, None),
+    };
+    let who = nickname
+        .as_deref()
+        .map(|n| format!("@{n}"))
+        .unwrap_or_else(|| "(nickname yok)".into());
+    let local = store.profile_entries();
+    if !yes {
+        r.close().await;
+        println!("Hesap silme — GERİ ALINAMAZ:");
+        if registered {
+            println!(
+                "  • {addr} sunucusunda {who} (PeerId {}) hesabı silinir; arkadaşlıkların ve",
+                me.peer_id().grouped()
+            );
+            println!(
+                "    bekleyen isteklerin kalkar, çevrimiçi arkadaşların seni çevrimdışı görür."
+            );
+            if nickname.is_some() {
+                println!("  • {who} 30 gün boyunca kimseye verilmez (taklit edilemesin diye).");
+            }
+        } else {
+            println!(
+                "  • {addr} sunucusunda bu kimliğin hesabı yok (yalnızca yerel veriler silinir)."
+            );
+        }
+        println!(
+            "  • Bu cihazda silinecekler ({}): {}",
+            store.dir().display(),
+            if local.is_empty() {
+                "—".to_string()
+            } else {
+                local.join(", ")
+            }
+        );
+        println!("    Gizli anahtarlar da silinir; sunucu ayarı (`server`) kalır.");
+        println!();
+        println!("Onaylıyorsan: hop account delete --yes");
+        return Ok(());
+    }
+    let res = r.sig.delete_account().await;
+    r.close().await;
+    res.map_err(|e| {
+        anyhow::anyhow!("hesap sunucuda silinemedi ({e}); bu cihazda hiçbir şey silinmedi")
+    })?;
+    if registered {
+        println!("✓ Sunucudaki hesap silindi: {who}");
+    } else {
+        println!("Sunucuda hesap yoktu.");
+    }
+    let removed = store.wipe_profile()?;
+    println!(
+        "✓ Bu cihazdaki profil silindi: {}",
+        if removed.is_empty() {
+            "—".to_string()
+        } else {
+            removed.join(", ")
+        }
+    );
+    Ok(())
+}
+
 pub async fn find(store: &Store, nickname: &str) -> Result<()> {
     let r = connect(store).await?;
     let found = r.sig.lookup(nickname).await;

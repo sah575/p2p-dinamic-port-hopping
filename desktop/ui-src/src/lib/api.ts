@@ -201,6 +201,8 @@ export const api = {
   archiveRemove: (peer: string, ids: string[]) => invoke<number>("archive_remove", { peer, ids }),
   /** Dönüş: kaydedilen (küçük harfli) kullanıcı adı. */
   setNickname: (nickname: string) => invoke<string>("set_nickname", { nickname }),
+  /** Hesabı sunucuda, sonra bu cihazda siler. `confirm`: kullanıcı adı (onay). Dönüş: silinen yerel dosyalar. */
+  deleteAccount: (confirm: string) => invoke<string[]>("delete_account", { confirm }),
   getSettings: () => invoke<Settings>("get_settings"),
   /** Dönüş: yeni aralığın önerildiği açık oturum sayısı. */
   setSettings: (settings: Settings) => invoke<number>("set_settings", { settings }),

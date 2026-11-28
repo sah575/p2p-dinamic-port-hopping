@@ -563,7 +563,69 @@ impl Store {
             }
         }
     }
+
+    /// Klasörde şu an var olan profil verileri ([`PROFILE_ENTRIES`]; silinecekler).
+    pub fn profile_entries(&self) -> Vec<&'static str> {
+        PROFILE_ENTRIES
+            .iter()
+            .copied()
+            .filter(|n| fs::symlink_metadata(self.dir.join(n)).is_ok())
+            .collect()
+    }
+
+    /// Bu cihazdaki profili siler (hesap silindikten sonra): anahtar zincirindeki gizli
+    /// anahtarlar ve yalnızca [`PROFILE_ENTRIES`]'teki bilinen dosya/klasörler. Klasörün
+    /// kendisine ve başka dosyalara (sunucu ayarı `server`, masaüstü ayarları
+    /// `desktop.json`, kullanıcının koyduğu her şey) dokunulmaz; sembolik bağlantılar
+    /// izlenmez, yalnızca bağlantının kendisi silinir. Dönüş: silinenler.
+    pub fn wipe_profile(&self) -> Result<Vec<&'static str>> {
+        // Önce anahtar zinciri: silinemezse hiçbir dosyaya dokunulmaz (yeniden denenebilir).
+        match self.key_store() {
+            Ok(KeyStore::Keyring) => self
+                .backend
+                .delete(&self.keyring_account())
+                .context("anahtar zincirindeki gizli anahtarlar silinemedi")?,
+            // Dosyada ya da kimlik yok: varsa artık kayıt da silinsin (en iyi çaba).
+            _ => {
+                if let Err(e) = self.backend.delete(&self.keyring_account()) {
+                    tracing::debug!("anahtar zinciri kaydı silinemedi: {e:#}");
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for name in PROFILE_ENTRIES {
+            let path = self.dir.join(name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
+            };
+            if meta.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+            .with_context(|| format!("{} silinemedi", path.display()))?;
+            removed.push(*name);
+        }
+        Ok(removed)
+    }
 }
+
+/// Profil klasöründe hesaba ait dosya ve klasörler ([`Store::wipe_profile`]): kimlik, kişi
+/// listesi, şifreli giden kutusu ve okundu bilgileri, arşiv, QR eşleştirme kodları, sesli
+/// mesajlar ve eski sürümün gelen kutusu.
+pub const PROFILE_ENTRIES: &[&str] = &[
+    "identity",
+    "contacts",
+    "contacts.tmp",
+    "outbox",
+    "seen",
+    "archive",
+    "pair_offers",
+    "voice",
+    "inbox",
+];
 
 /// Gizli anahtar metni (dosyada ya da anahtar zincirinde aynı biçim).
 fn secret_text(id: &Identity) -> Zeroizing<String> {
@@ -675,6 +737,58 @@ mod tests {
         let file = fs::read_to_string(store.identity_path()).unwrap();
         assert!(!file.contains("sign_seed"));
         fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn wipe_profile_removes_only_known_entries() {
+        let mem = MemKeyring::default();
+        let store = Store::with_backend(temp_dir("wipe"), Box::new(mem.clone()));
+        let id = Identity::generate(1);
+        store.save_identity(&id, KeyStore::Keyring).unwrap();
+        store
+            .add_contact("ali", Identity::generate(2).public())
+            .unwrap();
+        store.set_server("1.2.3.4:443", &[7; 32]).unwrap();
+        let d = store.dir().to_path_buf();
+        for sub in ["outbox", "seen"] {
+            fs::create_dir_all(d.join(sub)).unwrap();
+            fs::write(d.join(sub).join("PEER"), b"x").unwrap();
+        }
+        fs::write(d.join("archive"), b"x").unwrap();
+        fs::write(d.join("desktop.json"), b"{}").unwrap();
+        fs::write(d.join("notlarim.txt"), b"kullanicinin dosyasi").unwrap();
+        // Sembolik bağlantı izlenmez: hedefteki dosya kalır.
+        let outside = temp_dir("wipe-disari");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("onemli.wav"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, d.join("voice")).unwrap();
+
+        let mut existing = store.profile_entries();
+        existing.sort_unstable();
+        let mut expected = vec!["archive", "contacts", "identity", "outbox", "seen"];
+        #[cfg(unix)]
+        expected.push("voice");
+        expected.sort_unstable();
+        assert_eq!(existing, expected);
+
+        let mut removed = store.wipe_profile().unwrap();
+        removed.sort_unstable();
+        assert_eq!(removed, expected);
+        assert!(
+            mem.0.lock().unwrap().is_empty(),
+            "anahtar zinciri kaydı silinmeli"
+        );
+        assert!(!store.has_identity());
+        assert!(store.profile_entries().is_empty());
+        // Sunucu ayarı, masaüstü ayarları, kullanıcının dosyası ve klasörün kendisi kalır.
+        assert!(store.server().is_ok());
+        assert!(d.join("desktop.json").exists() && d.join("notlarim.txt").exists());
+        assert!(outside.join("onemli.wav").exists());
+        // İkinci kez: silinecek bir şey yok, hata da yok.
+        assert!(store.wipe_profile().unwrap().is_empty());
+        fs::remove_dir_all(&d).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     /// Anahtar zinciri hiç kullanılamıyorsa (yazma ve silme hata verir) dosyaya kayıt

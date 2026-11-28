@@ -61,6 +61,7 @@ LAN modu (`hop listen` / `hop connect <ad> <ip>` / `hop pair`) sunucusuz çalı�
 - **Nickname:** `[a-z0-9_]{3,20}`, küçük harf, benzersiz. Büyük harf küçültülür; başka karakter (Unicode benzer harfler dahil) kabul edilmez, böylece `а`(Kiril)/`a` taklidi olmaz. `admin`, `root`, `hop`, `support` gibi adlar ayrılmıştır. Kayıtta verilebilir ya da sonradan `set_nickname` ile atanır; değiştirilebilir (eski nickname 30 gün başkasına verilmez, eski sahibi geri alabilir). Kural kodu: `hop_proto::nickname`.
 - **E-posta / telefon:** Faz 2'de yok. İleride doğrulama koduyla eklenebilir (e-posta kolay, SMS ücretli). Veritabanı şeması buna hazır tutulur.
 - **Çoklu cihaz:** Faz 2'de bir hesap = bir cihaz. Çoklu cihaz (telefon + bilgisayar aynı hesap) ileride ayrı iş.
+- **Hesap silme:** Kullanıcı kendi hesabını `delete_account` ile siler (`hop account delete --yes`, masaüstünde Ayarlar → "Hesabı sil"). Sunucu tek işlemde hesabı, arkadaşlıkları ve bekleyen istekleri (iki yönde) ve push jetonunu siler. Nickname **30 gün bekletilir** (`set_nickname`'deki bırakma kuralıyla aynı): bu sürede kimse alıp silinen kişiyi taklit edemez; aynı kimlik yeniden kayıt olursa geri alabilir. Davet kaydı kalır (kod yeniden kullanılamaz). Çevrimiçi arkadaşlara yalnızca `presence {online:false}` gider; ayrı bir "arkadaş silindi" bildirimi yok, sonraki `friends` listesinde hesap görünmez ve `signal` `not_friends` döner. Arkadaşların kişi listesindeki sabitlenmiş anahtar (TOFU) durur: 30 gün sonra adı başka biri alırsa onlara "anahtar değişti" uyarısı çıkar. İstemci önce sunucudaki hesabı, sonra bu cihazdaki profili siler (kimlik ve anahtar zinciri kaydı, kişiler, giden kutusu, okundu bilgileri, arşiv, QR kodları, sesli mesajlar; sunucu ve masaüstü ayarları kalır); sunucuda silinemezse yerelde hiçbir şeye dokunulmaz. Yönetici: `hop-server account list/delete` (test hesaplarını temizlemek için).
 
 ### Kapalı sunucu (#36 / K4, geçici karar)
 
@@ -92,7 +93,8 @@ invites(
   code        TEXT PRIMARY KEY,          -- rastgele, tek kullanımlık
   created_at  INTEGER NOT NULL,
   expires_at  INTEGER NOT NULL,
-  used_by     TEXT REFERENCES accounts(peer_id)
+  used_by     TEXT,                      -- peer_id; şema v3: hesap silinince de kalır
+  used_at     INTEGER
 )
 friend_requests(
   from_peer   TEXT NOT NULL REFERENCES accounts(peer_id),
@@ -108,7 +110,7 @@ friendships(
 )
 nickname_holds(                          -- şema v2: bırakılan nickname 30 gün bekletilir
   nickname    TEXT PRIMARY KEY,
-  peer_id     TEXT NOT NULL REFERENCES accounts(peer_id),   -- eski sahibi geri alabilir
+  peer_id     TEXT NOT NULL,             -- eski sahibi geri alabilir (v3: hesap silinse de)
   released_at INTEGER NOT NULL
 )
 push_tokens(                             -- Faz 5 (#38), şema şimdiden
@@ -121,6 +123,7 @@ push_tokens(                             -- Faz 5 (#38), şema şimdiden
 
 - **Mesaj, ve hatta mesaj meta verisi tutulmaz.** Varlık bilgisi (kim çevrimiçi) sadece bellekte durur.
 - Yedek: Günlük `sqlite3 .backup`, 7 gün saklama.
+- Şema v3 (hesap silme): `invites.used_by` ve `nickname_holds.peer_id` sütunlarının `accounts`'a yabancı anahtarı kaldırıldı (tablolar yeniden kurularak, veriler korunur); silinen hesabın davet kaydı ve nickname bekletmesi hesaptan sonra da kalır. Eski sunucu ikilisi v3 veritabanını açmaz; güncellemeden önce yedek alınır (`deploy/install.sh`).
 
 ## 6. Sunucu protokolü (WebSocket, JSON)
 
@@ -143,6 +146,7 @@ Her mesajın bir `t` (tip) alanı ve istek/cevap eşleştirmesi için bir `id`'s
 | C→S | `signal {to, blob}` | Sadece arkadaş + çevrimiçi; `blob` Noise mesajı (sunucu okuyamaz), ≤ 4 KiB → `ok`, ya da `not_friends` / `peer_offline` / `peer_busy` |
 | S→C | `signal_in {from, blob}` | İçerik değiştirilmeden iletilir |
 | C→S | `turn_credentials` | coturn REST: `username = bitiş:peer_id`, `password = base64(HMAC-SHA1(sır, username))`, 10 dk → `turn_credentials {username, password, ttl, urls}`. En az bir arkadaş gerekir; TURN ayarlı değilse `unavailable`. Formül OpenSSL ile üretilmiş test vektörüyle doğrulanır |
+| C→S | `delete_account` | Kendi hesabını sil → `account_deleted`, ardından sunucu bağlantıyı kapatır. Hesap, arkadaşlıklar, bekleyen istekler (iki yönde) silinir; nickname 30 gün bekletilir. Çevrimiçi arkadaşlara `presence {online:false}`. Hesap yoksa da `account_deleted` (yeniden denemek güvenli). Kimlik doğrulaması gerekir (§3 "Hesap silme") |
 | C→S | `push_register {platform, token}` | Faz 5 |
 | C↔S | `ping` / `pong` | 25 sn'de bir (NAT ve vekil sunucu zaman aşımlarına karşı) |
 

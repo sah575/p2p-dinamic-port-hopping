@@ -308,6 +308,17 @@ impl SignalClient {
         }
     }
 
+    /// Sunucudaki hesabı siler (arkadaşlıklar ve bekleyen istekler de; nickname 30 gün
+    /// bekletilir). Hesap zaten yoksa da başarılı. Sunucu ardından bağlantıyı kapatır;
+    /// istemci yeniden bağlanırsa hesapsız (`registered = false`) girer, bu yüzden çağıran
+    /// genellikle hemen [`Self::shutdown`] etmeli.
+    pub async fn delete_account(&self) -> Result<(), SignalError> {
+        match self.request(ClientMsg::DeleteAccount).await? {
+            ServerMsg::AccountDeleted => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Bulunamazsa `Ok(None)`.
     pub async fn lookup(&self, nickname: &str) -> Result<Option<Found>, SignalError> {
         match self

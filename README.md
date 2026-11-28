@@ -96,6 +96,8 @@ hop-server init --dir /var/lib/hop          # sertifika + veritabanı; parmak iz
 hop-server run  --dir /var/lib/hop --listen 0.0.0.0:443
 hop-server invite create --dir /var/lib/hop # tek kullanımlık davet kodu (72 saat)
 hop-server invite list   --dir /var/lib/hop
+hop-server account list  --dir /var/lib/hop [--prefix t_]          # nickname, peer_id, açılış, son görülme
+hop-server account delete --dir /var/lib/hop t_alice [peer_id …]   # yalnızca gösterir; silmek için --yes
 hop-server turn-secret   --dir /var/lib/hop # coturn static-auth-secret
 # TURN açmak için: run ... --turn-url 'turn:<ip>:3478?transport=udp'
 ```
@@ -116,7 +118,10 @@ hop connect bob               # (alice) sunucu üzerinden doğrudan şifreli otu
 hop send bob "akşam görüşürüz" # bob çevrimdışıysa ⏳ kuyruğa; çevrimiçi olunca teslim
 hop outbox                    # ⏳ kuyrukta · ✓ gönderildi · ✓✓ karşıya ulaştı
 hop inbox                     # gelen mesajlar
+hop account delete            # ne silineceğini gösterir; --yes ile hesap + bu cihazdaki profil silinir
 ```
+
+Hesap silme geri alınamaz: sunucudaki hesap, arkadaşlıklar ve bekleyen istekler silinir, kullanıcı adı 30 gün kimseye verilmez; ardından bu cihazdaki kimlik, kişiler ve mesaj verileri silinir (sunucu ayarı kalır).
 
 Şu an doğrudan yollar kullanılır (aynı LAN ya da IPv6). İki taraf da IPv4 NAT arkasındaysa ve IPv6 yoksa bağlantı kurulamaz; hole punching ve TURN Faz 3'te.
 

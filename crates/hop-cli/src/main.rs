@@ -14,6 +14,7 @@
 //! hop find <nick> / hop request <nick>      # ara / arkadaşlık isteği
 //! hop requests / hop accept <nick> / hop reject <nick>
 //! hop friends                               # arkadaşlar + çevrimiçi durumu
+//! hop account delete [--yes]                # hesabı ve bu cihazdaki profili sil
 //! hop online                                # çevrimiçi bekle, gelen bağlantıyı kabul et
 //! hop connect <ad>                          # sunucu üzerinden bağlan
 //! ```
@@ -135,6 +136,11 @@ enum Cmd {
         #[arg(long)]
         invite: Option<String>,
     },
+    /// Sunucudaki hesap işlemleri
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCmd,
+    },
     /// Nickname ile kişi arar; güvenlik numarasını gösterir
     Find { nickname: String },
     /// Arkadaşlık isteği gönderir
@@ -208,6 +214,18 @@ enum ServerCmd {
     },
     /// Kayıtlı sunucuyu gösterir
     Show,
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Hesabı sunucuda siler (arkadaşlıklar, bekleyen istekler; nickname 30 gün kimseye
+    /// verilmez), sonra bu cihazdaki kimliği, kişileri ve mesaj verilerini siler. GERİ
+    /// ALINAMAZ. `--yes` olmadan yalnızca ne olacağını gösterir.
+    Delete {
+        /// Onayla ve sil
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -455,6 +473,9 @@ async fn main() -> Result<()> {
         Cmd::Register { nickname, invite } => {
             remote::register(&store, &nickname, invite.as_deref()).await?
         }
+        Cmd::Account {
+            cmd: AccountCmd::Delete { yes },
+        } => remote::delete_account(&store, yes).await?,
         Cmd::Find { nickname } => remote::find(&store, &nickname).await?,
         Cmd::Request { nickname } => remote::request(&store, &nickname).await?,
         Cmd::Requests => remote::requests(&store).await?,

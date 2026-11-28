@@ -202,6 +202,49 @@ async fn full_flow_through_client_api() {
 }
 
 #[tokio::test]
+async fn delete_account_through_client_api() {
+    let (addr, pin) = start_server(open()).await;
+    let (alice, mut aev, aid) = client(fast(&addr, pin)).await;
+    let (bob, mut bev, bid) = client(fast(&addr, pin)).await;
+    alice.register(None, Some("alice")).await.unwrap();
+    bob.register(None, Some("bob")).await.unwrap();
+    bob.friend_request(&aid.peer_id().to_string())
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut aev).await, Event::FriendRequestIn(_)));
+    alice
+        .respond(&bid.peer_id().to_string(), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(next(&mut bev).await, Event::FriendAdded(_)));
+
+    alice.delete_account().await.unwrap();
+    // Bob: arkadaş çevrimdışı oldu ve artık listede yok.
+    assert_eq!(
+        next(&mut bev).await,
+        Event::Presence {
+            peer_id: aid.peer_id().to_string(),
+            online: false
+        }
+    );
+    assert!(bob.friends().await.unwrap().is_empty());
+    assert!(bob.lookup("alice").await.unwrap().is_none());
+    // Sunucu bağlantıyı kapattı; istemci hesapsız olarak yeniden bağlanır.
+    assert!(matches!(next(&mut aev).await, Event::Disconnected { .. }));
+    assert_eq!(
+        next(&mut aev).await,
+        Event::Connected {
+            registered: false,
+            nickname: None
+        }
+    );
+    // Yeniden denemek güvenli.
+    alice.delete_account().await.unwrap();
+    alice.shutdown().await;
+}
+
+#[tokio::test]
 async fn reconnects_after_network_cut() {
     let (addr, pin) = start_server(open()).await;
     let proxy = Proxy::start(addr).await;

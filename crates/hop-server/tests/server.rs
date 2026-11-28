@@ -1078,3 +1078,113 @@ async fn pair_proof_is_relayed_and_bounded() {
         other => panic!("{other:?}"),
     }
 }
+
+// ---- Hesap silme ----
+
+#[tokio::test]
+async fn delete_account_notifies_friends_and_holds_nickname() {
+    let ts = start(open()).await;
+    let (alice, bob, mut a, mut b) = friends_pair(&ts).await;
+    let aid = alice.peer_id().to_string();
+    assert!(matches!(
+        req(
+            &mut a,
+            ClientMsg::SetNickname {
+                nickname: "alice".into()
+            }
+        )
+        .await,
+        Some(ServerMsg::NicknameSet { .. })
+    ));
+    // Carol'dan Alice'e bekleyen istek.
+    let carol = Identity::generate(1);
+    let mut c = registered(&ts, &carol, Some("carol")).await;
+    assert!(matches!(
+        req(&mut c, friend_request(&alice)).await,
+        Some(ServerMsg::RequestSent { .. })
+    ));
+    assert!(matches!(
+        recv(&mut a).await,
+        Some(ServerMsg::FriendRequestIn { .. })
+    ));
+
+    // Sil: cevap, ardından bağlantı kapanır.
+    assert_eq!(
+        req(&mut a, ClientMsg::DeleteAccount).await,
+        Some(ServerMsg::AccountDeleted)
+    );
+    assert!(recv(&mut a).await.is_none(), "bağlantı kapanmalı");
+
+    // Bob tek bir "çevrimdışı" bildirimi alır; arkadaş listesinde artık yok.
+    assert!(matches!(
+        recv(&mut b).await,
+        Some(ServerMsg::Presence { peer_id, online: false }) if peer_id == aid
+    ));
+    assert!(friends(&mut b).await.is_empty());
+    let sig = ClientMsg::Signal {
+        to: aid.clone(),
+        blob: B64(vec![1]),
+    };
+    assert_eq!(error_code(req(&mut b, sig).await), ErrorCode::NotFriends);
+    let lookup = ClientMsg::Lookup {
+        nickname: "alice".into(),
+    };
+    assert_eq!(error_code(req(&mut b, lookup).await), ErrorCode::NotFound);
+    // Carol'un giden isteği de silindi.
+    match req(&mut c, ClientMsg::Requests).await {
+        Some(ServerMsg::RequestsList { incoming, outgoing }) => {
+            assert!(incoming.is_empty() && outgoing.is_empty())
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Nickname bekletmede: başkası ne kayıtta ne sonradan alabilir.
+    let (mut m, _) = login(&ts, &Identity::generate(1)).await;
+    let reg = ClientMsg::Register {
+        invite: None,
+        nickname: Some("alice".into()),
+    };
+    assert_eq!(error_code(req(&mut m, reg).await), ErrorCode::NicknameTaken);
+    let set = ClientMsg::SetNickname {
+        nickname: "alice".into(),
+    };
+    assert_eq!(error_code(req(&mut b, set).await), ErrorCode::NicknameTaken);
+
+    // Aynı kimlik: hesap yok; yeniden silmek de başarılı (cevap kaybolduysa tekrar güvenli).
+    let (mut a2, welcome) = login(&ts, &alice).await;
+    assert!(matches!(
+        welcome,
+        ServerMsg::Welcome {
+            registered: false,
+            nickname: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        req(&mut a2, ClientMsg::DeleteAccount).await,
+        Some(ServerMsg::AccountDeleted)
+    );
+    assert!(recv(&mut a2).await.is_none());
+
+    // Aynı kimlik yeniden kayıt olursa adını geri alır; arkadaşlık geri gelmez.
+    let (mut a3, _) = login(&ts, &alice).await;
+    let reg = ClientMsg::Register {
+        invite: None,
+        nickname: Some("alice".into()),
+    };
+    assert!(matches!(
+        req(&mut a3, reg).await,
+        Some(ServerMsg::Registered { nickname: Some(n), .. }) if n == "alice"
+    ));
+    assert!(friends(&mut a3).await.is_empty());
+    let _ = bob;
+}
+
+#[tokio::test]
+async fn delete_account_needs_authentication() {
+    let ts = start(open()).await;
+    let mut ws = connect(&ts.addr, ts.pin).await.unwrap();
+    send(&mut ws, 1, ClientMsg::DeleteAccount).await;
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::Unauthorized);
+    assert!(recv(&mut ws).await.is_none());
+}

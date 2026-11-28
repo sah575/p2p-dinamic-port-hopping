@@ -9,7 +9,7 @@ use data_encoding::BASE32_NOPAD;
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Bırakılan nickname bu süre boyunca başkasına verilmez (eski sahibi geri alabilir).
 pub const NICKNAME_HOLD_SECS: i64 = 30 * 24 * 3600;
@@ -57,6 +57,33 @@ CREATE TABLE nickname_holds (
   peer_id     TEXT NOT NULL REFERENCES accounts(peer_id),
   released_at INTEGER NOT NULL
 );
+"#;
+
+/// v2 → v3: hesap silme. Silinen hesabın davet kaydı (`invites.used_by`: kod yeniden
+/// kullanılamasın) ve nickname bekletmesi (`nickname_holds.peer_id`: 30 gün kimse taklit
+/// edemesin, aynı kimlik geri alabilsin) hesaptan sonra da kalmalı; bu yüzden iki sütunun
+/// `accounts`'a yabancı anahtarı kaldırılır (SQLite'ta tablo yeniden kurularak).
+const SCHEMA_V3: &str = r#"
+CREATE TABLE invites_v3 (
+  code        TEXT PRIMARY KEY,
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  used_by     TEXT,
+  used_at     INTEGER
+);
+INSERT INTO invites_v3 (code, created_at, expires_at, used_by, used_at)
+  SELECT code, created_at, expires_at, used_by, used_at FROM invites;
+DROP TABLE invites;
+ALTER TABLE invites_v3 RENAME TO invites;
+CREATE TABLE nickname_holds_v3 (
+  nickname    TEXT PRIMARY KEY,
+  peer_id     TEXT NOT NULL,
+  released_at INTEGER NOT NULL
+);
+INSERT INTO nickname_holds_v3 (nickname, peer_id, released_at)
+  SELECT nickname, peer_id, released_at FROM nickname_holds;
+DROP TABLE nickname_holds;
+ALTER TABLE nickname_holds_v3 RENAME TO nickname_holds;
 "#;
 
 #[derive(Debug, Error)]
@@ -137,6 +164,27 @@ pub struct Invite {
     pub used_by: Option<String>,
 }
 
+/// Yönetici listesi için hesap satırı (`hop-server account list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRow {
+    pub peer_id: String,
+    pub nickname: Option<String>,
+    pub created_at: i64,
+    pub last_seen: Option<i64>,
+}
+
+/// Silinen hesabın özeti ([`Db::delete_account`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedAccount {
+    pub peer_id: String,
+    /// Bekletmeye alınan nickname (varsa).
+    pub nickname: Option<String>,
+    /// Arkadaşlığı silinen hesaplar (çevrimiçi olanlara `presence` bildirilir).
+    pub friends: Vec<String>,
+    /// Silinen bekleyen istek sayısı (gelen + giden).
+    pub requests: usize,
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -173,8 +221,9 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let migration = match version {
-            0 => format!("{SCHEMA}{SCHEMA_V2}"),
-            1 => SCHEMA_V2.to_string(),
+            0 => format!("{SCHEMA}{SCHEMA_V2}{SCHEMA_V3}"),
+            1 => format!("{SCHEMA_V2}{SCHEMA_V3}"),
+            2 => SCHEMA_V3.to_string(),
             SCHEMA_VERSION => String::new(),
             v => return Err(DbError::TooNew(v)),
         };
@@ -341,6 +390,84 @@ impl Db {
         }
         tx.commit()?;
         Ok(Ok(()))
+    }
+
+    /// Hesabı ve ona bağlı her şeyi tek işlemde siler: arkadaşlıklar ve bekleyen istekler
+    /// (iki yönde), push jetonu. Nickname [`NICKNAME_HOLD_SECS`] boyunca bekletilir (başkası
+    /// alamaz; aynı kimlik yeniden kayıt olursa geri alabilir). Davet kaydı kalır (kod
+    /// yeniden kullanılamaz). Hesap yoksa `None` (yeniden denemek güvenli).
+    pub fn delete_account(
+        &self,
+        peer_id: &str,
+        now: i64,
+    ) -> Result<Option<DeletedAccount>, DbError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let nickname: Option<Option<String>> = tx
+            .query_row(
+                "SELECT nickname FROM accounts WHERE peer_id = ?1",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(nickname) = nickname else {
+            return Ok(None);
+        };
+        let friends = {
+            let mut st = tx.prepare(
+                "SELECT CASE WHEN peer_a = ?1 THEN peer_b ELSE peer_a END FROM friendships \
+                 WHERE peer_a = ?1 OR peer_b = ?1",
+            )?;
+            let rows = st.query_map(params![peer_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM friendships WHERE peer_a = ?1 OR peer_b = ?1",
+            params![peer_id],
+        )?;
+        let requests = tx.execute(
+            "DELETE FROM friend_requests WHERE from_peer = ?1 OR to_peer = ?1",
+            params![peer_id],
+        )?;
+        tx.execute(
+            "DELETE FROM push_tokens WHERE peer_id = ?1",
+            params![peer_id],
+        )?;
+        if let Some(nick) = &nickname {
+            tx.execute(
+                "INSERT OR REPLACE INTO nickname_holds (nickname, peer_id, released_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![nick, peer_id, now],
+            )?;
+        }
+        tx.execute("DELETE FROM accounts WHERE peer_id = ?1", params![peer_id])?;
+        tx.commit()?;
+        Ok(Some(DeletedAccount {
+            peer_id: peer_id.to_string(),
+            nickname,
+            friends,
+            requests,
+        }))
+    }
+
+    /// Hesaplar, nickname'e göre sıralı. `prefix` verilirse yalnızca nickname'i onunla
+    /// başlayanlar (`_` joker değildir, harfiyen karşılaştırılır).
+    pub fn list_accounts(&self, prefix: Option<&str>) -> Result<Vec<AccountRow>, DbError> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT peer_id, nickname, created_at, last_seen FROM accounts \
+             WHERE ?1 IS NULL OR substr(nickname, 1, length(?1)) = ?1 \
+             ORDER BY nickname IS NULL, nickname, peer_id",
+        )?;
+        let rows = st.query_map(params![prefix], |r| {
+            Ok(AccountRow {
+                peer_id: r.get(0)?,
+                nickname: r.get(1)?,
+                created_at: r.get(2)?,
+                last_seen: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// `from` → `to` arkadaşlık isteği. Ters yönde bekleyen istek varsa ikisi arkadaş olur.
@@ -764,6 +891,147 @@ mod tests {
             db.friend_request("Q", "A", 3).unwrap(),
             Ok(RequestOutcome::Pending)
         );
+    }
+
+    #[test]
+    fn delete_account_cascades_and_holds_nickname() {
+        let db = Db::open_in_memory().unwrap();
+        let code = db.create_invite(1, 3_600).unwrap();
+        db.register("A", b"a", Some(&code), Some("ali"), 1)
+            .unwrap()
+            .unwrap();
+        for (p, n) in [("B", "bob"), ("C", "cem"), ("D", "dan")] {
+            db.register(p, p.as_bytes(), None, Some(n), 1)
+                .unwrap()
+                .unwrap();
+        }
+        db.friend_request("A", "B", 2).unwrap().unwrap();
+        db.respond("B", "A", true, 3).unwrap().unwrap();
+        db.friend_request("A", "C", 4).unwrap().unwrap(); // giden
+        db.friend_request("D", "A", 5).unwrap().unwrap(); // gelen
+        db.friend_request("B", "C", 6).unwrap().unwrap(); // başkalarının isteği kalmalı
+                                                          // Önceki adından kalan bekletme de silinmeden kalır.
+        db.set_nickname("A", "ali2", 7).unwrap().unwrap();
+        db.set_nickname("A", "ali", 8).unwrap().unwrap();
+
+        let t = 100;
+        let d = db.delete_account("A", t).unwrap().unwrap();
+        assert_eq!(d.nickname.as_deref(), Some("ali"));
+        assert_eq!(d.friends, vec!["B".to_string()]);
+        assert_eq!(d.requests, 2);
+        assert!(db.account("A").unwrap().is_none());
+        assert!(db.find_by_nickname("ali").unwrap().is_none());
+        assert!(db.friends("B").unwrap().is_empty());
+        assert!(!db.are_friends("A", "B").unwrap());
+        assert!(db.pending_requests("C").unwrap().0.len() == 1, "B→C kalır");
+        assert!(db.pending_requests("D").unwrap().1.is_empty());
+        // Yeniden silmek: hesap yok, hata da yok.
+        assert_eq!(db.delete_account("A", t + 1).unwrap(), None);
+        // Silinen hesaba istek gönderilemez.
+        assert_eq!(
+            db.friend_request("B", "A", t).unwrap(),
+            Err(FriendError::NotFound)
+        );
+
+        // Davet kaydı kalır: kod yeniden kullanılamaz.
+        assert_eq!(db.list_invites().unwrap()[0].used_by.as_deref(), Some("A"));
+        assert_eq!(
+            db.register("X", b"x", Some(&code), None, t).unwrap(),
+            Err(RegisterError::InvalidInvite)
+        );
+
+        // Nickname 30 gün başkasına verilmez.
+        assert_eq!(
+            db.register("E", b"e", None, Some("ali"), t + NICKNAME_HOLD_SECS - 1)
+                .unwrap(),
+            Err(RegisterError::NicknameTaken)
+        );
+        assert_eq!(
+            db.set_nickname("B", "ali", t + 1).unwrap(),
+            Err(SetNicknameError::NicknameTaken)
+        );
+        // Aynı kimlik yeniden kayıt olursa adını geri alır; arkadaşlıklar geri gelmez.
+        db.register("A", b"a", None, Some("ali"), t + 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.find_by_nickname("ali").unwrap().unwrap().peer_id, "A");
+        assert!(db.friends("A").unwrap().is_empty());
+
+        // Yeniden silinir; bekletme süresi dolunca başkası alabilir.
+        let t2 = t + 20;
+        db.delete_account("A", t2).unwrap().unwrap();
+        assert_eq!(
+            db.set_nickname("B", "ali", t2 + NICKNAME_HOLD_SECS - 1)
+                .unwrap(),
+            Err(SetNicknameError::NicknameTaken)
+        );
+        assert_eq!(
+            db.set_nickname("B", "ali", t2 + NICKNAME_HOLD_SECS)
+                .unwrap(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn delete_account_without_nickname_and_list() {
+        let db = Db::open_in_memory().unwrap();
+        db.register("P1", b"1", None, None, 5).unwrap().unwrap();
+        db.register("P2", b"2", None, Some("t_bir"), 6)
+            .unwrap()
+            .unwrap();
+        db.register("P3", b"3", None, Some("tx_iki"), 7)
+            .unwrap()
+            .unwrap();
+        db.register("P4", b"4", None, Some("e2e_uc"), 8)
+            .unwrap()
+            .unwrap();
+        let all = db.list_accounts(None).unwrap();
+        let nicks: Vec<_> = all.iter().map(|a| a.nickname.as_deref()).collect();
+        assert_eq!(
+            nicks,
+            vec![Some("e2e_uc"), Some("t_bir"), Some("tx_iki"), None]
+        );
+        assert_eq!(all[1].created_at, 6);
+        assert_eq!(all[1].last_seen, Some(6));
+        // `_` joker değil: "t_" yalnızca "t_bir"i bulur.
+        let t: Vec<_> = db
+            .list_accounts(Some("t_"))
+            .unwrap()
+            .into_iter()
+            .map(|a| a.peer_id)
+            .collect();
+        assert_eq!(t, vec!["P2".to_string()]);
+        let d = db.delete_account("P1", 9).unwrap().unwrap();
+        assert_eq!(d.nickname, None);
+        assert_eq!(db.list_accounts(None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn migrates_v2_database_for_deletion() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(&format!("{SCHEMA}{SCHEMA_V2} PRAGMA user_version = 2;"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (peer_id, identity, nickname, created_at) VALUES ('A', x'00', 'ali', 1);
+             INSERT INTO invites (code, created_at, expires_at, used_by, used_at) VALUES ('K', 1, 9, 'A', 2);
+             INSERT INTO nickname_holds (nickname, peer_id, released_at) VALUES ('eski', 'A', 1);",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let v: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        // Yabancı anahtar kalmadı: hesap silinir, davet ve bekletmeler durur.
+        db.delete_account("A", 10).unwrap().unwrap();
+        assert_eq!(db.list_invites().unwrap()[0].used_by.as_deref(), Some("A"));
+        let holds: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM nickname_holds", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(holds, 2);
     }
 
     #[test]

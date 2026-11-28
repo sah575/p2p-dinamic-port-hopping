@@ -6,6 +6,8 @@
 //!     [--turn-url turn:IP:3478?transport=udp] [--stun-listen 0.0.0.0:3480 --stun-addr IP:3478,IP:3480]
 //! hop-server invite create --dir /var/lib/hop [--ttl-hours 72]
 //! hop-server invite list   --dir /var/lib/hop
+//! hop-server account list  --dir /var/lib/hop [--prefix t_]
+//! hop-server account delete --dir /var/lib/hop <nickname|peer_id>... [--yes]
 //! hop-server fingerprint   --dir /var/lib/hop
 //! hop-server turn-secret   --dir /var/lib/hop      # coturn static-auth-secret
 //! hop-server backup --dir /var/lib/hop --to /var/backups/hop [--keep 7]
@@ -78,6 +80,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: InviteCmd,
     },
+    /// Hesaplar (ör. test hesaplarını temizlemek için)
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCmd,
+    },
     /// İstemcilerin sabitleyeceği sertifika parmak izini yazdırır
     Fingerprint {
         #[arg(long)]
@@ -110,6 +117,63 @@ enum InviteCmd {
         #[arg(long)]
         dir: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Hesapları listeler: nickname, peer_id, açılış ve son görülme (UTC)
+    List {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Yalnızca nickname'i bununla başlayanlar (ör. `t_`, `e2e_`; `_` joker değildir)
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Hesabı ve ona bağlı her şeyi siler (arkadaşlıklar, bekleyen istekler); nickname 30
+    /// gün başkasına verilmez. `--yes` verilmezse yalnızca ne silineceğini gösterir.
+    ///
+    /// Sunucu çalışırken de güvenlidir, ama o an bağlı olan hesabın bağlantısı düşmez ve
+    /// arkadaşlarına canlı bildirim gitmez (listelerini yenileyince görmezler).
+    Delete {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Silinecek hesaplar: nickname (`@` olabilir) ya da peer_id
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Gerçekten sil
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// Unix saniyesini `YYYY-MM-DD HH:MM` (UTC) olarak yazar.
+fn fmt_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Howard Hinnant, "civil_from_days".
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3_600,
+        rem % 3_600 / 60
+    )
+}
+
+/// Hedefi hesaba çevirir: önce peer_id, sonra nickname (`@` atılır, küçük harfe çevrilir).
+fn resolve(db: &Db, target: &str) -> Result<Option<hop_server::db::Account>> {
+    if let Some(a) = db.account(target)? {
+        return Ok(Some(a));
+    }
+    let nick = target.trim().trim_start_matches('@').to_ascii_lowercase();
+    Ok(db.find_by_nickname(&nick)?)
 }
 
 fn now() -> i64 {
@@ -185,6 +249,71 @@ async fn main() -> Result<()> {
                         (None, false) => "süresi doldu".into(),
                     };
                     println!("{}  {state}", format_invite(&i.code));
+                }
+            }
+        },
+        Cmd::Account { cmd } => match cmd {
+            AccountCmd::List { dir, prefix } => {
+                let db = Db::open(&ServerDir::new(dir).db_path())?;
+                let list = db.list_accounts(prefix.as_deref())?;
+                for a in &list {
+                    println!(
+                        "{:<22} {}  açılış {}  son {}",
+                        a.nickname
+                            .as_deref()
+                            .map(|n| format!("@{n}"))
+                            .unwrap_or_else(|| "(nickname yok)".into()),
+                        a.peer_id,
+                        fmt_utc(a.created_at),
+                        a.last_seen.map(fmt_utc).unwrap_or_else(|| "—".into()),
+                    );
+                }
+                eprintln!("({} hesap)", list.len());
+            }
+            AccountCmd::Delete { dir, targets, yes } => {
+                let db = Db::open(&ServerDir::new(dir).db_path())?;
+                // Önce hepsi çözülür: biri bulunamazsa hiçbiri silinmez.
+                let mut found = Vec::new();
+                for t in &targets {
+                    let a = resolve(&db, t)?
+                        .with_context(|| format!("'{t}' adında ya da peer_id'li hesap yok"))?;
+                    if !found
+                        .iter()
+                        .any(|x: &hop_server::db::Account| x.peer_id == a.peer_id)
+                    {
+                        found.push(a);
+                    }
+                }
+                for a in &found {
+                    let nick = a
+                        .nickname
+                        .as_deref()
+                        .map(|n| format!("@{n}"))
+                        .unwrap_or_else(|| "(nickname yok)".into());
+                    if !yes {
+                        let friends = db.friends(&a.peer_id)?.len();
+                        let (inc, out) = db.pending_requests(&a.peer_id)?;
+                        println!(
+                            "silinecek: {nick} {}  ({friends} arkadaşlık, {} bekleyen istek)",
+                            a.peer_id,
+                            inc.len() + out.len()
+                        );
+                        continue;
+                    }
+                    match db.delete_account(&a.peer_id, now())? {
+                        Some(d) => println!(
+                            "silindi: {nick} {}  ({} arkadaşlık, {} bekleyen istek)",
+                            d.peer_id,
+                            d.friends.len(),
+                            d.requests
+                        ),
+                        None => println!("zaten yok: {nick} {}", a.peer_id),
+                    }
+                }
+                if yes {
+                    eprintln!("(nickname'ler 30 gün başkasına verilmez)");
+                } else {
+                    eprintln!("Hiçbir şey silinmedi. Silmek için aynı komutu --yes ile çalıştır.");
                 }
             }
         },

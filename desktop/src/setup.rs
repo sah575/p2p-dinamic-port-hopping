@@ -404,6 +404,52 @@ pub async fn set_nickname(state: St<'_>, nickname: String) -> Result<String, Str
     Ok(saved)
 }
 
+/// Hesap silmede onay için yazılması gereken ad: kullanıcı adı, yoksa peer id.
+pub(crate) fn delete_target(s: &crate::ipc::StatusDto) -> Option<String> {
+    s.nickname.clone().or_else(|| s.peer_id.clone())
+}
+
+/// Hesabı siler (Ayarlar → "Hesabı sil"; kullanıcı adı yazılarak onaylanır). Sıra: sunucu
+/// (arkadaşlıklar, istekler; ad 30 gün kimseye verilmez) → düğüm durur → bu cihazdaki
+/// profil (kimlik, kişiler, mesaj verileri; sunucu ve masaüstü ayarları kalır). Sunucuda
+/// silinemezse yerelde hiçbir şeye dokunulmaz. Sonra arayüz kurulum ekranına döner.
+/// Dönüş: bu cihazda silinenler.
+#[tauri::command]
+pub async fn delete_account(state: St<'_>, confirm: String) -> Result<Vec<String>, String> {
+    let n = node(&state).await?;
+    let expected = delete_target(&*state.status.lock().await).unwrap_or_default();
+    if !account::delete_confirmed(&confirm, &expected) {
+        return Err(format!(
+            "onaylamak için kullanıcı adını aynen yaz: {}",
+            if expected.is_empty() { "?" } else { &expected }
+        ));
+    }
+    n.signal()
+        .delete_account()
+        .await
+        .map_err(|e| format!("hesap sunucuda silinemedi ({e}); bu cihazda hiçbir şey silinmedi"))?;
+    tracing::info!("hesap sunucuda silindi; düğüm durduruluyor");
+    n.shutdown().await;
+    // Düğüm görevi bitene kadar bekle: çıkışta giden kutusuna yazabilir.
+    for _ in 0..100 {
+        if !state.started.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let removed = Store::new(state.home.clone())
+        .wipe_profile()
+        .map_err(|e| format!("hesap silindi ama bu cihazdaki veriler silinemedi: {e:#}"))?;
+    *state.status.lock().await = crate::ipc::StatusDto {
+        configured: false,
+        online: false,
+        peer_id: None,
+        nickname: None,
+        error: None,
+    };
+    Ok(removed.into_iter().map(String::from).collect())
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AppInfoDto {
     /// Uygulama sürümü (CI'da her derlemede artar: 0.1.N).
@@ -433,4 +479,36 @@ pub async fn app_info(app: AppHandle, state: St<'_>) -> Result<AppInfoDto, Strin
         key_store: store.key_store().ok().map(KeyStore::describe),
         home: state.home.display().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::StatusDto;
+
+    fn status(peer_id: Option<&str>, nickname: Option<&str>) -> StatusDto {
+        StatusDto {
+            configured: true,
+            online: true,
+            peer_id: peer_id.map(Into::into),
+            nickname: nickname.map(Into::into),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn delete_confirmation_target() {
+        // Kullanıcı adı varsa o yazılmalı; yoksa peer id; hiçbiri yoksa onay verilemez.
+        let s = status(Some("PEER"), Some("ali"));
+        let t = delete_target(&s).unwrap();
+        assert_eq!(t, "ali");
+        assert!(account::delete_confirmed("@ALI", &t));
+        assert!(!account::delete_confirmed("PEER", &t));
+        assert_eq!(
+            delete_target(&status(Some("PEER"), None)).as_deref(),
+            Some("PEER")
+        );
+        let none = delete_target(&status(None, None)).unwrap_or_default();
+        assert!(!account::delete_confirmed("", &none));
+    }
 }

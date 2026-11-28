@@ -385,6 +385,7 @@ fn main() {
             setup::set_verified,
             setup::app_info,
             setup::set_nickname,
+            setup::delete_account,
             archive::archive_add,
             archive::archive_ids,
             archive::archive_list,

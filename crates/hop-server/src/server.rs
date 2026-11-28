@@ -468,6 +468,10 @@ impl Conn {
                 }
             }
             (State::Authenticated { .. }, ClientMsg::Ping) => reply(ServerMsg::Pong),
+            (State::Authenticated { peer_id, .. }, ClientMsg::DeleteAccount) => {
+                let peer_id = peer_id.clone();
+                self.delete_account(&peer_id)
+            }
             (
                 State::Authenticated {
                     registered: false, ..
@@ -646,6 +650,40 @@ fn error(code: ErrorCode, msg: &str) -> ServerMsg {
 }
 
 impl Conn {
+    /// Hesabı siler (`delete_account`), çevrimiçi eski arkadaşlara `presence {online:false}`
+    /// gönderir ve bağlantıyı kapatır. Arkadaşlık satırları silindiği için bağlantı kapanınca
+    /// ([`OnlineGuard`]) ikinci bir bildirim gitmez; ayrı bir "arkadaş silindi" mesajı yok:
+    /// istemciler sonraki `friends` listesinde hesabı görmez, `signal` `not_friends` döner.
+    /// Hesap yoksa da (önceki deneme başarılı olup cevap kaybolduysa) `account_deleted`.
+    fn delete_account(&mut self, peer_id: &str) -> (Vec<ServerMsg>, Next) {
+        match self.server.db.delete_account(peer_id, now()) {
+            Ok(Some(d)) => {
+                tracing::info!(
+                    %peer_id,
+                    nickname = ?d.nickname,
+                    friends = d.friends.len(),
+                    requests = d.requests,
+                    "hesap silindi"
+                );
+                for f in &d.friends {
+                    self.server.online.deliver(
+                        f,
+                        ServerMsg::Presence {
+                            peer_id: peer_id.to_string(),
+                            online: false,
+                        },
+                    );
+                }
+            }
+            Ok(None) => tracing::info!(%peer_id, "silinecek hesap yok"),
+            Err(e) => return internal(e),
+        }
+        if let State::Authenticated { registered, .. } = &mut self.state {
+            *registered = false;
+        }
+        (vec![ServerMsg::AccountDeleted], Next::Close)
+    }
+
     /// Arkadaşlık kuruldu: karşı tarafa bildirim, bu bağlantıya karşı tarafın bilgisi.
     fn friendship_made(&self, other: &str, since: i64) -> (Vec<ServerMsg>, Next) {
         let other_acc: Account = match self.server.db.account(other) {

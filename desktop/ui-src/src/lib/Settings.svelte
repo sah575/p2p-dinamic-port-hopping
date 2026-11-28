@@ -1,8 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, errText, type AppInfo, type Settings } from "./api";
+  import { deleteConfirmed } from "./state";
 
-  let { onClose, onToast }: { onClose: () => void; onToast: (t: string) => void } = $props();
+  let {
+    onClose,
+    onToast,
+    onDeleted,
+  }: { onClose: () => void; onToast: (t: string) => void; onDeleted: () => void } = $props();
 
   let s = $state<Settings | null>(null);
   let info = $state<AppInfo | null>(null);
@@ -10,6 +15,36 @@
   let nick = $state("");
   let nickBusy = $state(false);
   let nickError = $state<string | null>(null);
+
+  // Hesap silme: iki adım (uyarı → kullanıcı adını yazarak onay).
+  let delStep = $state<0 | 1 | 2>(0);
+  let delTyped = $state("");
+  let delBusy = $state(false);
+  let delError = $state<string | null>(null);
+  const delTarget = $derived(info ? (info.nickname ?? info.peer_id) : null);
+  const delOk = $derived(deleteConfirmed(delTyped, delTarget));
+
+  function cancelDelete() {
+    delStep = 0;
+    delTyped = "";
+    delError = null;
+  }
+
+  async function deleteAccount(e: SubmitEvent) {
+    e.preventDefault();
+    if (!delOk) return;
+    delBusy = true;
+    delError = null;
+    try {
+      await api.deleteAccount(delTyped);
+      onToast("Hesabın silindi; bu cihazdaki veriler de silindi");
+      onDeleted();
+    } catch (err) {
+      delError = errText(err);
+    } finally {
+      delBusy = false;
+    }
+  }
 
   onMount(async () => {
     try {
@@ -114,6 +149,32 @@
         <dt class="label">anahtarlar</dt><dd class="small">{info.key_store ?? "—"}</dd>
         <dt class="label">klasör</dt><dd class="mono small">{info.home}</dd>
       </dl>
+      <section class="delete" aria-labelledby="del-title">
+        <span class="label" id="del-title">hesabı sil</span>
+        {#if delStep === 0}
+          <div><button class="danger" onclick={() => (delStep = 1)}>Hesabı sil…</button></div>
+        {:else if delStep === 1}
+          <p class="small">
+            Bu işlem <strong>geri alınamaz</strong>. Sunucudaki hesabın, arkadaşlıkların ve bekleyen isteklerin silinir;
+            çevrimiçi arkadaşların seni çevrimdışı görür. {#if info.nickname}@{info.nickname} adı 30 gün boyunca kimseye verilmez.{/if}
+            Ardından bu cihazdaki kimliğin, kişilerin, giden kutun, arşivin ve sesli mesajların silinir; uygulama kurulum ekranına döner.
+          </p>
+          <div class="row">
+            <button class="ghost" onclick={cancelDelete}>Vazgeç</button>
+            <button class="danger" onclick={() => (delStep = 2)}>Anladım, devam et</button>
+          </div>
+        {:else}
+          <form class="col" onsubmit={deleteAccount}>
+            <span class="small">Onaylamak için kullanıcı adını yaz: <strong class="mono">{info.nickname ? "@" + info.nickname : delTarget}</strong></span>
+            <input bind:value={delTyped} autocomplete="off" aria-label="Onay için kullanıcı adı" disabled={delBusy} />
+            <div class="row">
+              <button type="button" class="ghost" onclick={cancelDelete} disabled={delBusy}>Vazgeç</button>
+              <button class="danger" disabled={!delOk || delBusy}>{delBusy ? "Siliniyor…" : "Hesabımı kalıcı olarak sil"}</button>
+            </div>
+          </form>
+        {/if}
+        {#if delError}<span class="error" role="alert">{delError}</span>{/if}
+      </section>
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
@@ -121,6 +182,9 @@
 
 <style>
   .nick { display: flex; flex-direction: column; gap: 6px; }
+  .delete { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .delete .row { display: flex; gap: 8px; justify-content: flex-end; }
+  .delete .col { display: flex; flex-direction: column; gap: 8px; }
   .nick .row { display: flex; gap: 6px; align-items: center; }
   .nick input { flex: 1; }
   .at { color: var(--muted, #888); }

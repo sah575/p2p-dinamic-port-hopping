@@ -55,6 +55,19 @@
     }
   }
 
+  /** Hesap silindi: ekran temizlenir, kurulum ekranına dönülür. */
+  async function accountDeleted() {
+    dialog = null;
+    model = emptyModel();
+    contacts = [];
+    me = { peer_id: null, nickname: null };
+    try {
+      await loadSetup();
+    } catch (e) {
+      toast(errText(e));
+    }
+  }
+
   async function choose(peer: string) {
     try {
       model = select(model, peer, await api.history(peer));
@@ -125,7 +138,7 @@
 {:else if dialog === "info" && selectedContact}
   <ContactInfo peer={selectedContact.peer_id} onClose={() => { dialog = null; refreshContacts(); }} onToast={toast} />
 {:else if dialog === "settings"}
-  <Settings onClose={() => (dialog = null)} onToast={toast} />
+  <Settings onClose={() => (dialog = null)} onToast={toast} onDeleted={accountDeleted} />
 {:else if dialog === "archive"}
   <ArchiveView onClose={() => { dialog = null; model.selected && choose(model.selected); }} onToast={toast} />
 {/if}

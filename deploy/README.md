@@ -43,6 +43,24 @@ systemctl status hop-server ; journalctl -u hop-server -f
 systemctl start hop-backup.service                                       # elle yedek
 ```
 
+### Hesapları temizleme (ör. test hesapları)
+
+```bash
+systemctl start hop-backup.service                                         # önce yedek
+sudo -u hop hop-server account list   --dir /var/lib/hop                   # hepsi
+sudo -u hop hop-server account list   --dir /var/lib/hop --prefix t_       # `_` joker değil
+sudo -u hop hop-server account delete --dir /var/lib/hop t_alice e2e_bob   # yalnızca gösterir
+sudo -u hop hop-server account delete --dir /var/lib/hop t_alice e2e_bob --yes
+```
+
+Hedef nickname (`@` olabilir) ya da peer_id olabilir; biri bulunamazsa hiçbiri silinmez.
+Silinen hesabın arkadaşlıkları ve bekleyen istekleri de silinir, nickname 30 gün kimseye
+verilmez. Sunucu çalışırken güvenlidir; ama o an bağlı olan hesabın bağlantısı düşmez ve
+arkadaşlarına canlı bildirim gitmez (listelerini yenileyince görmezler).
+
+Şema v3'e geçiş (hesap silme) ilk açılışta kendiliğinden yapılır; eski ikili v3 veritabanını
+açmaz, geri dönmek için güncelleme öncesi yedek kullanılır.
+
 İstemci: `hop server set <IP>:443 --pin sha256:…`, `hop register <nick> --invite KOD`.
 
 ## Güvenlik notları

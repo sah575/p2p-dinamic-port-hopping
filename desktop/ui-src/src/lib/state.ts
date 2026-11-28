@@ -269,6 +269,16 @@ export function statusMark(s: Msg["status"]): string {
   return s === "delivered" ? "✓✓" : s === "sent" ? "✓" : s === "queued" ? "⏳" : "";
 }
 
+/**
+ * Hesap silme onayı: yazılan ad beklenenle aynı mı (`@` ve boşluklar atılır, büyük/küçük
+ * harf fark etmez; çekirdekteki `account::delete_confirmed` ile aynı kural).
+ */
+export function deleteConfirmed(typed: string, expected: string | null): boolean {
+  const norm = (s: string) => s.trim().replace(/^@+/, "").toLowerCase();
+  const e = norm(expected ?? "");
+  return e !== "" && norm(typed) === e;
+}
+
 export function timeText(ms: number): string {
   const d = new Date(ms);
   return d.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
