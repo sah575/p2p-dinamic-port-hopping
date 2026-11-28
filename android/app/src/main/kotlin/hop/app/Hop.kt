@@ -24,7 +24,10 @@ data class Event(val type: String, val body: JsonObject)
  * Uygulamanın tek çekirdek bağlantısı (Application ömrü). Komutlar masaüstündeki Tauri
  * komutlarıyla aynı adları ve argümanları kullanır.
  */
-class Hop(ctx: Context) {
+class Hop(private val ctx: Context) {
+    /** Uygulama ekranı önde mi (öndeyken sistem bildirimi gösterilmez). */
+    @Volatile var foreground = false
+
     val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 512)
@@ -48,8 +51,8 @@ class Hop(ctx: Context) {
                     }.onFailure { Log.w(TAG, "olay çözülemedi: $it") }
                 }
 
-                override fun onNotify(title: String, body: String) {
-                    // Bildirimler 6.4'te (ön plan servisi ile).
+                override fun onNotify(title: String, body: String, peer: String) {
+                    if (!foreground) Notifier.message(this@Hop.ctx, title, body, peer)
                 }
             },
         )

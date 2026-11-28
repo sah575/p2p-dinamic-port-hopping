@@ -35,7 +35,7 @@ class Events : EventListener {
     val events = Channel<JSONObject>(Channel.UNLIMITED)
     val notes = Channel<Pair<String, String>>(Channel.UNLIMITED)
     override fun onEvent(json: String) { events.trySend(JSONObject(json)) }
-    override fun onNotify(title: String, body: String) { notes.trySend(title to body) }
+    override fun onNotify(title: String, body: String, peer: String) { notes.trySend(title to body) }
 
     suspend fun waitFor(type: String): JSONObject = withTimeout(20_000) {
         while (true) {

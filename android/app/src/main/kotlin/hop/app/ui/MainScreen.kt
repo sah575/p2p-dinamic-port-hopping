@@ -108,6 +108,16 @@ private enum class Tab(val title: String) { Chats("Sohbetler"), Requests("Arkada
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(ui: UiState, vm: AppVm, tab: Tab, onTab: (Tab) -> Unit) {
+    // Android 13+: mesaj bildirimleri için izin (ana ekranda bir kez sorulur).
+    val askNotif = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) {}
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        if (android.os.Build.VERSION.SDK_INT >= 33 && !hop.app.Notifier.canPost(ctx)) {
+            askNotif.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val incoming = ui.requests.count { it.incoming }
     Scaffold(
         topBar = {
@@ -312,6 +322,9 @@ private fun SettingsTab(ui: UiState, vm: AppVm) {
             onValueChangeFinished = { onSave(s.copy(msg_ttl_min = ttl)) },
         )
         SwitchRow("Bildirimler", s.notifications) { onSave(s.copy(notifications = it)) }
+        HorizontalDivider()
+        Text("Arka plan", style = MaterialTheme.typography.titleMedium)
+        BackgroundRows(vm)
         SwitchRow("Bildirimde mesaj içeriği", s.preview) { onSave(s.copy(preview = it)) }
         OutlinedButton(onClick = vm::openArchive, modifier = Modifier.testTag("open-archive")) { Text("★ Arşiv") }
         HorizontalDivider()
@@ -343,5 +356,45 @@ private fun Info(label: String, value: String) {
     Column {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
         Text(value, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+/** Arka planda çevrimiçi kalma ve pil kısıtlaması (Faz 6.4). */
+@Composable
+private fun BackgroundRows(vm: AppVm) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var bg by remember { mutableStateOf(vm.backgroundEnabled()) }
+    SwitchRow("Arka planda çevrimiçi kal", bg) { bg = it; vm.setBackground(it) }
+    Text(
+        "Açıkken uygulama kapalıyken de mesaj alırsın (bildirim çubuğunda küçük bir \"hop çevrimiçi\" " +
+            "bildirimi durur). Kapalıyken yalnızca uygulama açıkken çevrimiçisin.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.outline,
+    )
+    // Ekrana her dönüşte yeniden okunur (sistem ayarından dönünce güncel olsun).
+    var ignoring by remember { mutableStateOf(hop.app.Notifier.ignoringBattery(ctx)) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        ignoring = hop.app.Notifier.ignoringBattery(ctx)
+        onPauseOrDispose { }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Pil kısıtlaması")
+            Text(
+                if (ignoring) "kapalı: uyku modunda da bağlı kalır" else "açık: uzun uykuda (Doze) bağlantı gecikebilir",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.testTag("battery"),
+            )
+        }
+        if (!ignoring) {
+            OutlinedButton(onClick = {
+                val i = android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + ctx.packageName),
+                )
+                runCatching { ctx.startActivity(i) }
+            }) { Text("Kaldır") }
+        }
     }
 }

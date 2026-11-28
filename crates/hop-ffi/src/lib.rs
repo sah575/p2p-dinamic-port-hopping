@@ -46,8 +46,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for HopError {
 pub trait EventListener: Send + Sync {
     /// `UiEvent` JSON'u (`{"type": "message", ...}`).
     fn on_event(&self, json: String);
-    /// Sistem bildirimi isteği (ayarlara göre süzülmüş).
-    fn on_notify(&self, title: String, body: String);
+    /// Sistem bildirimi isteği (ayarlara göre süzülmüş). `peer`: dokununca açılacak sohbet.
+    fn on_notify(&self, title: String, body: String, peer: String);
 }
 
 /// Gizli metin deposu (Kotlin uygular: Android Keystore ile şifreli dosya, K22).
@@ -89,8 +89,8 @@ impl Sink for ListenerSink {
             Err(e) => tracing::warn!("olay JSON'a çevrilemedi: {e}"),
         }
     }
-    fn notify(&self, title: &str, body: &str) {
-        self.0.on_notify(title.into(), body.into());
+    fn notify(&self, title: &str, body: &str, peer: &str) {
+        self.0.on_notify(title.into(), body.into(), peer.into());
     }
 }
 
@@ -395,7 +395,7 @@ mod tests {
     struct Null;
     impl EventListener for Null {
         fn on_event(&self, _: String) {}
-        fn on_notify(&self, _: String, _: String) {}
+        fn on_notify(&self, _: String, _: String, _: String) {}
     }
 
     fn core() -> (Arc<HopCore>, PathBuf) {

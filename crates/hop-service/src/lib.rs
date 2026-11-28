@@ -39,8 +39,8 @@ pub trait Sink: Send + Sync + 'static {
     /// Arayüze olay (`hop://event` karşılığı).
     fn emit(&self, ev: &UiEvent);
     /// Sistem bildirimi isteği (ayarlara göre süzülmüş). Platform, arayüz öndeyse
-    /// göstermeyebilir.
-    fn notify(&self, title: &str, body: &str);
+    /// göstermeyebilir. `peer`: bildirime dokununca açılacak sohbet.
+    fn notify(&self, title: &str, body: &str, peer: &str);
 }
 
 /// Sürüm bilgisi (Ayarlar → Hakkında).
@@ -204,8 +204,8 @@ impl Service {
                     }
                 }
             }
-            if let Some((title, body)) = self.notification(&ui).await {
-                self.sink.notify(&title, &body);
+            if let Some((title, body, peer)) = self.notification(&ui).await {
+                self.sink.notify(&title, &body, &peer);
             }
             self.sink.emit(&ui);
         }
@@ -240,13 +240,18 @@ impl Service {
     }
 
     /// Olay bildirim gerektiriyor mu (ayarlara göre): (başlık, metin).
-    async fn notification(&self, ui: &UiEvent) -> Option<(String, String)> {
+    async fn notification(&self, ui: &UiEvent) -> Option<(String, String, String)> {
         let s = self.settings.lock().await.clone();
         let body = match ui {
             // Dosya teklifi her zaman (kabul gerektirir).
             UiEvent::FileOffered {
-                name, file, kind, ..
+                peer,
+                name,
+                file,
+                kind,
+                ..
             } => (
+                peer.clone(),
                 name.clone(),
                 if *kind == "voice" {
                     "🎤 sesli mesaj".to_string()
@@ -254,7 +259,10 @@ impl Service {
                     format!("📎 dosya göndermek istiyor: {file}")
                 },
             ),
-            UiEvent::Message { name, text, .. } if s.notifications => (
+            UiEvent::Message {
+                peer, name, text, ..
+            } if s.notifications => (
+                peer.clone(),
                 name.clone(),
                 if s.preview {
                     text.clone()
@@ -264,7 +272,8 @@ impl Service {
             ),
             _ => return None,
         };
-        Some((body.0, body.1.chars().take(120).collect()))
+        let (peer, title, text) = body;
+        Some((title, text.chars().take(120).collect(), peer))
     }
 
     // ------------------------------------------------------------ sohbet komutları

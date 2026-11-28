@@ -1,5 +1,6 @@
 package hop.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,5 +15,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent { HopRoot(vm) }
+        openFrom(intent)
+    }
+
+    // Bildirime dokununca: o sohbet açılır.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openFrom(intent)
+    }
+
+    private fun openFrom(intent: Intent?) {
+        intent?.getStringExtra(Notifier.EXTRA_PEER)?.let { vm.openWhenReady(it) }
     }
 }

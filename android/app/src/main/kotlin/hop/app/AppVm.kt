@@ -53,6 +53,9 @@ data class UiState(
 /** Arayüz durumu: komutlar çekirdeğe, olaylar listeleri tazeler. */
 class AppVm(app: Application) : AndroidViewModel(app) {
     private val hop = (app as HopApp).hop
+    private val ctx = app
+    /** Bildirimden gelen, ana ekran hazır olunca açılacak sohbet. */
+    private var pendingOpen: String? = null
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
@@ -70,6 +73,11 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             "online", "server_lost", "stopped" -> {
                 if (e.type == "online" && _ui.value.screen !is Screen.Main) {
                     _ui.update { it.copy(screen = Screen.Main) }
+                }
+                if (e.type == "online") {
+                    // Arka planda çevrimiçi kalmak için servis (ayar açıksa; uygulama öndeyken).
+                    HopService.start(ctx, e.body["nickname"]?.toString()?.trim('"')?.takeIf { it != "null" })
+                    pendingOpen?.let { pendingOpen = null; openChat(it) }
                 }
                 refreshAll()
             }
@@ -100,8 +108,10 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     fun loadSetup() = act {
         val s: SetupDto = hop.call("setup_status")
         if (s.running) {
+            // Düğüm zaten çalışıyor (servis ayakta tuttu; ekran yeniden açıldı).
             _ui.update { it.copy(screen = Screen.Main) }
             refreshAll()
+            pendingOpen?.let { pendingOpen = null; openChat(it) }
         } else if (s.step() == SetupStep.Start) {
             // Hesap hazır (ya da sunucuya ulaşılamadı): masaüstünün "Başla"sı gibi doğrudan başla.
             _ui.update { it.copy(screen = Screen.Main) }
@@ -174,7 +184,13 @@ class AppVm(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------ sohbet
 
+    /** Bildirimden: düğüm hazırsa hemen, değilse çevrimiçi olunca açar. */
+    fun openWhenReady(peer: String) {
+        if (_ui.value.screen is Screen.Main && _ui.value.status?.online == true) openChat(peer) else pendingOpen = peer
+    }
+
     fun openChat(peer: String) {
+        Notifier.clear(ctx, peer)
         _ui.update { it.copy(route = Route.ChatWith(peer), archived = emptySet()) }
         viewModelScope.launch {
             try {
@@ -272,8 +288,18 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     /** Hesabı sunucuda, sonra bu cihazda siler; kurulum ekranına döner. */
     fun deleteAccount(confirm: String) = act {
         hop.call<List<String>>("delete_account") { put("confirm", confirm) }
+        HopService.stop(ctx)
         _ui.update { UiState(toast = "Hesap silindi") }
         loadSetup()
+    }
+
+    // ------------------------------------------------------------ arka plan (6.4)
+
+    fun backgroundEnabled(): Boolean = HopService.enabled(ctx)
+
+    fun setBackground(on: Boolean) {
+        HopService.setEnabled(ctx, on)
+        _ui.update { it.copy(toast = if (on) "Arka planda çevrimiçi kalınacak" else "Uygulama kapanınca çevrimdışı olursun") }
     }
 
     fun clearToast() = _ui.update { it.copy(toast = null) }

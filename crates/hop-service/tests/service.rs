@@ -55,7 +55,7 @@ impl Sink for Rec {
     fn emit(&self, ev: &UiEvent) {
         let _ = self.tx.send(ev.clone());
     }
-    fn notify(&self, title: &str, body: &str) {
+    fn notify(&self, title: &str, body: &str, _peer: &str) {
         self.notes.lock().unwrap().push((title.into(), body.into()));
     }
 }

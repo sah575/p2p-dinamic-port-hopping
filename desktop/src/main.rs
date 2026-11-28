@@ -66,7 +66,7 @@ impl Sink for TauriSink {
         }
     }
 
-    fn notify(&self, title: &str, body: &str) {
+    fn notify(&self, title: &str, body: &str, _peer: &str) {
         if let Some(app) = self.app.get() {
             notify_if_hidden(app, title, body);
         }

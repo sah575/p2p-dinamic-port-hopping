@@ -28,7 +28,7 @@ class HopCoreDeviceTest {
 
     private object Quiet : EventListener {
         override fun onEvent(json: String) {}
-        override fun onNotify(title: String, body: String) {}
+        override fun onNotify(title: String, body: String, peer: String) {}
     }
 
     @Test
