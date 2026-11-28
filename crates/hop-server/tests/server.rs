@@ -1429,8 +1429,22 @@ async fn fake_google(public_key: Vec<u8>) -> FakeGoogle {
     FakeGoogle { base, sent, tokens }
 }
 
+/// Teste özel RSA anahtarı (PKCS#8 PEM), çalışma başına bir kez üretilir.
+fn test_key() -> String {
+    use rsa::pkcs8::EncodePrivateKey;
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let k = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        k.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string()
+    })
+    .clone()
+}
+
 async fn push_server() -> (TestServer, FakeGoogle) {
-    let pem = include_str!("data/fcm-test-key.pem");
+    let pem = test_key();
+    let pem = pem.as_str();
     let der = data_encoding::BASE64
         .decode(
             pem.lines()

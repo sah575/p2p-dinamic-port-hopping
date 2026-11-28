@@ -23,6 +23,12 @@ unsafe_code = "forbid"
 # cargo-fuzz `--cfg fuzzing` ile derler (fuzz/).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
+# RSA anahtar üretimi (yalnızca FCM testleri) hata ayıklama derlemesinde de hızlı olsun.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

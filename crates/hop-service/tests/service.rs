@@ -260,10 +260,19 @@ async fn fake_fcm() -> (String, Arc<Mutex<Vec<String>>>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_friend_is_woken_via_push() {
     let (base, sent) = fake_fcm().await;
+    // Teste özel RSA anahtarı (depoya anahtar girmez).
+    let key = {
+        use rsa::pkcs8::EncodePrivateKey;
+        rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+            .unwrap()
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string()
+    };
     let sa = serde_json::json!({
         "project_id": "p",
         "client_email": "e@p.iam.gserviceaccount.com",
-        "private_key": include_str!("../../hop-server/tests/data/fcm-test-key.pem"),
+        "private_key": key,
         "token_uri": format!("{base}/token"),
     });
     let fcm = hop_server::push::Fcm::from_service_account(sa.to_string().as_bytes())

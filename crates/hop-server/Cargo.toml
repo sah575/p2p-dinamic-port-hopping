@@ -39,6 +39,9 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+# FCM testleri: sahte hizmet hesabı için RSA anahtarı test sırasında üretilir (depoya anahtar girmez).
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
 
 [lints]
 workspace = true
