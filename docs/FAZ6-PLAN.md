@@ -35,7 +35,7 @@ mesaj). Telefona özgü iki iş: **arka planda yaşamak** (uyku/Doze, ağ deği�
 | 6.4 | **Arka plan:** ön plan servisi (K23), ağ değişimi (`ConnectivityManager` → düğümün ağ değişimi yolu), Doze/uyku sonrası yeniden bağlanma, pil optimizasyonu yönlendirmesi, bildirimler (yeni mesaj) | 6.2 | 2,5 gün |
 | 6.5 | **Dosya + sesli mesaj:** SAF seçici, ilerleme, kabul/ret/iptal, kaydetme; mikrofon izni, basılı tut kayıt, oynatıcı | 6.3 | 2 gün |
 | 6.6 | **FCM uyandırma (#38):** Firebase projesi (kullanıcı), sunucuda push jetonu + `wake` mesajı + hız sınırı + FCM HTTP v1; düğümde çevrimdışı arkadaşa `wake`; uygulamada FirebaseMessagingService → servis başlat; VDS'e dağıtım | 6.4 | 3 gün |
-| 6.7 | Testler (Rust + Kotlin birim, emülatörde enstrümantasyon, CI), gerçek deneme (telefon ↔ Mac ↔ Kali: hücresel ağ, Wi-Fi↔4G geçişi, ekran kapalı, uygulama kapalıyken FCM), imzalı APK sürümü, belgeler | hepsi | 2,5 gün |
+| 6.7 | Testler (Rust + Kotlin birim, emülatörde enstrümantasyon, CI), **uzun oturum port değiştirme testi** (önce emülatörde, sonra telefonda gerçek ağda: 2–3 dk, ~15 adım, iki yönlü mesaj, kayıp kontrolü), gerçek deneme (telefon ↔ Mac ↔ Kali: hücresel ağ, Wi-Fi↔4G geçişi, ekran kapalı, uygulama kapalıyken FCM), imzalı APK sürümü, belgeler | hepsi | 2,5 gün |
 
 Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) → 6.5 → 6.6 → 6.7.
 
