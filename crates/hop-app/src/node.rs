@@ -1172,7 +1172,12 @@ impl Core {
             || self.dialing.contains_key(peer)
             || self.accepting.contains(peer)
         {
-            return self.dialing.contains_key(peer);
+            // Karşıyla şu an açık/kurulmakta olan bir oturum varsa (ör. karşı kendi kuyruğunu
+            // teslim ediyor) yeni mesaj o oturum kapanınca gider: yine "teslim ediliyor" sayılır.
+            // (Önceden false dönüyordu; `hop send` hemen "kuyrukta" diyordu — CI'da ara sıra.)
+            let session_open = self.sessions.contains_key(peer) || self.accepting.contains(peer);
+            return self.dialing.contains_key(peer)
+                || (self.opts.auto_deliver && self.online.contains(peer) && session_open);
         }
         let pending = self
             .mailbox()

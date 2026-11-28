@@ -278,6 +278,39 @@ async fn queued_message_delivered_when_friend_comes_online() {
     nb.shutdown().await;
 }
 
+/// Karşı kendi kuyruğunu teslim ederken gönderilen mesaj karşıya ulaşır; "kuyrukta,
+/// çevrimdışı" sayılmaz (gelen oturum kabul aşamasındayken önceden `delivering: false`
+/// dönüyordu ve `hop send` hemen "kuyrukta" diyordu).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_during_incoming_delivery_is_delivering() {
+    let (addr, pin) = start_server().await;
+    let a = user("crossq", "asli", &addr, pin).await;
+    let b = user("crossq", "baris", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    na.send(&pb, "sen yokken").await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    // Aslı'nın teslim oturumu Barış'a geldi; oturum hâlâ açıkken Barış yazıyor.
+    wait(&mut eb, "kuyruktaki mesaj", |e| message_from(e, &pa)).await;
+    // Açık oturumdan hemen gider ya da (oturum kabul aşamasındaysa) "teslim ediliyor" kuyruğa
+    // girer; ikisinde de "kuyrukta, çevrimdışı" sayılmamalı.
+    let out = nb.send(&pa, "barıştan hemen").await.unwrap();
+    assert!(
+        matches!(
+            out,
+            SendOutcome::Sent(_) | SendOutcome::Queued { delivering: true }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(
+        wait(&mut ea, "barışın mesajı", |e| message_from(e, &pb)).await,
+        "barıştan hemen"
+    );
+    na.shutdown().await;
+    nb.shutdown().await;
+}
+
 /// Kişi listesinde olmayan biri bağlanamaz; listede olmayan kişiye bağlanılamaz.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn strangers_are_refused() {
