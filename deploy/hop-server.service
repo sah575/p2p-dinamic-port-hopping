@@ -31,6 +31,10 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+# Diğer süreçler ve /proc ayrıntıları görünmez; System V IPC kalıntısı bırakılmaz.
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

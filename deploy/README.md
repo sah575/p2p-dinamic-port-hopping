@@ -54,3 +54,26 @@ systemctl start hop-backup.service                                       # elle 
   ve `/var/lib/hop/turn.secret`. Sır değiştirilirse ikisi birlikte güncellenip iki servis
   yeniden başlatılmalı.
 - Sunucu mesaj içeriği görmez; logda yalnızca bağlantı/kimlik olayları vardır.
+
+## Sıkılaştırma (2026-11-28, #55)
+
+Salt okunur denetimden sonra kullanıcı onayıyla VDS'te uygulananlar (her biri doğrulandı):
+
+| Alan | Yapılan | Geri alma |
+|---|---|---|
+| Eski servis | `harvester-relay` kaldırıldı (birim, `harvester` kullanıcısı; uygulama `/root/harvester-relay.bak`), UFW 7778/udp kapandı, .NET paketleri kaldırıldı, `winbind` durduruldu | `.bak` klasörü |
+| SSH | `/etc/ssh/sshd_config.d/01-hardening.conf`: yalnız anahtar, `X11Forwarding no`, `LoginGraceTime 30`, `MaxAuthTries 3` (uygulanırken 3 dk'lık otomatik geri alma zamanlayıcısıyla) | dosyayı sil, `systemctl reload ssh` |
+| fail2ban | `/etc/fail2ban/jail.d/hop-hardening.local`: tekrar edenlere giderek uzayan ban (en çok 1 hafta), `recidive` (günde 3 ban → 1 hafta) | dosyayı sil, `fail2ban-client reload` |
+| coturn ayarı | `denied-peer-ip=<sunucunun kendi IP'si>` (relay ile sunucunun kendi portlarına erişilemez), `no-software-attribute`, `no-rfc5780`, `no-stun-backward-compatibility`, `response-origin-only-with-rfc5780`, `bps-capacity=50000000`; özel ağ aralıkları zaten yasaktı | `/root/turnserver.conf.bak-20261128` |
+| coturn systemd | `coturn.service.d/hop-hardening.conf` kısıtlamaları: maruziyet puanı 8.8 → 2.9 | `systemctl revert coturn` |
+| hop-server systemd | `ProtectProc=invisible`, `ProcSubset=pid`, `RemoveIPC=yes` (bu depodaki birim): 1.6 → 1.4 | önceki birim |
+| Dosya izinleri | `/var/lib/hop/*` 0600 | — |
+| Güncelleme | çekirdek 7.0.0-44 ile yeniden başlatıldı; `52hop-unattended-reboot`: çekirdek güncellemesinden sonra 04:30'da kendiliğinden yeniden başlar | dosyayı sil |
+| Yedek | günlük DB yedekleri Mac'e çekildi (`~/hop-backups`, yalnız sahibi okur; `rsync -a -e "ssh -o BatchMode=yes" root@<VDS>:/var/backups/hop/ ~/hop-backups/`), `cert.pem` de. **TLS özel anahtarı sunucudan çıkarılmadı** (bkz. aşağı) | — |
+
+Doğrulama: canlı TURN tahsisi (`hop-net` `live_turn` testi, `hop turn` ile alınan kısa ömürlü kimlikle), `hop nat`, hesapla bağlanma; yeniden başlatmadan sonra hepsi tamam.
+
+Açık kalanlar:
+- **TLS özel anahtarı yedeği:** `key.pem` kaybolursa yeni sertifika = yeni parmak izi; bütün istemcilerde sunucu yeniden sabitlenmeli. Yedeklemek anahtarı sunucu dışına çıkarmak demek; parolayla şifreli (`age -p`) bir kopya önerilir — sahibinin kararı.
+- **Sunucu dışı yedek otomatik değil:** yukarıdaki `rsync` elle ya da Mac'te zamanlanmış işle çalıştırılmalı.
+- Kod tarafı (hop-server): bağlantı tavanı, kalıcı hız sınırları, başarısız kimlik/davet denemelerinin günlüğe yazılması, STUN sınırlayıcısı — ayrı iş.
