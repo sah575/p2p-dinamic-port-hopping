@@ -97,6 +97,15 @@ Toplam ≈ 14 iş günü. Sıra: 5.1 → 5.2 → (5.3, 5.5 paralel olabilir) →
 - Testler: WAV kodlama/seyreltme/base64 (vitest), arayüz durumu (sesli teklifte kabul sorulmaz, süresi dolunca kalkar), düğüm uçtan uca (otomatik alma, iki tarafta oynatılabilir dosya, ömür dolunca iki tarafta silme, büyük kayıt reddi, çıkışta temizlik); arayüz tarayıcıda **sahte mikrofonla** (osilatör) denendi: kayıt çubuğu, 7,5 sn'lik geçerli WAV, gelen sesli mesaj, oynatıcının dosyayı çözmesi, süresi dolunca kalkma. Linux derlemesi Kali'de (clippy temiz).
 - **Denenmedi:** gerçek mikrofonla kayıt (macOS izin penceresi ve Linux mikrofonu kullanıcı gerektirir) — paket kurulunca denenecek.
 
+## 3.8 5.8 Son testler ve hız (sürüyor, #64)
+
+- **Dosya hızı:** yerelde 76 MB/sn idi, gerçek Wi-Fi'de (Mac ↔ Kali, RTT ort. 85 ms, dalgalı) 1,2 MB/sn. Sebep: güvenilir kanal kaybı yalnızca zaman aşımıyla (≥ 200 ms) fark ediyordu ve tek seferde 256 parçalık hızlandırılmamış patlamalar gidiyordu. Yapılan (4f1735c):
+  - **Hızlı yeniden gönderim** (RFC 9002 paket eşiği = 3): sonraki parçalar onaylanınca aradaki kayıp hemen yeniden gönderilir → ölçüm 1,2 → ≈ 2 MB/sn.
+  - **Tıkanıklık penceresi** (Reno benzeri): 32 parçadan başlar, onaylarla büyür (en çok 1024), kayıpta yarıya, zaman aşımında 4'e iner; zaman aşımında da en çok bir pencere kadar yeniden gönderilir. **Kontrol kanalı** (acil durum, adaylar) pencereden muaftır — yoksa ağ değişiminde kurtarma mesajları kayıp sohbet verisinin arkasında kalıyordu (netsim testi yakaladı).
+  - Dosya penceresi 256 KB → 1 MB (85 ms RTT'de üst sınır ≈ 12 MB/sn). Yerelde 60 MB/sn. **Gerçek Wi-Fi ölçümü Kali erişilince** (2026-11-28'de erişilemedi).
+- **Bulunan gerçek hata (düzeltildi):** bir taraf oturumu kaybedip (uyku, çökme; CLOSE yolda kaybolmuş) yeniden bağlanınca karşı taraf bayat oturumu yüzünden "meşgul" diyordu; bayat oturum zaman aşımına uğrayana kadar (20 sn'den uzun) bağlanılamıyordu. Ara sıra düşen `wake_reconnects_chat` testinin kökü buydu. Artık var olan oturum varken gelen yeni el sıkışma eskisinin yerini alır (oturum kuşağı ile eski oturumun olayları yenisini etkilemez). Test: `stale_session_is_replaced_by_new_handshake` (düzeltme olmadan düşer); yük altında 6/6.
+- Kalan: gerçek deneme turu (dosya hızı, süreli silme, yanıt, arşiv, sesli mesaj — test hesaplarıyla; mikrofon kullanıcıyla), Faz 5 sonuç belgesi.
+
 ## 4. Protokol eklemeleri (`hop-core::app`)
 
 ```text
