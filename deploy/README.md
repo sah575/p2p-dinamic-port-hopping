@@ -94,4 +94,10 @@ Doğrulama: canlı TURN tahsisi (`hop-net` `live_turn` testi, `hop turn` ile al�
 Açık kalanlar:
 - **TLS özel anahtarı yedeği:** `key.pem` kaybolursa yeni sertifika = yeni parmak izi; bütün istemcilerde sunucu yeniden sabitlenmeli. Yedeklemek anahtarı sunucu dışına çıkarmak demek; parolayla şifreli (`age -p`) bir kopya önerilir — sahibinin kararı.
 - **Sunucu dışı yedek otomatik değil:** yukarıdaki `rsync` elle ya da Mac'te zamanlanmış işle çalıştırılmalı.
-- Kod tarafı (hop-server): bağlantı tavanı, kalıcı hız sınırları, başarısız kimlik/davet denemelerinin günlüğe yazılması, STUN sınırlayıcısı — ayrı iş.
+- Kod tarafı (hop-server) yapıldı, **yeni sürüm sunucuya yüklenince** geçerli:
+  - Aynı anda en çok 2000 bağlantı, IP başına 32 (`max_connections`, `max_conns_per_ip`); TLS ve WebSocket el sıkışması 5 sn (`handshake_timeout`); `accept` hatasında üstel bekleme.
+  - Arama (dakikada 30) ve arkadaşlık isteği (saatte 20) sınırları **hesaba** bağlı: yeniden bağlanmak sıfırlamaz.
+  - Başarısız kimlik doğrulama ve geçersiz davet IP ile günlüğe yazılır (`hop-auth-fail: … ip=…`); IP başına saatte 20'den fazlası o IP'yi bir süre kilitler. İstenirse fail2ban süzgeci: `journalctl -u hop-server` içinde `hop-auth-fail` satırları.
+  - İkili WebSocket çerçevesi bağlantıyı kapatır (sınırsız hata cevabı üretilemez).
+  - STUN: tablo dolunca sıfırlanmaz (yalnız boşta kovalar atılır, yer yoksa yeni IP'ye cevap yok), genel tavan saniyede 2000 cevap, `SOFTWARE` alanı yok.
+  - rustls "Illegal SNI" uyarıları susturuldu (`info,rustls=error`).

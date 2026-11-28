@@ -187,7 +187,9 @@ fn now() -> i64 {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                // rustls'in "Illegal SNI" uyarıları (IP ile bağlanan tarayıcılar) gürültü.
+                .unwrap_or_else(|_| "info,rustls=error".into()),
         )
         .with_target(false)
         .init();

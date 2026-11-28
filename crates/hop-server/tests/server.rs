@@ -1188,3 +1188,136 @@ async fn delete_account_needs_authentication() {
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::Unauthorized);
     assert!(recv(&mut ws).await.is_none());
 }
+
+// ---- Kötüye kullanım sınırları (#55) ----
+
+/// Arama sınırı hesaba bağlı: yeniden bağlanmak sıfırlamaz.
+#[tokio::test]
+async fn lookup_limit_survives_reconnect() {
+    let ts = start(Options {
+        lookups_per_min: 2.0,
+        ..open()
+    })
+    .await;
+    let id = Identity::generate(1);
+    let mut ws = registered(&ts, &id, None).await;
+    for i in 0..2 {
+        let m = req(
+            &mut ws,
+            ClientMsg::Lookup {
+                nickname: format!("yok{i}"),
+            },
+        )
+        .await;
+        assert_eq!(error_code(m), ErrorCode::NotFound);
+    }
+    drop(ws);
+    let (mut ws, _) = login(&ts, &id).await;
+    let m = req(
+        &mut ws,
+        ClientMsg::Lookup {
+            nickname: "yok9".into(),
+        },
+    )
+    .await;
+    assert_eq!(error_code(m), ErrorCode::RateLimited);
+}
+
+/// IP başına eşzamanlı bağlantı tavanı: el sıkışmayı hiç bitirmeyen bağlantılar (slowloris)
+/// tavanı doldurunca yenisi reddedilir; biri kapanınca yer açılır.
+#[tokio::test]
+async fn per_ip_connection_cap() {
+    let ts = start(Options {
+        max_conns_per_ip: 3,
+        handshake_timeout: Duration::from_secs(30),
+        ..open()
+    })
+    .await;
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        idle.push(tokio::net::TcpStream::connect(&ts.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        connect(&ts.addr, ts.pin).await.is_err(),
+        "tavan doluyken kabul edilmemeli"
+    );
+    idle.pop();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        connect(&ts.addr, ts.pin).await.is_ok(),
+        "yer açılınca kabul"
+    );
+}
+
+async fn bad_login(ts: &TestServer) -> ErrorCode {
+    let id = Identity::generate(1);
+    let mut ws = connect(&ts.addr, ts.pin).await.unwrap();
+    send(
+        &mut ws,
+        1,
+        ClientMsg::Hello {
+            identity: B64(id.public().encode()),
+        },
+    )
+    .await;
+    match recv(&mut ws).await {
+        Some(ServerMsg::Challenge { nonce }) => {
+            let nonce: [u8; 32] = nonce.0.try_into().unwrap();
+            let sig = id.sign(&auth::auth_message(&[0u8; 32], &nonce));
+            send(
+                &mut ws,
+                2,
+                ClientMsg::Auth {
+                    sig: B64(sig.to_vec()),
+                },
+            )
+            .await;
+            error_code(recv(&mut ws).await)
+        }
+        other => error_code(other),
+    }
+}
+
+/// IP başına başarısız giriş sınırı: aşılınca o IP bir süre giriş deneyemez.
+#[tokio::test]
+async fn auth_failures_limited_per_ip() {
+    let ts = start(Options {
+        auth_failures_per_hour: 2.0,
+        ..open()
+    })
+    .await;
+    assert_eq!(bad_login(&ts).await, ErrorCode::Unauthorized);
+    assert_eq!(bad_login(&ts).await, ErrorCode::Unauthorized);
+    assert_eq!(bad_login(&ts).await, ErrorCode::RateLimited);
+    // Doğru kimlikle de bir süre giriş yok.
+    let (_ws, m) = login_any(&ts).await;
+    assert_eq!(error_code(Some(m)), ErrorCode::RateLimited);
+}
+
+async fn login_any(ts: &TestServer) -> (ClientStream, ServerMsg) {
+    let id = Identity::generate(1);
+    let mut ws = connect(&ts.addr, ts.pin).await.unwrap();
+    send(
+        &mut ws,
+        1,
+        ClientMsg::Hello {
+            identity: B64(id.public().encode()),
+        },
+    )
+    .await;
+    let m = recv(&mut ws).await.unwrap();
+    (ws, m)
+}
+
+/// İkili çerçeve: cevap üretmeden bağlantı kapanır.
+#[tokio::test]
+async fn binary_frame_closes_connection() {
+    let ts = start(Options::default()).await;
+    let mut ws = connect(&ts.addr, ts.pin).await.unwrap();
+    ws.send(Message::Binary(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(error_code(recv(&mut ws).await), ErrorCode::BadRequest);
+    assert!(recv(&mut ws).await.is_none(), "bağlantı kapanmalı");
+}

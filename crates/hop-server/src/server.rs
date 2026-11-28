@@ -8,8 +8,10 @@
 //!
 //! Kimlik doğrulama süresi içinde bitmezse ya da başarısız olursa bağlantı kapatılır.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -31,7 +33,7 @@ use crate::db::{
 use crate::online::{Delivery, Event, Online, OnlineGuard};
 use crate::turn::TurnConfig;
 use hop_proto::msg::MAX_SIGNAL_BYTES;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 /// QR eşleştirme kanıtının en büyük boyu (HMAC-SHA256 = 32 bayt; pay bırakılır).
 const MAX_PAIR_PROOF: usize = 64;
@@ -56,6 +58,14 @@ pub struct Options {
     pub turn: Option<TurnConfig>,
     /// İstemcilere `welcome` ile bildirilen STUN adresleri (NAT tespiti).
     pub stun_addrs: Vec<SocketAddr>,
+    /// Aynı anda en çok bu kadar bağlantı (fazlası kabul edilmeden kapatılır).
+    pub max_connections: usize,
+    /// Bir IP'den aynı anda en çok bu kadar bağlantı (yavaş bağlantı / slowloris).
+    pub max_conns_per_ip: usize,
+    /// TLS ve WebSocket el sıkışmasının her biri bu sürede bitmeli.
+    pub handshake_timeout: Duration,
+    /// IP başına saatte en çok bu kadar başarısız kimlik doğrulama / geçersiz davet.
+    pub auth_failures_per_hour: f64,
 }
 
 impl Default for Options {
@@ -70,6 +80,71 @@ impl Default for Options {
             friend_requests_per_hour: 20.0,
             turn: None,
             stun_addrs: Vec::new(),
+            max_connections: 2_000,
+            max_conns_per_ip: 32,
+            handshake_timeout: Duration::from_secs(5),
+            auth_failures_per_hour: 20.0,
+        }
+    }
+}
+
+/// Anahtar başına token kovaları (hesap ya da IP). Bağlantıdan bağımsızdır: yeniden
+/// bağlanmak sınırı sıfırlamaz. Bellek sınırlı: tablo dolunca dolu (boşta) kovalar atılır;
+/// yine de yer yoksa yeni anahtar reddedilir (sıfırlamak saldırgana yarardı).
+struct KeyedLimits<K> {
+    map: HashMap<K, RateLimiter>,
+    rate: f64,
+    burst: f64,
+    cap: usize,
+}
+
+impl<K: Eq + Hash + Clone> KeyedLimits<K> {
+    fn new(rate: f64, burst: f64, cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            rate,
+            burst,
+            cap,
+        }
+    }
+
+    /// Hiç kova kalmadı mı (tüketmeden bakar)?
+    fn exhausted(&mut self, key: &K) -> bool {
+        self.map.get_mut(key).is_some_and(|l| {
+            l.refill();
+            l.tokens < 1.0
+        })
+    }
+
+    fn allow(&mut self, key: &K) -> bool {
+        if !self.map.contains_key(key) && self.map.len() >= self.cap {
+            self.map.retain(|_, l| !l.is_full());
+            if self.map.len() >= self.cap {
+                return false;
+            }
+        }
+        self.map
+            .entry(key.clone())
+            .or_insert_with(|| RateLimiter::new(self.rate, self.burst))
+            .allow()
+    }
+}
+
+/// Bağlantı sayacı: genel izin + IP başına sayı; düşünce ikisi de bırakılır.
+struct ConnSlot {
+    _permit: OwnedSemaphorePermit,
+    ip: IpAddr,
+    server: Arc<Server>,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        let mut m = self.server.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
         }
     }
 }
@@ -81,17 +156,60 @@ pub struct Server {
     pub tls: TlsAcceptor,
     pub opts: Options,
     pub online: Online,
+    slots: Arc<Semaphore>,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+    /// Hesap başına arama ve arkadaşlık isteği sınırları (yeniden bağlanınca sıfırlanmaz).
+    lookups: Mutex<KeyedLimits<String>>,
+    requests: Mutex<KeyedLimits<String>>,
+    /// IP başına başarısız kimlik doğrulama / geçersiz davet.
+    auth_failures: Mutex<KeyedLimits<IpAddr>>,
 }
+
+/// Anahtarlı sınır tablolarının en büyük boyu.
+const MAX_LIMIT_KEYS: usize = 100_000;
 
 impl Server {
     pub fn new(db: Db, fingerprint: [u8; 32], tls: TlsAcceptor, opts: Options) -> Self {
+        let per_min = opts.lookups_per_min;
+        let per_hour = opts.friend_requests_per_hour;
+        let fails = opts.auth_failures_per_hour;
         Self {
             db,
             fingerprint,
             tls,
+            slots: Arc::new(Semaphore::new(opts.max_connections)),
+            per_ip: Mutex::new(HashMap::new()),
+            lookups: Mutex::new(KeyedLimits::new(per_min / 60.0, per_min, MAX_LIMIT_KEYS)),
+            requests: Mutex::new(KeyedLimits::new(
+                per_hour / 3600.0,
+                per_hour,
+                MAX_LIMIT_KEYS,
+            )),
+            auth_failures: Mutex::new(KeyedLimits::new(fails / 3600.0, fails, MAX_LIMIT_KEYS)),
             opts,
             online: Online::default(),
         }
+    }
+
+    fn take_slot(self: &Arc<Self>, ip: IpAddr) -> Option<ConnSlot> {
+        let permit = self.slots.clone().try_acquire_owned().ok()?;
+        let mut m = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= self.opts.max_conns_per_ip {
+            return None;
+        }
+        *n += 1;
+        Some(ConnSlot {
+            _permit: permit,
+            ip,
+            server: self.clone(),
+        })
+    }
+
+    fn limit(m: &Mutex<KeyedLimits<String>>, key: &str) -> bool {
+        m.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(&key.to_string())
     }
 }
 
@@ -104,19 +222,30 @@ fn now() -> i64 {
 
 /// Bağlantıları kabul eder (iptal edilene kadar).
 pub async fn serve(listener: TcpListener, server: Arc<Server>) {
+    let mut backoff = Duration::from_millis(10);
     loop {
         match listener.accept().await {
             Ok((tcp, addr)) => {
+                backoff = Duration::from_millis(10);
+                // Genel ve IP başına tavan: aşılırsa hiçbir iş yapılmadan kapatılır.
+                let Some(slot) = server.take_slot(addr.ip()) else {
+                    tracing::debug!(%addr, "bağlantı tavanı: reddedildi");
+                    drop(tcp);
+                    continue;
+                };
                 let server = server.clone();
                 tokio::spawn(async move {
+                    let _slot = slot;
                     if let Err(e) = handle(tcp, addr, server).await {
                         tracing::debug!(%addr, "bağlantı bitti: {e}");
                     }
                 });
             }
             Err(e) => {
+                // Ör. dosya tanıtıcısı tükendi: üstel bekleme (en çok 1 sn).
                 tracing::warn!("accept hatası: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(1));
             }
         }
     }
@@ -128,7 +257,7 @@ fn ws_config() -> WebSocketConfig {
 
 async fn handle(tcp: TcpStream, addr: SocketAddr, server: Arc<Server>) -> anyhow::Result<()> {
     tcp.set_nodelay(true)?;
-    let tls = tokio::time::timeout(Duration::from_secs(10), server.tls.accept(tcp)).await??;
+    let tls = tokio::time::timeout(server.opts.handshake_timeout, server.tls.accept(tcp)).await??;
     // İmza tungstenite `Callback` trait'inden geliyor; büyük `Err` tipi bizim seçimimiz değil.
     #[allow(clippy::result_large_err)]
     let check_path = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
@@ -141,12 +270,12 @@ async fn handle(tcp: TcpStream, addr: SocketAddr, server: Arc<Server>) -> anyhow
         }
     };
     let ws = tokio::time::timeout(
-        Duration::from_secs(10),
+        server.opts.handshake_timeout,
         tokio_tungstenite::accept_hdr_async_with_config(tls, check_path, Some(ws_config())),
     )
     .await??;
     tracing::debug!(%addr, "WebSocket açıldı");
-    Conn::new(server).run(ws).await
+    Conn::new(server, addr.ip()).run(ws).await
 }
 
 /// Token kovası.
@@ -167,11 +296,21 @@ impl RateLimiter {
         }
     }
 
-    fn allow(&mut self) -> bool {
+    fn refill(&mut self) {
         let now = Instant::now();
         self.tokens =
             (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
         self.last = now;
+    }
+
+    /// Kova dolu (bir süredir kullanılmıyor): tablodan atılabilir.
+    fn is_full(&mut self) -> bool {
+        self.refill();
+        self.tokens >= self.burst
+    }
+
+    fn allow(&mut self) -> bool {
+        self.refill();
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -197,10 +336,9 @@ enum State {
 /// Bir istemci bağlantısı.
 struct Conn {
     server: Arc<Server>,
+    ip: IpAddr,
     state: State,
     limiter: RateLimiter,
-    lookup_limiter: RateLimiter,
-    request_limiter: RateLimiter,
     /// Kimlik doğrulandıktan sonra: bildirim kanalı ve çevrimiçi kaydı.
     events: Option<mpsc::Receiver<Event>>,
     _online: Option<OnlineGuard>,
@@ -220,18 +358,13 @@ enum Next {
 }
 
 impl Conn {
-    fn new(server: Arc<Server>) -> Self {
+    fn new(server: Arc<Server>, ip: IpAddr) -> Self {
         let limiter = RateLimiter::new(server.opts.rate_per_sec, server.opts.rate_burst);
-        let per_min = server.opts.lookups_per_min;
-        let lookup_limiter = RateLimiter::new(per_min / 60.0, per_min);
-        let per_hour = server.opts.friend_requests_per_hour;
-        let request_limiter = RateLimiter::new(per_hour / 3600.0, per_hour);
         Self {
             server,
+            ip,
             state: State::AwaitHello,
             limiter,
-            lookup_limiter,
-            request_limiter,
             events: None,
             _online: None,
         }
@@ -292,14 +425,16 @@ impl Conn {
             Message::Text(t) => t,
             Message::Ping(_) | Message::Pong(_) => return Ok(Next::Continue),
             Message::Close(_) => return Ok(Next::Close),
+            // İkili çerçeve protokolde yok: cevap üretmeden (sınırsız cevap üretilemesin)
+            // bağlantı kapatılır.
             Message::Binary(_) | Message::Frame(_) => {
-                send(
+                let _ = send(
                     ws,
                     None,
                     error(ErrorCode::BadRequest, "metin mesajı bekleniyor"),
                 )
-                .await?;
-                return Ok(Next::Continue);
+                .await;
+                return Ok(Next::Close);
             }
         };
         if !self.limiter.allow() {
@@ -350,14 +485,44 @@ impl Conn {
         })
     }
 
+    /// Başarısız deneme sayılır; IP sınırı aşıldıysa `false`.
+    fn note_failure(&self) -> bool {
+        self.server
+            .auth_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(&self.ip)
+    }
+
+    /// Kimlik doğrulama başarısız: IP ile günlüğe yazılır (`hop-auth-fail`, fail2ban
+    /// süzgeci için) ve bağlantı kapatılır.
+    fn auth_failed(&self, why: &str) -> (Vec<ServerMsg>, Next) {
+        tracing::warn!(ip = %self.ip, "hop-auth-fail: {why}");
+        self.note_failure();
+        close(ErrorCode::Unauthorized, why)
+    }
+
     fn handle(&mut self, msg: ClientMsg) -> (Vec<ServerMsg>, Next) {
         match (&self.state, msg) {
             (State::AwaitHello, ClientMsg::Hello { identity }) => {
+                // Çok sayıda başarısız denemesi olan IP bir süre giriş yapamaz.
+                if self
+                    .server
+                    .auth_failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .exhausted(&self.ip)
+                {
+                    return close(
+                        ErrorCode::RateLimited,
+                        "çok fazla hatalı deneme; sonra dene",
+                    );
+                }
                 let Ok(identity) = PublicIdentity::decode(&identity.0) else {
-                    return close(ErrorCode::Unauthorized, "kimlik çözülemedi");
+                    return self.auth_failed("kimlik çözülemedi");
                 };
                 if identity.verify().is_err() {
-                    return close(ErrorCode::Unauthorized, "kimlik sertifikası geçersiz");
+                    return self.auth_failed("kimlik sertifikası geçersiz");
                 }
                 let mut nonce = [0u8; 32];
                 getrandom::fill(&mut nonce).expect("işletim sisteminin rastgele sayı üreteci");
@@ -371,7 +536,7 @@ impl Conn {
             }
             (State::AwaitAuth { identity, nonce }, ClientMsg::Auth { sig }) => {
                 if !auth::verify(&identity.sign_pub, &self.server.fingerprint, nonce, &sig.0) {
-                    return close(ErrorCode::Unauthorized, "imza doğrulanamadı");
+                    return self.auth_failed("imza doğrulanamadı");
                 }
                 let identity = identity.clone();
                 let peer_id = identity.peer_id().to_string();
@@ -457,10 +622,16 @@ impl Conn {
                     Ok(Err(RegisterError::AlreadyRegistered)) => {
                         reply(error(ErrorCode::AlreadyRegistered, "hesap zaten var"))
                     }
-                    Ok(Err(RegisterError::InvalidInvite)) => reply(error(
-                        ErrorCode::InvalidInvite,
-                        "davet kodu geçersiz, kullanılmış ya da süresi dolmuş",
-                    )),
+                    Ok(Err(RegisterError::InvalidInvite)) => {
+                        tracing::warn!(ip = %self.ip, "hop-auth-fail: geçersiz davet kodu");
+                        if !self.note_failure() {
+                            return close(ErrorCode::RateLimited, "çok fazla hatalı deneme");
+                        }
+                        reply(error(
+                            ErrorCode::InvalidInvite,
+                            "davet kodu geçersiz, kullanılmış ya da süresi dolmuş",
+                        ))
+                    }
                     Ok(Err(RegisterError::NicknameTaken)) => {
                         reply(error(ErrorCode::NicknameTaken, "bu nickname alınmış"))
                     }
@@ -486,7 +657,7 @@ impl Conn {
                 | ClientMsg::TurnCredentials,
             ) => reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı")),
             (State::Authenticated { peer_id, .. }, ClientMsg::FriendRequest { to, proof }) => {
-                if !self.request_limiter.allow() {
+                if !Server::limit(&self.server.requests, peer_id) {
                     return close(ErrorCode::RateLimited, "çok fazla arkadaşlık isteği");
                 }
                 if proof.as_ref().is_some_and(|p| p.0.len() > MAX_PAIR_PROOF) {
@@ -615,8 +786,8 @@ impl Conn {
                     Err(e) => internal(e),
                 }
             }
-            (State::Authenticated { .. }, ClientMsg::Lookup { nickname }) => {
-                if !self.lookup_limiter.allow() {
+            (State::Authenticated { peer_id, .. }, ClientMsg::Lookup { nickname }) => {
+                if !Server::limit(&self.server.lookups, peer_id) {
                     return close(ErrorCode::RateLimited, "çok fazla arama");
                 }
                 let nickname = match nickname::normalize(&nickname) {

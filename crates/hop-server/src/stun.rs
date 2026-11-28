@@ -18,23 +18,51 @@ use tokio::net::UdpSocket;
 /// Kaynak IP başına saniyede cevap ve patlama payı.
 const RATE_PER_SEC: f64 = 5.0;
 const BURST: f64 = 10.0;
-/// Takip edilen en fazla IP (aşılırsa tablo sıfırlanır; bellek sınırı).
+/// Takip edilen en fazla IP (bellek sınırı). Dolunca yalnızca dolu (boşta) kovalar
+/// atılır; yine de yer yoksa yeni IP'ye cevap verilmez — tabloyu sıfırlamak sahte kaynak
+/// adresli selde IP başına sınırı etkisiz bırakırdı.
 const MAX_TRACKED: usize = 10_000;
+/// Tüm IP'ler için toplam saniyede cevap (yansıtma/yükseltme saldırısına karşı tavan).
+const GLOBAL_PER_SEC: f64 = 2_000.0;
 
 struct Bucket {
     tokens: f64,
     last: Instant,
 }
 
-#[derive(Default)]
 pub struct RateLimit {
     buckets: HashMap<IpAddr, Bucket>,
+    global: Bucket,
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            global: Bucket {
+                tokens: GLOBAL_PER_SEC,
+                last: Instant::now(),
+            },
+        }
+    }
 }
 
 impl RateLimit {
     pub fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let g = &mut self.global;
+        g.tokens = (g.tokens + now.duration_since(g.last).as_secs_f64() * GLOBAL_PER_SEC)
+            .min(GLOBAL_PER_SEC);
+        g.last = now;
+        if g.tokens < 1.0 {
+            return false;
+        }
         if self.buckets.len() >= MAX_TRACKED && !self.buckets.contains_key(&ip) {
-            self.buckets.clear();
+            self.buckets.retain(|_, b| {
+                b.tokens + now.duration_since(b.last).as_secs_f64() * RATE_PER_SEC < BURST
+            });
+            if self.buckets.len() >= MAX_TRACKED {
+                return false;
+            }
         }
         let b = self.buckets.entry(ip).or_insert(Bucket {
             tokens: BURST,
@@ -44,6 +72,7 @@ impl RateLimit {
         b.last = now;
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
+            self.global.tokens -= 1.0;
             true
         } else {
             false
@@ -58,8 +87,8 @@ pub fn respond(packet: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
         return None;
     }
     let mut resp = Message::new(Class::Success, method::BINDING, req.txid);
-    resp.add_xor_address(attr::XOR_MAPPED_ADDRESS, from)
-        .add(attr::SOFTWARE, &b"hop-server"[..]);
+    // SOFTWARE alanı yok: cevap küçük kalsın (yükseltme oranı) ve sürüm sızmasın.
+    resp.add_xor_address(attr::XOR_MAPPED_ADDRESS, from);
     Some(resp.encode(None, true))
 }
 
@@ -118,5 +147,29 @@ mod tests {
         assert!(l.allow(b, t), "başka IP etkilenmez");
         assert!(!l.allow(a, t));
         assert!(l.allow(a, t + Duration::from_millis(250)), "zamanla dolar");
+    }
+
+    /// Sahte kaynak adresli sel tabloyu sıfırlayamaz: sınırı aşmış IP sınırlı kalır,
+    /// tablo doluyken yeni IP'lere cevap verilmez; genel tavan da işler.
+    #[test]
+    fn flood_does_not_reset_limits() {
+        let mut l = RateLimit::default();
+        let now = Instant::now();
+        let victim: IpAddr = "203.0.113.7".parse().unwrap();
+        while l.allow(victim, now) {}
+        assert!(!l.allow(victim, now));
+        // Tabloyu yeni (sahte) adreslerle doldur — genel tavan ilk 2000'de devreye girer.
+        let mut answered = 0;
+        for i in 0..(MAX_TRACKED as u32 + 50) {
+            let ip = IpAddr::from([10, (i >> 16) as u8, (i >> 8) as u8, i as u8]);
+            if l.allow(ip, now) {
+                answered += 1;
+            }
+        }
+        assert!(answered <= GLOBAL_PER_SEC as usize, "{answered}");
+        assert!(!l.allow(victim, now), "kurbanın sınırı sıfırlanmadı");
+        // Zaman geçince genel tavan yeniden dolar, kurban da yeniden cevap alır.
+        let later = now + std::time::Duration::from_secs(3);
+        assert!(l.allow(victim, later));
     }
 }
