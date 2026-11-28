@@ -5,7 +5,7 @@ Plan ve kararlar: [FAZ6-PLAN.md](FAZ6-PLAN.md). Bu belge yapıyı ve derlemeyi a
 ## Katmanlar
 
 ```text
-Kotlin arayüz (android/app, 6.2'de)
+Kotlin arayüz (android/app: Compose, AppVm, Hop)
    │  suspend fun call(komut, JSON) → JSON      EventListener.onEvent(UiEvent JSON)
    ▼
 hop-ffi (UniFFI, libhop_ffi.so)   ── SecretStore (Kotlin: Android Keystore, K22)
@@ -57,3 +57,33 @@ bağlamaları (`hopcore/build/generated/uniffi`) ve Android `.so`'ları
 ~/Library/Android/sdk/emulator/emulator -avd hop35 -no-window -no-audio &
 JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew :hopcore:connectedDebugAndroidTest
 ```
+
+## Uygulama (`android/app`)
+
+```bash
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew :app:assembleDebug   # app/build/outputs/apk/debug
+```
+
+- `Hop`: tek `HopCore` (uygulama ömrü), `KeystoreSecrets` kaydı, olay akışı (`SharedFlow`).
+- `AppVm`: ekran (yükleniyor / kurulum / ana), listeler; olaylar (`online`, `presence`,
+  `friend_*`) gelince tazeler. `Model.kt`: çekirdeğin JSON biçimlerinin Kotlin tipleri.
+- Ekranlar: `ui/SetupScreen.kt` (kimlik → sunucu → hesap), `ui/MainScreen.kt` (Sohbetler,
+  Arkadaş ekle, Ayarlar).
+
+### Arayüz akış testi (cihazda, gerçek sunucuya karşı)
+
+Bilgisayarda yerel test sunucusu açılır; test kurulum ekranını sürer, hesap açar, aynı süreçte
+çekirdekle açılan ikinci hesabı bulup istek gönderir, kabul edilince kişinin çevrimiçi
+göründüğünü denetler. Argüman verilmezse test atlanır (CI'da çalışmaz).
+
+```bash
+target/debug/hop-server init --dir /tmp/hs && target/debug/hop-server run --dir /tmp/hs --listen 127.0.0.1:47443 --open-registration &
+PIN="sha256:$(openssl x509 -in /tmp/hs/cert.pem -outform der | shasum -a 256 | cut -d' ' -f1)"
+# Emülatör: 10.0.2.2 bilgisayarın kendisi. Telefon: adb reverse tcp:47443 tcp:47443 ve 127.0.0.1.
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.hopServer=10.0.2.2:47443 \
+  -Pandroid.testInstrumentationRunnerArguments.hopPin=$PIN
+```
+
+Telefon kilitliyken etkinlik öne gelmez: kilit açık olmalı (`adb shell svc power stayon usb`
+test süresince ekranı açık tutar; sonra `svc power stayon false`).

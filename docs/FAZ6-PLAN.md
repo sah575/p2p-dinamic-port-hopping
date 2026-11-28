@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: sürüyor (6.1 tamam), 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: sürüyor (6.1, 6.2 tamam), 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -54,6 +54,27 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
   Kotlin JVM testi gerçek yerel sunucuyla iki hesabı uçtan uca mesajlaştırıyor; cihaz testi
   emülatörde (Android 15, arm64) geçti. CI'a `android` işi eklendi.
 - Gerçek telefon denemesi 6.2'de (uygulama iskeletiyle birlikte).
+
+## 3.2 6.2 Uygulama iskeleti (yapıldı, 2026-11-28, #68)
+
+- `android/app` (Compose, Material 3; `applicationId` `hop.p2p`, `minSdk 26`, `targetSdk 35`,
+  `compileSdk 37`): ilk açılış (kimlik → sunucu → hesap; masaüstüyle aynı adımlar), alt sekmeler
+  **Sohbetler** (kişiler, çevrimiçi noktası), **Arkadaş ekle** (kullanıcı adıyla bul, güvenlik
+  numarası, istek gönder, gelen/giden istekler), **Ayarlar** (taşıma, port aralığı, mesaj ömrü,
+  bildirim ayarları, hakkında). Sohbet ekranı 6.3'te.
+- **Kimlik deposu (K22):** `KeystoreSecrets` — AES-256-GCM, anahtar Android Keystore'da dışa
+  verilemez; dosya adı hesap adının SHA-256'sı, hesap adı ek doğrulanmış veri. Yedekleme kapalı
+  (`allowBackup=false`, veri aktarım kuralları): kimlik buluta/başka cihaza gitmez.
+- `Hop` (çekirdek bağlantısı, uygulama ömrü) + `AppVm` (durum, olaylarla tazeleme); JSON
+  `kotlinx.serialization` ile tiplere çözülür.
+- Testler: model birim testleri (CI); cihaz testleri — Keystore deposu (yaz/oku/sil, dosyada düz
+  metin yok, başka hesabın dosyası yerine konamaz) ve **arayüz akışı**: gerçek sinyal sunucusuna
+  karşı kurulum → hesap → kullanıcı adıyla bulma → istek → karşı kabul eder → kişi çevrimiçi.
+- **Gerçek cihaz (2026-11-28):** Samsung Galaxy A71, Android 13 — çekirdek + Keystore + arayüz
+  akışı testleri geçti (Mac'teki yerel test sunucusuna `adb reverse` ile; gerçek sunucuya ve
+  kullanıcının hesabına dokunulmadı). Emülatörde (Android 15) de geçti.
+- Ertelenen: hesap silme ve kişi ayrıntısı ekranı (6.3), bildirimler (6.4), gerçek sunucuda
+  telefon hesabı (davet kodu gerekir; 6.3'te Mac ↔ telefon mesajlaşmasıyla birlikte).
 
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 
