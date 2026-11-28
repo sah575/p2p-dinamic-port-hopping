@@ -326,6 +326,8 @@ impl Node {
             out: ev_tx,
             int: int_tx,
             sessions: HashMap::new(),
+            gens: HashMap::new(),
+            session_gen: 0,
             want_interval: HashMap::new(),
             dialing: HashMap::new(),
             accepting: HashSet::new(),
@@ -707,6 +709,8 @@ enum Internal {
     },
     Session {
         peer: String,
+        /// Oturum kuşağı: yerini yenisine bırakmış eski oturumun olayları ayırt edilir.
+        gen: u64,
         event: SessionEvent,
     },
     DeliverLater(String),
@@ -757,6 +761,9 @@ struct Core {
     int: mpsc::UnboundedSender<Internal>,
     /// Açık oturumlar: peer_id → (tutamaç, kip).
     sessions: HashMap<String, (SessionCtl, ChatMode)>,
+    /// Kişinin şu anki oturumunun kuşağı (bkz. `Internal::Session::gen`).
+    gens: HashMap<String, u64>,
+    session_gen: u64,
     /// Kullanıcının istediği, henüz uygulanmamış aralık (oturum başına). Öneri reddedilirse
     /// (ör. iki taraf aynı anda değiştirdi) yeniden denenir.
     want_interval: HashMap<String, (u32, u8)>,
@@ -1229,9 +1236,19 @@ impl Core {
             self.rv.reject(inc, "gelen bağlantı kabul edilmiyor").await;
             return;
         }
-        if self.sessions.contains_key(&peer) || self.accepting.contains(&peer) {
+        if self.accepting.contains(&peer) {
             self.rv.reject(inc, "meşgul").await;
             return;
+        }
+        // Zaten oturumumuz varken karşıdan yeni el sıkışma: karşı taraf eski oturumu
+        // kaybetmiş (uyku, ağ değişimi, kapanış paketi yolda kaybolmuş). Bir taraf yalnızca
+        // oturumu yokken bağlanır; bu yüzden bizdeki eski oturum bayattır: kapatılır ve
+        // yenisi kabul edilir. (Önceden "meşgul" denip karşı taraf bayat oturum zaman
+        // aşımına uğrayana kadar bekletiliyordu.)
+        if let Some((old, _)) = self.sessions.remove(&peer) {
+            tracing::info!(%peer, "karşı taraf yeniden bağlanıyor; eski oturum bırakılıyor");
+            self.gens.remove(&peer);
+            tokio::spawn(async move { old.close().await });
         }
         let mut waiters = Vec::new();
         let mut mode = ChatMode::Chat;
@@ -1333,7 +1350,20 @@ impl Core {
                 }
                 self.established(peer, result, mode, waiters, true);
             }
-            Internal::Session { peer, event } => {
+            Internal::Session { peer, gen, event } => {
+                // Yerini yenisine bırakmış (karşı taraf yeniden bağlandı) eski oturum: gelen
+                // mesajları kaydedilir ama durum olayları yeni oturumu etkilemez.
+                if self.gens.get(&peer) != Some(&gen) {
+                    if matches!(
+                        event,
+                        SessionEvent::Message { .. } | SessionEvent::Delivered { .. }
+                    ) {
+                        self.record(&peer, &event);
+                        let name = self.name_of(&peer);
+                        self.emit(NodeEvent::Session { peer, name, event });
+                    }
+                    return;
+                }
                 self.record(&peer, &event);
                 // Bir oturumda aralık değişti (bizim ya da karşının önerisi): son değiştiren
                 // kazanır, yeni oturumlar da bu değerle kurulur.
@@ -1474,6 +1504,9 @@ impl Core {
         match started {
             Ok((ctl, mut events)) => {
                 self.reconnect.remove(&peer);
+                self.session_gen += 1;
+                let gen = self.session_gen;
+                self.gens.insert(peer.clone(), gen);
                 self.sessions.insert(peer.clone(), (ctl.clone(), mode));
                 self.emit(NodeEvent::SessionUp {
                     peer: peer.clone(),
@@ -1487,6 +1520,7 @@ impl Core {
                         if tx
                             .send(Internal::Session {
                                 peer: p.clone(),
+                                gen,
                                 event,
                             })
                             .is_err()

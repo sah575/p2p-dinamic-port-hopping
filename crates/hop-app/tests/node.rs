@@ -1078,3 +1078,102 @@ async fn voice_message_auto_received_and_expires() {
     nb.shutdown().await;
     assert!(!a.join("voice").exists() && !b.join("voice").exists());
 }
+
+/// Ölçüm (elle: `cargo test --release -p hop-app --test node throughput -- --ignored --nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn throughput() {
+    use hop_core::app::FileKind;
+    let (addr, pin) = start_server().await;
+    let a = user("thr", "pelin", &addr, pin).await;
+    let b = user("thr", "rana", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let inbox = b.join("gelen");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let (na, mut ea) = Node::start(a.clone(), opts()).await.unwrap();
+    let (_nb, mut eb) = Node::start(
+        b.clone(),
+        NodeOpts {
+            accept_files_dir: Some(inbox),
+            ..opts()
+        },
+    )
+    .await
+    .unwrap();
+    wait(&mut ea, "B", |e| {
+        matches!(e, NodeEvent::Presence { online: true, .. }).then_some(())
+    })
+    .await;
+    let mb: usize = std::env::var("HOP_THR_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let src = a.join("big.bin");
+    std::fs::write(&src, vec![7u8; mb * 1024 * 1024]).unwrap();
+    na.connect(&pb, ChatMode::Chat).await.unwrap();
+    let t0 = std::time::Instant::now();
+    na.send_file(&pb, src, FileKind::File).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(600), async {
+        loop {
+            if let Some(NodeEvent::Session {
+                event: SessionEvent::FileDone { .. },
+                peer,
+                ..
+            }) = eb.recv().await
+            {
+                if peer == pa {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let s = t0.elapsed().as_secs_f64();
+    println!("THROUGHPUT {mb} MB in {s:.2}s = {:.1} MB/s", mb as f64 / s);
+}
+
+/// Karşı taraf eski oturumu kaybetmiş (çökme, uyku; CLOSE yolda kaybolmuş) ve yeniden
+/// bağlanıyor: bayat oturum yüzünden "meşgul" denmemeli, yeni oturum hemen kurulmalı.
+/// (`wake_reconnects_chat` ara sıra bu yüzden 20 sn'de kurulamıyordu.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_session_is_replaced_by_new_handshake() {
+    let (addr, pin) = start_server().await;
+    let a = user("stale", "sena", &addr, pin).await;
+    let b = user("stale", "tuna", &addr, pin).await;
+    befriend(&a, &b).await;
+    let (pa, pb) = (peer_of(&a), peer_of(&b));
+    let (na1, _ea1) = Node::start(a.clone(), opts()).await.unwrap();
+    let (nb, mut eb) = Node::start(b.clone(), opts()).await.unwrap();
+    na1.connect(&pb, ChatMode::Chat).await.unwrap();
+    wait(&mut eb, "ilk oturum", |e| {
+        matches!(e, NodeEvent::SessionUp { .. }).then_some(())
+    })
+    .await;
+    // A çöktü: oturum karşıya haber verilmeden gitti (B'de bayat kaldı); A yeniden başlar.
+    na1.session(&pb).await.unwrap().abandon().await;
+    let (na2, _ea2) = Node::start(a.clone(), opts()).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let ctl = tokio::time::timeout(Duration::from_secs(8), na2.connect(&pb, ChatMode::Chat))
+        .await
+        .expect("bayat oturum yüzünden bekletildi")
+        .expect("bağlanamadı");
+    assert!(t0.elapsed() < Duration::from_secs(8));
+    ctl.send("yeniden").await.unwrap();
+    assert_eq!(
+        wait(&mut eb, "yeni oturumdan mesaj", |e| message_from(e, &pa)).await,
+        "yeniden"
+    );
+    // Eski oturumun kapanışı yeni oturumu düşürmez.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(nb.session(&pa).await.is_some());
+    na2.send(&pb, "hâlâ burada").await.unwrap();
+    assert_eq!(
+        wait(&mut eb, "ikinci mesaj", |e| message_from(e, &pa)).await,
+        "hâlâ burada"
+    );
+    na1.shutdown().await;
+    na2.shutdown().await;
+    nb.shutdown().await;
+}

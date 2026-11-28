@@ -84,6 +84,9 @@ pub enum SessionCmd {
     RejectFile(FileId),
     CancelFile(FileId),
     Close,
+    /// Test: CLOSE göndermeden bırak (çökme / kaybolan kapanış paketi benzetimi).
+    #[doc(hidden)]
+    Abandon,
 }
 
 /// Oturumdan bildirimler.
@@ -263,6 +266,12 @@ impl SessionCtl {
             .await
             .map_err(|_| anyhow::anyhow!("oturum kapandı"))?;
         rx.await.map_err(|_| anyhow::anyhow!("oturum kapandı"))?
+    }
+
+    /// Test: oturumu karşıya haber vermeden bırakır (çökme benzetimi).
+    #[doc(hidden)]
+    pub async fn abandon(&self) {
+        let _ = self.cmds.send(SessionCmd::Abandon).await;
     }
 
     pub async fn reject_file(&self, fid: FileId) {
@@ -459,6 +468,11 @@ async fn run(
                 }
                 Some(SessionCmd::Close) => {
                     h.commands.send(Command::Close).await.ok();
+                }
+                Some(SessionCmd::Abandon) => {
+                    h.task.abort();
+                    emit(SessionEvent::Closed(CloseReason::Local));
+                    return;
                 }
                 Some(SessionCmd::NetworkChanged) => {
                     h.commands.send(Command::NetworkChanged).await.ok();

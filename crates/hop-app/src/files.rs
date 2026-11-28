@@ -4,7 +4,7 @@
 //! Akış: gönderen `FILE_OFFER` (ad, boyut, SHA-256) → alıcı kabul ederse `FILE_ACCEPT` →
 //! gönderen `FILE_CHUNK`'ları sırayla yollar, alıcı her parçada `FILE_PROGRESS` ile
 //! aldığını bildirir (son parçanınki özet doğrulandıktan sonra; akış denetimi: gönderen en çok [`WINDOW`] bayt önde gider; böylece
-//! sohbet mesajları büyük bir dosyanın arkasında uzun beklemez) → `FILE_DONE` → alıcı
+//! sohbet mesajları büyük bir dosyanın arkasında uzun beklemez; 1 MB ≈ 85 ms RTT ile 12 MB/sn) → `FILE_DONE` → alıcı
 //! SHA-256'yı doğrular, `.part` dosyasını asıl adına taşır.
 //!
 //! Sınırlar: doğrudan yolda [`MAX_DIRECT`], relay yolunda [`MAX_RELAY`] (VDS bant
@@ -33,7 +33,7 @@ pub const MAX_RELAY: u64 = 50 * 1024 * 1024;
 /// Parça boyu.
 pub const CHUNK: usize = 32 * 1024;
 /// Gönderenin alıcının onayladığından en fazla bu kadar önde gitmesi.
-pub const WINDOW: u64 = 8 * CHUNK as u64;
+pub const WINDOW: u64 = 32 * CHUNK as u64;
 /// Aynı anda en çok bu kadar aktarım (her yönde).
 pub const MAX_ACTIVE: usize = 4;
 
@@ -698,7 +698,7 @@ mod tests {
     fn transfer_end_to_end_with_window_and_integrity() {
         let d = tmp("e2e");
         let src = d.join("kaynak.bin");
-        let data: Vec<u8> = (0..(CHUNK * 20 + 123))
+        let data: Vec<u8> = (0..(CHUNK * 40 + 123))
             .map(|i| (i * 31 % 251) as u8)
             .collect();
         fs::write(&src, &data).unwrap();

@@ -19,14 +19,26 @@ use crate::packet::MAX_PLAINTEXT_LEN;
 pub const FRAGMENT_SIZE: usize = MAX_PLAINTEXT_LEN - MSG_OVERHEAD - ACK_LEN;
 /// Tek bir mesajın en fazla boyutu.
 pub const MAX_MESSAGE_LEN: usize = 256 * 1024;
-/// Gönderilmiş ama onaylanmamış en fazla parça sayısı (gönderme penceresi).
-pub const SEND_WINDOW: usize = 256;
+/// Gönderilmiş ama onaylanmamış en fazla parça sayısı (tıkanıklık penceresinin üst sınırı).
+pub const SEND_WINDOW: usize = 1024;
+/// Tıkanıklık penceresi (Reno benzeri; parça cinsinden): yavaş başlangıçla büyür, kayıpta
+/// yarıya, zaman aşımında en küçüğe iner. Ağdaki diğer trafiği (ve kendi el sıkışmalarımızı)
+/// tek seferde 1024 parçalık patlamayla boğmamak için.
+pub const INITIAL_CWND: f64 = 32.0;
+pub const MIN_CWND: f64 = 4.0;
+/// Kontrol kanalı (`session::CHANNEL_CONTROL`); pencereden muaf.
+const CONTROL_CHANNEL: u8 = 0;
 /// Gönderilmeyi bekleyen + onay bekleyen verinin üst sınırı.
 pub const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// Alıcının `cumulative`'den ileride tamponlayacağı en fazla seq.
-pub const RECV_WINDOW: u64 = 1024;
+pub const RECV_WINDOW: u64 = 2048;
 
 pub const MIN_RTO_MS: u64 = 200;
+/// Hızlı yeniden gönderim (RFC 9002 §6.1.1 paket eşiği): kendisinden en az bu kadar
+/// sonraki bir parça onaylanmış ve kendisinden önce gönderilmiş parça kayıp sayılır, RTO
+/// beklenmeden hemen yeniden gönderilir. (Gerçek Wi-Fi'de patlama kayıpları her seferinde
+/// ≥ 200 ms bekletiyordu; dosya aktarımı ≈ 1,2 MB/sn'de kalıyordu.)
+pub const PACKET_THRESHOLD: u64 = 3;
 pub const MAX_RTO_MS: u64 = 5_000;
 pub const INITIAL_RTO_MS: u64 = 1_000;
 
@@ -119,6 +131,8 @@ struct Outgoing {
     transmissions: u32,
     /// Zaman aşımı sayısı (üstel geri çekilme).
     backoff: u32,
+    /// ACK'lere göre kayıp sayıldı; bir sonraki gönderimde hemen yeniden gönderilir.
+    lost: bool,
 }
 
 impl Outgoing {
@@ -148,6 +162,10 @@ pub struct ArqSender {
     queued_bytes: usize,
     rtt: RttEstimator,
     stats: SendStats,
+    cwnd: f64,
+    ssthresh: f64,
+    /// Bu seq'ten önceki kayıplar aynı kayıp olayı sayılır (pencere bir kez küçülür).
+    recovery_seq: u64,
 }
 
 impl Default for ArqSender {
@@ -164,7 +182,27 @@ impl ArqSender {
             queued_bytes: 0,
             rtt: RttEstimator::default(),
             stats: SendStats::default(),
+            cwnd: INITIAL_CWND,
+            ssthresh: SEND_WINDOW as f64,
+            recovery_seq: 0,
         }
+    }
+
+    /// Şu anki tıkanıklık penceresi (parça).
+    pub fn cwnd(&self) -> usize {
+        self.cwnd as usize
+    }
+
+    /// Kayıp olayı: pencere yarıya (zaman aşımında en küçüğe). Aynı penceredeki diğer
+    /// kayıplar ikinci kez küçültmez.
+    fn on_loss(&mut self, seq: u64, timeout: bool) {
+        // Zaman aşımı her zaman küçültür (TCP gibi); hızlı yeniden gönderim olay başına bir kez.
+        if !timeout && seq < self.recovery_seq {
+            return;
+        }
+        self.ssthresh = (self.cwnd / 2.0).max(MIN_CWND);
+        self.cwnd = if timeout { MIN_CWND } else { self.ssthresh };
+        self.recovery_seq = self.next_seq;
     }
 
     /// Mesajı parçalayıp kuyruğa ekler; ilk parçanın seq'ini döndürür.
@@ -193,6 +231,7 @@ impl ArqSender {
                     last_sent: None,
                     transmissions: 0,
                     backoff: 0,
+                    lost: false,
                 },
             );
             self.next_seq += 1;
@@ -210,8 +249,12 @@ impl ArqSender {
             .values()
             .filter(|o| o.last_sent.is_some())
             .count();
-        let mut new_allowed = SEND_WINDOW.saturating_sub(in_flight);
+        let window = (self.cwnd as usize).clamp(MIN_CWND as usize, SEND_WINDOW);
+        let mut new_allowed = window.saturating_sub(in_flight);
+        // Zaman aşımında da en çok bir pencere kadar yeniden gönderilir (hepsi birden değil).
+        let mut retx_allowed = window;
         let mut frames = Vec::new();
+        let mut timed_out: Option<u64> = None;
 
         for (&seq, o) in self.outgoing.iter_mut() {
             let size = MSG_OVERHEAD + o.data.len();
@@ -219,6 +262,18 @@ impl ArqSender {
                 break;
             }
             let due = match o.deadline(rto) {
+                // Kontrol kanalı (0: acil durum, adaylar, config) tıkanıklık penceresine
+                // takılmaz: küçük ve yolun kurtulması için gerekli (yoksa pencere kayıp
+                // sohbet verisiyle dolunca kurtarma mesajları da bekler).
+                None if o.channel == CONTROL_CHANNEL => {
+                    if o.transmissions == 0 {
+                        self.stats.sent += 1;
+                    } else if o.lost {
+                        self.stats.retransmitted += 1;
+                    }
+                    o.lost = false;
+                    true
+                }
                 None => {
                     if new_allowed == 0 {
                         continue;
@@ -226,12 +281,23 @@ impl ArqSender {
                     new_allowed -= 1;
                     if o.transmissions == 0 {
                         self.stats.sent += 1;
+                    } else if o.lost {
+                        // Hızlı yeniden gönderim (yol değişimiyle yeniden gönderilen sayılmaz).
+                        self.stats.retransmitted += 1;
                     }
+                    o.lost = false;
                     true
                 }
                 Some(deadline) if now_ms >= deadline => {
+                    if o.channel != CONTROL_CHANNEL {
+                        if retx_allowed == 0 {
+                            continue;
+                        }
+                        retx_allowed -= 1;
+                    }
                     o.backoff += 1;
                     self.stats.retransmitted += 1;
+                    timed_out.get_or_insert(seq);
                     true
                 }
                 Some(_) => false,
@@ -242,6 +308,9 @@ impl ArqSender {
                 budget -= size;
                 frames.push(o.frame(seq));
             }
+        }
+        if let Some(seq) = timed_out {
+            self.on_loss(seq, true);
         }
         frames
     }
@@ -267,6 +336,8 @@ impl ArqSender {
             }
         }
 
+        // Bu ACK'le onaylanan en büyük parçanın gönderildiği an (kayıp tespiti için).
+        let largest_sent = self.outgoing.get(&largest).and_then(|o| o.last_sent);
         let mut acked: Vec<u64> = self.outgoing.range(..cumulative).map(|(s, _)| *s).collect();
         if self.outgoing.contains_key(&largest) {
             acked.push(largest);
@@ -286,12 +357,34 @@ impl ArqSender {
                 self.queued_bytes -= o.data.len();
                 self.stats.acked += 1;
                 progress = true;
+                // Yavaş başlangıç / tıkanıklıktan kaçınma.
+                self.cwnd += if self.cwnd < self.ssthresh {
+                    1.0
+                } else {
+                    1.0 / self.cwnd
+                };
+                self.cwnd = self.cwnd.min(SEND_WINDOW as f64);
             }
         }
         // Yeni onay geldi (yol çalışıyor): bekleyenlerin geri çekilmesini sıfırla.
         if progress {
             for o in self.outgoing.values_mut() {
                 o.backoff = 0;
+            }
+        }
+        // Paket eşiği: `largest`'tan en az PACKET_THRESHOLD önce olup ondan önce (ya da
+        // aynı anda) gönderilmiş, hâlâ onaylanmamış parçalar kayıp → hemen yeniden gönder.
+        if let (Some(ls), Some(limit)) = (largest_sent, largest.checked_sub(PACKET_THRESHOLD - 1)) {
+            let mut first_lost = None;
+            for (&seq, o) in self.outgoing.range_mut(..limit) {
+                if o.last_sent.is_some_and(|t| t <= ls) {
+                    o.last_sent = None;
+                    o.lost = true;
+                    first_lost.get_or_insert(seq);
+                }
+            }
+            if let Some(seq) = first_lost {
+                self.on_loss(seq, false);
             }
         }
     }
@@ -652,6 +745,7 @@ mod tests {
     #[test]
     fn old_loss_beyond_bitmap_is_acked() {
         let mut s = ArqSender::new();
+        s.cwnd = SEND_WINDOW as f64; // pencere mekaniği sınanıyor, tıkanıklık değil
         for _ in 0..100 {
             s.send_message(1, b"x").unwrap();
         }
@@ -677,6 +771,93 @@ mod tests {
         }
         assert!(s.is_idle());
         assert_eq!(r.take_delivered().len(), 100);
+    }
+
+    /// Paket eşiği: sonraki parçalar onaylanınca aradaki kayıp parça RTO beklenmeden
+    /// yeniden gönderilir; eşiğin içindekiler (sırası karışmış olabilir) beklenir.
+    #[test]
+    fn fast_retransmit_on_packet_threshold() {
+        let mut s = ArqSender::new();
+        for i in 0..10u8 {
+            s.send_message(1, &[i]).unwrap();
+        }
+        assert_eq!(s.poll_frames(0, usize::MAX).len(), 10);
+        // 2 kayıp; 0,1 ve 3..=9 geldi (largest 9, bitmap: 8..3 + kümülatif 2).
+        let mut bitmap = 0u64;
+        for seq in 3..9u64 {
+            bitmap |= 1 << (9 - 1 - seq);
+        }
+        s.on_ack(2, 9, 0, bitmap, 10);
+        let again = s.poll_frames(10, usize::MAX);
+        let seqs: Vec<u64> = again
+            .iter()
+            .map(|f| match f {
+                Frame::Msg { seq, .. } => *seq,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(seqs, vec![2], "yalnızca kayıp olan, hemen");
+        assert_eq!(s.take_stats().retransmitted, 1);
+        // Aynı ACK tekrar gelirse yeniden gönderilen parça yine kayıp sayılmaz (sonra gönderildi).
+        s.on_ack(2, 9, 0, bitmap, 11);
+        assert!(s.poll_frames(11, usize::MAX).is_empty());
+
+        // Eşik içindeki boşluk (sıra karışması olabilir) beklenir.
+        let mut t = ArqSender::new();
+        for i in 0..4u8 {
+            t.send_message(1, &[i]).unwrap();
+        }
+        t.poll_frames(0, usize::MAX);
+        t.on_ack(0, 2, 0, 0b1, 5); // 2 ve 1 geldi, 0 eksik ama eşik 3
+        assert!(t.poll_frames(5, usize::MAX).is_empty());
+        t.on_ack(0, 3, 0, 0b11, 6); // 3 de geldi: 0, 3'ün 3 gerisinde → kayıp
+        assert_eq!(t.poll_frames(6, usize::MAX).len(), 1);
+    }
+
+    /// Tıkanıklık penceresi: başta INITIAL_CWND parça, onaylarla büyür (yavaş başlangıç),
+    /// hızlı yeniden gönderimde yarıya, zaman aşımında en küçüğe iner; aynı kayıp olayı
+    /// pencereyi bir kez küçültür.
+    #[test]
+    fn congestion_window() {
+        let mut s = ArqSender::new();
+        for _ in 0..2000 {
+            s.send_message(1, b"x").unwrap();
+        }
+        assert_eq!(s.poll_frames(0, usize::MAX).len(), INITIAL_CWND as usize);
+        // 32'nin hepsi onaylanınca pencere 64.
+        s.on_ack(32, 31, 0, 0, 40);
+        assert_eq!(s.cwnd(), 64);
+        assert_eq!(s.poll_frames(40, usize::MAX).len(), 64);
+        // 32..=95 içinde 40 ve 41 kayıp: 95'e kadar gelenler onaylanır → hızlı yeniden
+        // gönderim, pencere bir kez yarıya.
+        let before = s.cwnd;
+        let mut bitmap = 0u64;
+        for seq in 42..95u64 {
+            if 95 - 1 - seq < 64 {
+                bitmap |= 1 << (95 - 1 - seq);
+            }
+        }
+        s.on_ack(40, 95, 0, bitmap, 80);
+        let acked_now = 8.0 + 1.0 + (42..95u64).filter(|q| 95 - 1 - q < 64).count() as f64;
+        assert!(
+            (s.cwnd - (before + acked_now) / 2.0).abs() < 1.0,
+            "{} {}",
+            s.cwnd,
+            before
+        );
+        let half = s.cwnd;
+        let again = s.poll_frames(80, usize::MAX);
+        assert!(again
+            .iter()
+            .any(|f| matches!(f, Frame::Msg { seq: 40, .. })));
+        // Aynı olaydaki ikinci kayıp bildirimi pencereyi yeniden küçültmez.
+        s.on_ack(40, 95, 0, bitmap, 81);
+        assert!(s.cwnd >= half);
+        // Zaman aşımı: pencere en küçüğe.
+        s.poll_frames(80 + MAX_RTO_MS * 2, usize::MAX);
+        assert_eq!(s.cwnd(), MIN_CWND as usize);
+        // Zaman aşımında bile en çok pencere kadar yeniden gönderilir.
+        assert!(s.poll_frames(80 + MAX_RTO_MS * 6, usize::MAX).len() <= MIN_CWND as usize);
     }
 
     #[test]
@@ -724,6 +905,7 @@ mod tests {
     #[test]
     fn send_window_and_budget() {
         let mut s = ArqSender::new();
+        s.cwnd = SEND_WINDOW as f64;
         for _ in 0..(SEND_WINDOW + 10) {
             s.send_message(1, b"x").unwrap();
         }
