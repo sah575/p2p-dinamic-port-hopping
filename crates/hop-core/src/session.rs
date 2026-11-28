@@ -2144,6 +2144,15 @@ mod tests {
         }
     }
 
+    /// Benzetimde bağlanılacak port: adaylardan kullanımda olmayan ilki (OS gibi); hiçbiri
+    /// boş değilse `None` (gerçek sürücüdeki gibi bağlama başarısız).
+    fn free_port(socks: &[(PathId, u16)], candidates: &[u16; 4]) -> Option<u16> {
+        candidates
+            .iter()
+            .copied()
+            .find(|c| !socks.iter().any(|(_, p)| *p == *c))
+    }
+
     /// İki oturumu bellek içi bir "ağ" ile birbirine bağlayan simülasyon.
     struct Net {
         a: Session,
@@ -2180,6 +2189,8 @@ mod tests {
         delay: u64,
         /// (A mı, adım, taşıma)
         transports: Vec<(bool, u64, Transport)>,
+        /// Port çakışması yüzünden ilk aday dışındaki porta (ya da hiç) bağlanılan yollar.
+        bind_fallbacks: usize,
     }
 
     impl Net {
@@ -2217,6 +2228,7 @@ mod tests {
                 b_offset: 0,
                 b_ppm: 0,
                 step_times: Vec::new(),
+                bind_fallbacks: 0,
             };
             n.pump();
             n
@@ -2236,9 +2248,26 @@ mod tests {
                         Output::Bind {
                             path, candidates, ..
                         } => {
-                            socks.push((path, candidates[0]));
+                            // İşletim sistemi gibi: kullanımdaki port bağlanamaz, sıradaki aday
+                            // denenir (gerçek sürücü de böyle; karşı taraf portu paketin kaynak
+                            // adresinden öğrenir). Önceden hep ilk aday alınıyordu: nadiren bir
+                            // önceki adımın açık portuyla çakışıp paket yanlış sokete gidiyordu (#66).
+                            // Aynı yol yeniden bağlanıyorsa eski soketi kapanır.
+                            socks.retain(|(p, _)| *p != path);
                             let s = if is_a { &mut self.a } else { &mut self.b };
-                            s.on_bound(path, candidates[0]);
+                            match free_port(socks, &candidates) {
+                                Some(port) => {
+                                    if port != candidates[0] {
+                                        self.bind_fallbacks += 1;
+                                    }
+                                    socks.push((path, port));
+                                    s.on_bound(path, port);
+                                }
+                                None => {
+                                    self.bind_fallbacks += 1;
+                                    s.on_bind_failed(path);
+                                }
+                            }
                         }
                         Output::CloseSocket { step } => socks.retain(|(p, _)| p.step != step),
                         Output::Transmit { path, to, packet } => {
@@ -3278,7 +3307,14 @@ mod tests {
         assert_eq!(n.a.status(n.now).key_epoch, n.b.status(n.now).key_epoch);
         assert_eq!(n.b_msgs.len(), 18);
         assert_eq!(n.a_msgs.len(), 18);
-        assert!(n.emergencies.is_empty(), "{:?}", n.emergencies);
+        // Yenileme rastgele anahtarla → portlar rastgele; nadiren yeni port hâlâ açık bir
+        // portla çakışır, yedek porta geçilir ve karşı taraf onu öğrenene kadar kısa bir
+        // acil durum olabilir (gerçekte de böyle; #66). Yoksa acil durum olmamalı.
+        assert!(
+            n.emergencies.is_empty() || n.bind_fallbacks > 0,
+            "{:?}",
+            n.emergencies
+        );
         assert!(n.closed.is_empty());
     }
 
@@ -3569,7 +3605,14 @@ mod tests {
                         Output::Bind {
                             path, candidates, ..
                         } => {
-                            socks.push((path, candidates[0]));
+                            socks.retain(|(p, _)| *p != path);
+                            let Some(port) = free_port(socks, &candidates) else {
+                                let s = if is_a { &mut self.a } else { &mut self.b };
+                                s.on_bind_failed(path);
+                                continue;
+                            };
+                            let candidates = [port; 4];
+                            socks.push((path, port));
                             let side_relay = self.side_relay(is_a);
                             if let (Some(server), Slot::Main, true) =
                                 (self.relay, path.slot, side_relay)
