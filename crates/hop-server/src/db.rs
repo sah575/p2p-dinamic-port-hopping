@@ -584,6 +584,55 @@ impl Db {
         )
     }
 
+    /// Push jetonunu kaydeder (`None`: siler). Hesap yoksa bir şey yapmaz.
+    pub fn set_push_token(
+        &self,
+        peer_id: &str,
+        platform: &str,
+        token: Option<&str>,
+        now: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn();
+        match token {
+            Some(t) => {
+                conn.execute(
+                    "INSERT INTO push_tokens (peer_id, platform, token, updated_at) \
+                     SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE peer_id = ?1) \
+                     ON CONFLICT(peer_id) DO UPDATE SET platform = ?2, token = ?3, updated_at = ?4",
+                    params![peer_id, platform, t, now],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM push_tokens WHERE peer_id = ?1",
+                    params![peer_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hesabın push jetonu (platform, jeton).
+    pub fn push_token(&self, peer_id: &str) -> Result<Option<(String, String)>, DbError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT platform, token FROM push_tokens WHERE peer_id = ?1",
+                params![peer_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Geçersiz olduğu anlaşılan jetonu siler (FCM "UNREGISTERED"); yalnızca hâlâ aynıysa.
+    pub fn drop_push_token(&self, peer_id: &str, token: &str) -> Result<(), DbError> {
+        self.conn().execute(
+            "DELETE FROM push_tokens WHERE peer_id = ?1 AND token = ?2",
+            params![peer_id, token],
+        )?;
+        Ok(())
+    }
+
     pub fn are_friends(&self, x: &str, y: &str) -> Result<bool, DbError> {
         let (a, b) = pair(x, y);
         Ok(self

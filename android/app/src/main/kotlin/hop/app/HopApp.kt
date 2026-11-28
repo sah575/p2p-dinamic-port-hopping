@@ -11,6 +11,8 @@ class HopApp : Application() {
         Notifier.channels(this)
         // Önceki oturumdan kalan giden dosya kopyaları (aktarım süreç ömrüyle sınırlı).
         Media.cleanCache(this)
+        // FCM (Faz 6.6): Firebase ayarlıysa başlat, jetonu çekirdeğe bildir.
+        Push.init(this)
         // Ekran önde mi: öndeyken mesaj bildirimi gösterilmez.
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : androidx.lifecycle.DefaultLifecycleObserver {

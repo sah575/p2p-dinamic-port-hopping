@@ -40,6 +40,14 @@ class HopService : Service() {
             // Düğüm zaten çalışıyorsa bir şey yapmaz (kurulum tamamsa başlatır).
             runCatching { hop.run("start") }.onFailure { Log.w(Hop.TAG, "düğüm başlatılamadı: $it") }
         }
+        // FCM ile uyandırıldı ve "arka planda çevrimiçi kal" kapalı: bekleyenler gelsin diye
+        // kısa süre çevrimiçi kal, sonra dur (pil). Açıksa servis zaten sürekli çalışır.
+        if (intent?.getBooleanExtra(EXTRA_WAKE, false) == true && !enabled(this)) {
+            scope.launch {
+                kotlinx.coroutines.delay(WAKE_STAY_MS)
+                if (!enabled(this@HopService)) stopSelf()
+            }
+        }
         // Sistem süreci öldürürse yeniden başlatır (düğüm de yeniden kurulur).
         return START_STICKY
     }
@@ -51,6 +59,9 @@ class HopService : Service() {
 
     companion object {
         private const val EXTRA_NICK = "nick"
+        private const val EXTRA_WAKE = "wake"
+        /** Uyandırmadan sonra (arka plan ayarı kapalıyken) çevrimiçi kalma süresi. */
+        private const val WAKE_STAY_MS = 90_000L
         private const val PREFS = "hop"
         private const val KEY_BACKGROUND = "arka_plan"
 
@@ -69,6 +80,13 @@ class HopService : Service() {
             val i = Intent(ctx, HopService::class.java).putExtra(EXTRA_NICK, nick)
             runCatching { ContextCompat.startForegroundService(ctx, i) }
                 .onFailure { Log.w(Hop.TAG, "servis başlatılamadı: $it") }
+        }
+
+        /** FCM "uyan": ayardan bağımsız başlatılır (kısa süreli). */
+        fun wake(ctx: Context) {
+            val i = Intent(ctx, HopService::class.java).putExtra(EXTRA_WAKE, true)
+            runCatching { ContextCompat.startForegroundService(ctx, i) }
+                .onFailure { Log.w(Hop.TAG, "uyandırmada servis başlatılamadı: $it") }
         }
 
         fun stop(ctx: Context) {

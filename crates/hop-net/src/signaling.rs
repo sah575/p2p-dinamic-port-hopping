@@ -312,6 +312,33 @@ impl SignalClient {
     /// bekletilir). Hesap zaten yoksa da başarılı. Sunucu ardından bağlantıyı kapatır;
     /// istemci yeniden bağlanırsa hesapsız (`registered = false`) girer, bu yüzden çağıran
     /// genellikle hemen [`Self::shutdown`] etmeli.
+    /// Push jetonunu sunucuya bildirir (Faz 6.6; `None`: siler).
+    pub async fn set_push_token(
+        &self,
+        platform: &str,
+        token: Option<String>,
+    ) -> Result<(), SignalError> {
+        match self
+            .request(ClientMsg::SetPushToken {
+                platform: platform.into(),
+                token,
+            })
+            .await?
+        {
+            ServerMsg::Ok => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Çevrimdışı arkadaşı uyandır (Faz 6.6). Dönüş: sunucunun durumu (`sent`, `online`,
+    /// `no_token`, `unavailable`, `rate_limited`).
+    pub async fn wake(&self, to: &str) -> Result<String, SignalError> {
+        match self.request(ClientMsg::Wake { to: to.into() }).await? {
+            ServerMsg::Woken { status } => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub async fn delete_account(&self) -> Result<(), SignalError> {
         match self.request(ClientMsg::DeleteAccount).await? {
             ServerMsg::AccountDeleted => Ok(()),

@@ -1,9 +1,21 @@
+import java.util.Properties
+
 // hop Android uygulaması (Faz 6.2): Kotlin + Jetpack Compose arayüz, çekirdek `hopcore`.
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+// FCM (Faz 6.6, K25): Firebase projesinin değerleri depoya girmez; `local.properties`'ten
+// (hop.fcm.appId, hop.fcm.apiKey, hop.fcm.projectId, hop.fcm.senderId) okunur. Yoksa
+// uygulama FCM'siz derlenir (uyandırma kapalı, gerisi aynı).
+val localProps = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+fun fcm(key: String): String =
+    (localProps.getProperty("hop.fcm.$key") ?: providers.gradleProperty("hop.fcm.$key").orNull ?: "")
+        .replace("\"", "")
 
 android {
     namespace = "hop.app"
@@ -15,8 +27,15 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "FCM_APP_ID", "\"${fcm("appId")}\"")
+        buildConfigField("String", "FCM_API_KEY", "\"${fcm("apiKey")}\"")
+        buildConfigField("String", "FCM_PROJECT_ID", "\"${fcm("projectId")}\"")
+        buildConfigField("String", "FCM_SENDER_ID", "\"${fcm("senderId")}\"")
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -47,6 +66,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
+    implementation("com.google.firebase:firebase-messaging")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.4.21")
     androidTestImplementation(bom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")

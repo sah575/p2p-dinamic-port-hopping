@@ -333,6 +333,7 @@ impl Node {
             accepting: HashSet::new(),
             online,
             reconnect: HashMap::new(),
+            woken: HashMap::new(),
             woke_closing: HashSet::new(),
         };
         if watch_network {
@@ -727,6 +728,9 @@ enum Internal {
 /// fazla bekleyeceği süre.
 const YIELD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Aynı çevrimdışı arkadaşı en sık bu aralıkla uyandır (Faz 6.6).
+const WAKE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct Dial {
     task: JoinHandle<()>,
     mode: ChatMode,
@@ -776,6 +780,8 @@ struct Core {
     online: HashSet<String>,
     /// Yeniden kurulacak sohbetler.
     reconnect: HashMap<String, Recon>,
+    /// Son uyandırma isteği (kişi başına; sunucu da sınırlar).
+    woken: HashMap<String, std::time::Instant>,
     /// Uyanınca kapatılan sohbetler (kapanınca yeniden kurulur).
     woke_closing: HashSet<String>,
 }
@@ -1042,6 +1048,10 @@ impl Core {
                 }
                 // Teslim kipindeki oturum zaten açıksa yeni mesaj bir sonraki oturumda gider.
                 let delivering = self.maybe_deliver(&peer);
+                if !delivering && !self.online.contains(&peer) {
+                    // Karşı çevrimdışı: telefonuysa FCM ile uyandırılsın (Faz 6.6).
+                    self.wake(&peer);
+                }
                 let _ = reply.send(Ok(SendOutcome::Queued { delivering }));
             }
             NodeCmd::Session { peer, reply } => {
@@ -1120,6 +1130,29 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Çevrimdışı arkadaşı sunucu üzerinden uyandırır (Faz 6.6): sunucu onun telefonuna
+    /// içeriksiz FCM bildirimi gönderir; telefon bağlanınca kuyruk teslim edilir. Aynı kişi
+    /// en sık [`WAKE_EVERY`]'de bir.
+    fn wake(&mut self, peer: &str) {
+        let now = std::time::Instant::now();
+        if self
+            .woken
+            .get(peer)
+            .is_some_and(|t| now.duration_since(*t) < WAKE_EVERY)
+        {
+            return;
+        }
+        self.woken.insert(peer.to_string(), now);
+        let (sig, p) = (self.sig.clone(), peer.to_string());
+        tokio::spawn(async move {
+            match sig.wake(&p).await {
+                Ok(status) => tracing::debug!(peer = %p, %status, "uyandırma"),
+                // Eski sunucu bu isteği tanımaz: sessizce geç.
+                Err(e) => tracing::debug!(peer = %p, "uyandırılamadı: {e}"),
+            }
+        });
     }
 
     /// NAT'ı yeni ağda yeniden ölçer (Faz 6.4). Açılışta ölçülen plan ağ değişince bayatlar:

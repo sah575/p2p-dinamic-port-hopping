@@ -1319,3 +1319,335 @@ async fn binary_frame_closes_connection() {
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::BadRequest);
     assert!(recv(&mut ws).await.is_none(), "bağlantı kapanmalı");
 }
+
+// ---- FCM ile uyandırma (Faz 6.6) ----
+
+/// Sahte Google: `/token` (JWT'nin RS256 imzası doğrulanır) ve FCM `messages:send`.
+/// Gönderilen bildirimlerin gövdeleri `sent`e yazılır; jeton "olu" ise 404 UNREGISTERED.
+struct FakeGoogle {
+    base: String,
+    sent: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    tokens: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn fake_google(public_key: Vec<u8>) -> FakeGoogle {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tokens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s2, t2) = (sent.clone(), tokens.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (sent, tokens, pk) = (s2.clone(), t2.clone(), public_key.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                // Başlıklar + Content-Length kadar gövde.
+                let (head, body) = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_string();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < i + 4 + len {
+                            let n = sock.read(&mut tmp).await.unwrap();
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        break (head, buf[i + 4..i + 4 + len].to_vec());
+                    }
+                };
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, resp) = if path == "/token" {
+                    let form = String::from_utf8(body).unwrap();
+                    let jwt = form
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("assertion="))
+                        .unwrap();
+                    let parts: Vec<&str> = jwt.split('.').collect();
+                    let sig = data_encoding::BASE64URL_NOPAD
+                        .decode(parts[2].as_bytes())
+                        .unwrap();
+                    let ok = ring::signature::UnparsedPublicKey::new(
+                        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                        &pk,
+                    )
+                    .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
+                    .is_ok();
+                    let claims: serde_json::Value = serde_json::from_slice(
+                        &data_encoding::BASE64URL_NOPAD
+                            .decode(parts[1].as_bytes())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    if ok && claims["scope"] == "https://www.googleapis.com/auth/firebase.messaging"
+                    {
+                        tokens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            r#"{"access_token":"erisim","expires_in":3600}"#.to_string(),
+                        )
+                    } else {
+                        ("401 Unauthorized", "{}".to_string())
+                    }
+                } else if path == "/v1/projects/hop-test/messages:send"
+                    && head.contains("Bearer erisim")
+                {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let dead = v["message"]["token"] == "olu";
+                    sent.lock().unwrap().push(v);
+                    if dead {
+                        ("404 Not Found", r#"{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}"#.to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"name":"projects/hop-test/messages/1"}"#.to_string(),
+                        )
+                    }
+                } else {
+                    ("400 Bad Request", "{}".to_string())
+                };
+                let out = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = sock.write_all(out.as_bytes()).await;
+            });
+        }
+    });
+    FakeGoogle { base, sent, tokens }
+}
+
+async fn push_server() -> (TestServer, FakeGoogle) {
+    let pem = include_str!("data/fcm-test-key.pem");
+    let der = data_encoding::BASE64
+        .decode(
+            pem.lines()
+                .filter(|l| !l.starts_with("-----"))
+                .collect::<String>()
+                .as_bytes(),
+        )
+        .unwrap();
+    let pk = ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap();
+    let google = fake_google(ring::signature::KeyPair::public_key(&pk).as_ref().to_vec()).await;
+    let sa = serde_json::json!({
+        "project_id": "hop-test",
+        "client_email": "hop@hop-test.iam.gserviceaccount.com",
+        "private_key": pem,
+        "token_uri": format!("{}/token", google.base),
+    });
+    let fcm = hop_server::push::Fcm::from_service_account(sa.to_string().as_bytes())
+        .unwrap()
+        .with_base(&google.base);
+    let ts = start(Options {
+        push: Some(Arc::new(fcm)),
+        ..open()
+    })
+    .await;
+    (ts, google)
+}
+
+/// İstek gönderir; araya giren bildirimleri (varlık, arkadaşlık) atlayıp cevabı döner.
+async fn call(ws: &mut ClientStream, msg: ClientMsg) -> Option<ServerMsg> {
+    send(ws, 98, msg).await;
+    loop {
+        match recv(ws).await {
+            Some(
+                ServerMsg::Presence { .. }
+                | ServerMsg::FriendAdded { .. }
+                | ServerMsg::FriendRequestIn { .. },
+            ) => {}
+            other => return other,
+        }
+    }
+}
+
+fn woken(m: Option<ServerMsg>) -> String {
+    match m {
+        Some(ServerMsg::Woken { status }) => status,
+        other => panic!("woken bekleniyordu: {other:?}"),
+    }
+}
+
+async fn wait_sent(g: &FakeGoogle, n: usize) {
+    for _ in 0..100 {
+        if g.sent.lock().unwrap().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("FCM'e {n} bildirim gitmedi");
+}
+
+#[tokio::test]
+async fn wake_offline_friend_via_fcm() {
+    let (ts, google) = push_server().await;
+    let (alice, bob, eve) = (
+        Identity::generate(1),
+        Identity::generate(1),
+        Identity::generate(1),
+    );
+    let mut a = registered(&ts, &alice, None).await;
+    let mut b = registered(&ts, &bob, None).await;
+    let mut e = registered(&ts, &eve, None).await;
+    req(&mut a, friend_request(&bob)).await.unwrap();
+    recv(&mut b).await.unwrap();
+    req(&mut b, friend_request(&alice)).await.unwrap();
+    recv(&mut a).await.unwrap();
+    let bob_id = bob.peer_id().to_string();
+
+    // Bob jetonunu kaydeder; çevrimiçiyken uyandırma gereksiz.
+    let set = |t: Option<&str>| ClientMsg::SetPushToken {
+        platform: "android".into(),
+        token: t.map(Into::into),
+    };
+    assert_eq!(
+        call(&mut b, set(Some("bob-jeton"))).await,
+        Some(ServerMsg::Ok)
+    );
+    assert_eq!(
+        woken(call(&mut a, ClientMsg::Wake { to: bob_id.clone() }).await),
+        "online"
+    );
+    // Bob kapanır (çevrimdışı olduğunu sunucu görsün).
+    drop(b);
+    for _ in 0..50 {
+        if !ts.server.online.is_online(&bob_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        woken(call(&mut a, ClientMsg::Wake { to: bob_id.clone() }).await),
+        "sent"
+    );
+    wait_sent(&google, 1).await;
+    {
+        // İçeriksiz: yalnızca "uyan"; gönderen yazılmaz; yüksek öncelik.
+        let m = &google.sent.lock().unwrap()[0]["message"];
+        assert_eq!(m["token"], "bob-jeton");
+        assert_eq!(m["data"], serde_json::json!({"t": "wake"}));
+        assert_eq!(m["android"]["priority"], "HIGH");
+        assert!(!m.to_string().contains(&alice.peer_id().to_string()));
+    }
+    // Aynı kişiyi hemen tekrar uyandırmak: hız sınırı.
+    assert_eq!(
+        woken(call(&mut a, ClientMsg::Wake { to: bob_id.clone() }).await),
+        "rate_limited"
+    );
+    // Arkadaş olmayan uyandıramaz.
+    assert_eq!(
+        error_code(call(&mut e, ClientMsg::Wake { to: bob_id.clone() }).await),
+        ErrorCode::NotFriends
+    );
+    // Erişim belirteci önbellekte: tek OAuth2 isteği.
+    assert_eq!(google.tokens.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Geçersiz jeton (uygulama kaldırılmış): FCM 404 → UNREGISTERED (sunucu jetonu siler).
+    ts.server
+        .db
+        .set_push_token(&bob_id, "android", Some("olu"), now())
+        .unwrap();
+    let fcm = ts.server.opts.push.clone().unwrap();
+    assert_eq!(
+        fcm.wake("olu").await,
+        Err(hop_server::push::PushError::Unregistered)
+    );
+    ts.server.db.drop_push_token(&bob_id, "olu").unwrap();
+    assert_eq!(ts.server.db.push_token(&bob_id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn push_token_rules() {
+    let ts = start(open()).await;
+    let (alice, bob) = (Identity::generate(1), Identity::generate(1));
+    let mut a = registered(&ts, &alice, None).await;
+    let mut b = registered(&ts, &bob, None).await;
+    req(&mut a, friend_request(&bob)).await.unwrap();
+    recv(&mut b).await.unwrap();
+    req(&mut b, friend_request(&alice)).await.unwrap();
+    // Push kapalı sunucu: "unavailable"; jeton yoksa önce "no_token" değil (sunucu kapalı).
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        woken(
+            call(
+                &mut a,
+                ClientMsg::Wake {
+                    to: bob.peer_id().to_string()
+                }
+            )
+            .await
+        ),
+        "unavailable"
+    );
+    // Hatalı jetonlar reddedilir.
+    let big = "x".repeat(hop_proto::msg::MAX_PUSH_TOKEN + 1);
+    for t in [Some(""), Some(big.as_str())] {
+        assert_eq!(
+            error_code(
+                call(
+                    &mut a,
+                    ClientMsg::SetPushToken {
+                        platform: "android".into(),
+                        token: t.map(Into::into)
+                    }
+                )
+                .await
+            ),
+            ErrorCode::BadRequest
+        );
+    }
+    // Kaydet / sil; hesap silinince jeton da silinir.
+    let me = alice.peer_id().to_string();
+    assert_eq!(
+        call(
+            &mut a,
+            ClientMsg::SetPushToken {
+                platform: "android".into(),
+                token: Some("t1".into())
+            }
+        )
+        .await,
+        Some(ServerMsg::Ok)
+    );
+    assert_eq!(
+        ts.server.db.push_token(&me).unwrap(),
+        Some(("android".into(), "t1".into()))
+    );
+    assert_eq!(
+        call(
+            &mut a,
+            ClientMsg::SetPushToken {
+                platform: "android".into(),
+                token: None
+            }
+        )
+        .await,
+        Some(ServerMsg::Ok)
+    );
+    assert_eq!(ts.server.db.push_token(&me).unwrap(), None);
+    call(
+        &mut a,
+        ClientMsg::SetPushToken {
+            platform: "android".into(),
+            token: Some("t2".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        call(&mut a, ClientMsg::DeleteAccount).await,
+        Some(ServerMsg::AccountDeleted)
+    ));
+    assert_eq!(ts.server.db.push_token(&me).unwrap(), None);
+}

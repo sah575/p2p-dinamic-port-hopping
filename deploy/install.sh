@@ -35,12 +35,22 @@ if [ -f /etc/hop/turn.secret ]; then
   install -o hop -g hop -m 0600 /etc/hop/turn.secret /var/lib/hop/turn.secret
 fi
 
+# FCM ile uyandırma (Faz 6.6): Firebase hizmet hesabı anahtarı varsa açılır. Anahtar yalnızca
+# sunucuda, hop kullanıcısına okunur (600); depoya ve istemcilere gitmez.
+FCM_ARGS=""
+if [ -f /var/lib/hop/fcm.json ]; then
+  chown hop:hop /var/lib/hop/fcm.json
+  chmod 0600 /var/lib/hop/fcm.json
+  FCM_ARGS="--fcm-credentials /var/lib/hop/fcm.json"
+fi
+
 install -d -m 0755 /etc/hop
 cat > /etc/hop/hop-server.env <<EOF
 HOP_LISTEN=0.0.0.0:443
 HOP_TURN_URL=turn:${PUBLIC_IP}:3478?transport=udp
 HOP_STUN_LISTEN=0.0.0.0:3480
 HOP_STUN_ADDRS=${PUBLIC_IP}:3478,${PUBLIC_IP}:3480
+HOP_EXTRA_ARGS=${FCM_ARGS}
 EOF
 chmod 0644 /etc/hop/hop-server.env
 chmod 0755 /etc/hop

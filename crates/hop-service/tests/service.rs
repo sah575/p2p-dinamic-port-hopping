@@ -20,6 +20,14 @@ use tokio_rustls::TlsAcceptor;
 const T: Duration = Duration::from_secs(20);
 
 async fn start_server() -> (String, String) {
+    start_server_with(Options {
+        open_registration: true,
+        ..Options::default()
+    })
+    .await
+}
+
+async fn start_server_with(opts: Options) -> (String, String) {
     std::env::set_var("HOP_CANDIDATES", "127.0.0.1");
     let ck = rcgen::generate_simple_self_signed(vec![tls::SERVER_NAME.to_string()]).unwrap();
     let pin = tls::fingerprint(ck.cert.der());
@@ -33,10 +41,7 @@ async fn start_server() -> (String, String) {
             )
             .unwrap(),
         ),
-        Options {
-            open_registration: true,
-            ..Options::default()
-        },
+        opts,
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -192,6 +197,131 @@ async fn setup_friend_and_message() {
 
     a.svc.shutdown().await;
     b.svc.shutdown().await;
+    for d in [&a.dir, &b.dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Sahte FCM: her isteğe başarılı cevap; `messages:send` gövdeleri kaydedilir.
+async fn fake_fcm() -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let s2 = sent.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let sent = s2.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len: usize = text[..i]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            let body =
+                                String::from_utf8_lossy(&buf[i + 4..i + 4 + len]).to_string();
+                            let resp = if text.starts_with("POST /token") {
+                                r#"{"access_token":"x","expires_in":3600}"#
+                            } else {
+                                sent.lock().unwrap().push(body);
+                                r#"{"name":"m"}"#
+                            };
+                            let out = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            );
+                            let _ = sock.write_all(out.as_bytes()).await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (base, sent)
+}
+
+/// Faz 6.6: çevrimdışı arkadaşa mesaj kuyruğa girince sunucu onun telefonunu FCM ile uyandırır.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_friend_is_woken_via_push() {
+    let (base, sent) = fake_fcm().await;
+    let sa = serde_json::json!({
+        "project_id": "p",
+        "client_email": "e@p.iam.gserviceaccount.com",
+        "private_key": include_str!("../../hop-server/tests/data/fcm-test-key.pem"),
+        "token_uri": format!("{base}/token"),
+    });
+    let fcm = hop_server::push::Fcm::from_service_account(sa.to_string().as_bytes())
+        .unwrap()
+        .with_base(&base);
+    let (addr, pin) = start_server_with(Options {
+        open_registration: true,
+        push: Some(Arc::new(fcm)),
+        ..Options::default()
+    })
+    .await;
+    let mut a = user("pusha", &addr, &pin).await;
+    let mut b = user("pushb", &addr, &pin).await;
+    a.svc.send_request("@pushb").await.unwrap();
+    b.wait(|e| matches!(e, UiEvent::FriendRequest { .. }).then_some(()))
+        .await;
+    let pa = a.peer_id().await;
+    let pb = b.peer_id().await;
+    b.svc.respond(&pa, true).await.unwrap();
+    a.wait(|e| matches!(e, UiEvent::FriendAdded { .. }).then_some(()))
+        .await;
+    // B'nin telefon jetonu kayıtlı; B kapanır.
+    b.svc.set_push_token("b-telefon-jetonu").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(b.dir.join("push_token")).unwrap(),
+        "b-telefon-jetonu"
+    );
+    b.svc.shutdown().await;
+    a.wait(|e| matches!(e, UiEvent::Presence { online: false, .. }).then_some(()))
+        .await;
+    // A yazar: mesaj kuyruğa girer, B uyandırılır (içeriksiz).
+    assert_eq!(
+        a.svc.send(&pb, "uyan bakalım", None).await.unwrap(),
+        "queued"
+    );
+    for _ in 0..100 {
+        if !sent.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let s = sent.lock().unwrap().clone();
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(
+        s[0].contains("b-telefon-jetonu") && s[0].contains(r#""t":"wake""#),
+        "{}",
+        s[0]
+    );
+    assert!(
+        !s[0].contains("uyan bakalım") && !s[0].contains(&pa),
+        "içerik/gönderen sızdı: {}",
+        s[0]
+    );
+    // Hemen ikinci mesaj: istemci 30 sn içinde yeniden uyandırmaz.
+    a.svc.send(&pb, "ikinci", None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    a.svc.shutdown().await;
     for d in [&a.dir, &b.dir] {
         let _ = std::fs::remove_dir_all(d);
     }

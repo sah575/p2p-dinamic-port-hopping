@@ -69,6 +69,10 @@ enum Cmd {
         /// `188.132.198.43:3478,188.132.198.43:3480`
         #[arg(long = "stun-addr", value_delimiter = ',')]
         stun_addrs: Vec<SocketAddr>,
+        /// Firebase hizmet hesabı anahtarı (JSON): verilirse çevrimdışı telefonlar FCM ile
+        /// uyandırılır (Faz 6.6). Dosya yalnızca sunucu kullanıcısına okunur olmalı (600).
+        #[arg(long)]
+        fcm_credentials: Option<PathBuf>,
     },
     /// coturn `static-auth-secret` değerini yazdırır (yoksa üretir)
     TurnSecret {
@@ -327,8 +331,19 @@ async fn main() -> Result<()> {
             turn_ttl_min,
             stun_listen,
             stun_addrs,
+            fcm_credentials,
         } => {
             let d = ServerDir::new(dir);
+            let push = match &fcm_credentials {
+                Some(p) => {
+                    let json =
+                        std::fs::read(p).with_context(|| format!("{} okunamadı", p.display()))?;
+                    let fcm = hop_server::push::Fcm::from_service_account(&json)?;
+                    tracing::info!(project = fcm.project_id(), "FCM ile uyandırma açık");
+                    Some(Arc::new(fcm))
+                }
+                None => None,
+            };
             let turn = if turn_urls.is_empty() {
                 None
             } else {
@@ -349,6 +364,7 @@ async fn main() -> Result<()> {
                     open_registration,
                     turn,
                     stun_addrs,
+                    push,
                     ..Options::default()
                 },
             ));

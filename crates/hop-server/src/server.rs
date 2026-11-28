@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use hop_core::identity::PublicIdentity;
-use hop_proto::msg::{ClientMsg, Envelope, ErrorCode, Friend, PeerInfo, ServerMsg, B64};
+use hop_proto::msg::{
+    ClientMsg, Envelope, ErrorCode, Friend, PeerInfo, ServerMsg, B64, MAX_PUSH_TOKEN,
+};
 use hop_proto::{auth, WS_PATH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -66,6 +68,12 @@ pub struct Options {
     pub handshake_timeout: Duration,
     /// IP başına saatte en çok bu kadar başarısız kimlik doğrulama / geçersiz davet.
     pub auth_failures_per_hour: f64,
+    /// FCM ile uyandırma (Faz 6.6); yoksa `wake` → `unavailable`.
+    pub push: Option<std::sync::Arc<crate::push::Fcm>>,
+    /// Aynı kişiyi en sık bu aralıkla uyandırma (gönderen → alıcı çifti başına).
+    pub wake_interval: Duration,
+    /// Bir hesabın saatte en çok uyandırma isteği (bütün alıcılar).
+    pub wakes_per_hour: f64,
 }
 
 impl Default for Options {
@@ -84,6 +92,9 @@ impl Default for Options {
             max_conns_per_ip: 32,
             handshake_timeout: Duration::from_secs(5),
             auth_failures_per_hour: 20.0,
+            push: None,
+            wake_interval: Duration::from_secs(30),
+            wakes_per_hour: 60.0,
         }
     }
 }
@@ -163,6 +174,9 @@ pub struct Server {
     requests: Mutex<KeyedLimits<String>>,
     /// IP başına başarısız kimlik doğrulama / geçersiz davet.
     auth_failures: Mutex<KeyedLimits<IpAddr>>,
+    /// Uyandırma: çift başına (`gönderen>alıcı`) ve gönderen başına.
+    wake_pairs: Mutex<KeyedLimits<String>>,
+    wake_senders: Mutex<KeyedLimits<String>>,
 }
 
 /// Anahtarlı sınır tablolarının en büyük boyu.
@@ -186,6 +200,16 @@ impl Server {
                 MAX_LIMIT_KEYS,
             )),
             auth_failures: Mutex::new(KeyedLimits::new(fails / 3600.0, fails, MAX_LIMIT_KEYS)),
+            wake_pairs: Mutex::new(KeyedLimits::new(
+                1.0 / opts.wake_interval.as_secs_f64().max(1.0),
+                1.0,
+                MAX_LIMIT_KEYS,
+            )),
+            wake_senders: Mutex::new(KeyedLimits::new(
+                opts.wakes_per_hour / 3600.0,
+                opts.wakes_per_hour,
+                MAX_LIMIT_KEYS,
+            )),
             opts,
             online: Online::default(),
         }
@@ -485,6 +509,53 @@ impl Conn {
         })
     }
 
+    /// Çevrimdışı arkadaşı uyandırır (Faz 6.6). Gönderim arka planda; cevap hemen döner.
+    fn wake(&self, from: &str, to: &str) -> (Vec<ServerMsg>, Next) {
+        let status = |s: &str| {
+            reply(ServerMsg::Woken {
+                status: s.to_string(),
+            })
+        };
+        match self.server.db.are_friends(from, to) {
+            Ok(true) => {}
+            Ok(false) => {
+                return reply(error(
+                    ErrorCode::NotFriends,
+                    "yalnızca arkadaşlar uyandırılabilir",
+                ))
+            }
+            Err(e) => return internal(e),
+        }
+        if self.server.online.is_online(to) {
+            return status("online");
+        }
+        let Some(fcm) = self.server.opts.push.clone() else {
+            return status("unavailable");
+        };
+        let token = match self.server.db.push_token(to) {
+            Ok(Some((_, t))) => t,
+            Ok(None) => return status("no_token"),
+            Err(e) => return internal(e),
+        };
+        if !Server::limit(&self.server.wake_pairs, &format!("{from}>{to}"))
+            || !Server::limit(&self.server.wake_senders, from)
+        {
+            return status("rate_limited");
+        }
+        let (server, to) = (self.server.clone(), to.to_string());
+        tokio::spawn(async move {
+            match fcm.wake(&token).await {
+                Ok(()) => tracing::debug!(%to, "uyandırma gönderildi"),
+                Err(crate::push::PushError::Unregistered) => {
+                    tracing::info!(%to, "push jetonu geçersiz; silindi");
+                    let _ = server.db.drop_push_token(&to, &token);
+                }
+                Err(e) => tracing::warn!(%to, "uyandırma gönderilemedi: {e}"),
+            }
+        });
+        status("sent")
+    }
+
     /// Başarısız deneme sayılır; IP sınırı aşıldıysa `false`.
     fn note_failure(&self) -> bool {
         self.server
@@ -654,8 +725,31 @@ impl Conn {
                 | ClientMsg::Respond { .. }
                 | ClientMsg::Friends
                 | ClientMsg::Signal { .. }
-                | ClientMsg::TurnCredentials,
+                | ClientMsg::TurnCredentials
+                | ClientMsg::SetPushToken { .. }
+                | ClientMsg::Wake { .. },
             ) => reply(error(ErrorCode::NotRegistered, "önce hesap açılmalı")),
+            (State::Authenticated { peer_id, .. }, ClientMsg::SetPushToken { platform, token }) => {
+                if platform.len() > 16
+                    || token
+                        .as_ref()
+                        .is_some_and(|t| t.is_empty() || t.len() > MAX_PUSH_TOKEN)
+                {
+                    return reply(error(ErrorCode::BadRequest, "geçersiz push jetonu"));
+                }
+                match self
+                    .server
+                    .db
+                    .set_push_token(peer_id, &platform, token.as_deref(), now())
+                {
+                    Ok(()) => reply(ServerMsg::Ok),
+                    Err(e) => internal(e),
+                }
+            }
+            (State::Authenticated { peer_id, .. }, ClientMsg::Wake { to }) => {
+                let from = peer_id.clone();
+                self.wake(&from, &to)
+            }
             (State::Authenticated { peer_id, .. }, ClientMsg::FriendRequest { to, proof }) => {
                 if !Server::limit(&self.server.requests, peer_id) {
                     return close(ErrorCode::RateLimited, "çok fazla arkadaşlık isteği");

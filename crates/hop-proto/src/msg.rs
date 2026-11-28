@@ -109,7 +109,22 @@ pub enum ClientMsg {
     /// gider. Hesap zaten yoksa da `account_deleted` döner (yeniden denemek güvenli).
     DeleteAccount,
     Ping,
+    /// Push jetonu (Faz 6.6, K24): sunucu, bu hesap çevrimdışıyken bir arkadaşı `wake`
+    /// isterse bu jetona içeriksiz "uyan" bildirimi gönderir. `token: None` siler. Jeton
+    /// hesap silinince silinir. → `ok`.
+    SetPushToken {
+        platform: String,
+        token: Option<String>,
+    },
+    /// Çevrimdışı bir arkadaşı uyandır (kuyrukta mesaj var). Sunucu yalnızca arkadaşlar
+    /// arasında ve hız sınırıyla iletir; bildirimde gönderen bile yazmaz. → `woken`.
+    Wake {
+        to: String,
+    },
 }
+
+/// `set_push_token` jetonunun en büyük boyu.
+pub const MAX_PUSH_TOKEN: usize = 4096;
 
 /// Sunucudan istemciye.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +202,11 @@ pub enum ServerMsg {
     },
     /// `delete_account` cevabı; sunucu ardından bağlantıyı kapatır.
     AccountDeleted,
+    /// `wake` sonucu: `sent` (bildirim gönderildi), `online` (zaten çevrimiçi, gerek yok),
+    /// `no_token` (jetonu yok), `unavailable` (sunucuda push kapalı), `rate_limited`.
+    Woken {
+        status: String,
+    },
     /// Cevabı olmayan isteklerin onayı (ör. ret, sinyal).
     Ok,
     Pong,

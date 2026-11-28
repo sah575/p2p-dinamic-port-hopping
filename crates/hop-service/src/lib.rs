@@ -186,6 +186,15 @@ impl Service {
                 return;
             }
         };
+        // Push jetonu (Android, Faz 6.6): sunucu çevrimdışıyken uyandırabilsin.
+        if let Some(t) = self.push_token() {
+            let sig = node.signal().clone();
+            tokio::spawn(async move {
+                if let Err(e) = sig.set_push_token("android", Some(t)).await {
+                    tracing::warn!("push jetonu bildirilemedi: {e}");
+                }
+            });
+        }
         *self.node.lock().await = Some(node);
         while let Some(e) = events.recv().await {
             self.track_status(&e).await;
@@ -274,6 +283,37 @@ impl Service {
         };
         let (peer, title, text) = body;
         Some((title, text.chars().take(120).collect(), peer))
+    }
+
+    // ------------------------------------------------------------ push (6.6)
+
+    fn push_token_path(&self) -> PathBuf {
+        self.home.join("push_token")
+    }
+
+    fn push_token(&self) -> Option<String> {
+        std::fs::read_to_string(self.push_token_path())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Platformun push jetonu (FCM) değişti: saklanır, düğüm çalışıyorsa sunucuya bildirilir
+    /// (düğüm her açılışta da bildirir). Gizli değildir ama yalnızca bu cihazdadır.
+    pub async fn set_push_token(&self, token: &str) -> Res<()> {
+        let token = token.trim();
+        if token.is_empty() || token.len() > hop_proto::msg::MAX_PUSH_TOKEN {
+            return Err("geçersiz push jetonu".into());
+        }
+        std::fs::create_dir_all(&self.home).map_err(|e| e.to_string())?;
+        std::fs::write(self.push_token_path(), token).map_err(|e| e.to_string())?;
+        if let Some(n) = self.node.lock().await.clone() {
+            n.signal()
+                .set_push_token("android", Some(token.to_string()))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ sohbet komutları

@@ -332,6 +332,15 @@ async fn dispatch(
             out(svc.delete_account(&a.confirm).await)
         }
         "app_info" => out(svc.app_info().await),
+        // FCM jetonu (Faz 6.6).
+        "set_push_token" => {
+            #[derive(Deserialize)]
+            struct A {
+                token: String,
+            }
+            let a: A = args(raw)?;
+            out(svc.set_push_token(&a.token).await)
+        }
         "archive_add" => {
             let a: PeerIds = args(raw)?;
             out(svc.archive_add(&a.peer, &a.ids).await)
