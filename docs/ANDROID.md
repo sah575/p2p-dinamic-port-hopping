@@ -68,7 +68,8 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew :app:assembleDebug   # app/buil
 - `AppVm`: ekran (yükleniyor / kurulum / ana), listeler; olaylar (`online`, `presence`,
   `friend_*`) gelince tazeler. `Model.kt`: çekirdeğin JSON biçimlerinin Kotlin tipleri.
 - Ekranlar: `ui/SetupScreen.kt` (kimlik → sunucu → hesap), `ui/MainScreen.kt` (Sohbetler,
-  Arkadaş ekle, Ayarlar).
+  Arkadaş ekle, Ayarlar; tek bildirim alanı), `ui/ChatScreen.kt` (sohbet), `ui/DetailScreens.kt`
+  (kişi bilgisi, arşiv, hesap silme). `ChatModel.kt`: olaylardan sohbet durumu (saf, testli).
 
 ### Arayüz akış testi (cihazda, gerçek sunucuya karşı)
 
@@ -87,3 +88,19 @@ PIN="sha256:$(openssl x509 -in /tmp/hs/cert.pem -outform der | shasum -a 256 | c
 
 Telefon kilitliyken etkinlik öne gelmez: kilit açık olmalı (`adb shell svc power stayon usb`
 test süresince ekranı açık tutar; sonra `svc power stayon false`).
+
+### Gerçek ağ denemesi (gerçek sunucu, telefon ↔ bilgisayar)
+
+`RealServerTest` telefonda varsayılan sunucuda davet koduyla geçici hesap açar, bilgisayardaki CLI
+test hesabına istek gönderir, mesajlaşır ve sonunda hesabı siler; adımları logcat'e `HOPREAL`
+etiketiyle yazar. Bilgisayar tarafını `target/realtest/android-real.sh <telefon-nick>` sürer
+(isteği kabul eder, `hop online` ile mesajı alır, `hop send` ile cevaplar). Davet kodu VDS'te
+`runuser -u hop -- hop-server invite create --dir /var/lib/hop --ttl-hours 6` ile (onayla) üretilir.
+
+```bash
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=hop.app.RealServerTest \
+  -Pandroid.testInstrumentationRunnerArguments.hopInvite=<kod> \
+  -Pandroid.testInstrumentationRunnerArguments.hopFriend=t_mac5 \
+  -Pandroid.testInstrumentationRunnerArguments.hopNick=t_tel6
+```

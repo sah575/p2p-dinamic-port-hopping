@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: sürüyor (6.1, 6.2 tamam), 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: sürüyor (6.1–6.3 tamam), 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -75,6 +75,28 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
   kullanıcının hesabına dokunulmadı). Emülatörde (Android 15) de geçti.
 - Ertelenen: hesap silme ve kişi ayrıntısı ekranı (6.3), bildirimler (6.4), gerçek sunucuda
   telefon hesabı (davet kodu gerekir; 6.3'te Mac ↔ telefon mesajlaşmasıyla birlikte).
+
+## 3.3 6.3 Sohbet ekranı (yapıldı, 2026-11-28, #69)
+
+- `ChatModel.kt`: masaüstündeki `state.ts`'in Kotlin karşılığı — olaylardan sohbet durumu (gelen
+  mesaj / okunmamış, ✓✓, süresi dolanların silinmesi, yol: doğrudan/relay, adım, port, sessiz,
+  acil durum, ↻ yeniden bağlanma), kalan süre, alıntı kısaltma, güvenlik numarası; birim testli.
+- Sohbet ekranı: balonlar, ✓/✓✓/⏳, ⏱ kalan süre (5 sn'de bir), basılı tut → Yanıtla / Kopyala /
+  Arşivle ★, alıntı balonda ve yazma alanının üstünde, üst çubukta yol durumu ve "Bağlan".
+  Gönderilen mesajın durumu oturum olaylarında geçmişten tazelenir (masaüstündeki gibi).
+- Kişi bilgisi (güvenlik numarası, doğrulama anahtarı, kaynak), arşiv ekranı (arşivden çıkar),
+  Ayarlar → Hesabı sil (kullanıcı adı yazılarak). Tek bildirim alanı en üst seviyede.
+- Bulunan ve düzeltilen hatalar (emülatör testinde): sohbetten dönünce sekme sıfırlanıyordu;
+  sohbetteki bildirim başka ekranda yeniden çıkıp düğmeyi kapatıyordu; geri tuşu açık klavyeyi
+  kapatıp ekrandan çıkmıyordu (klavye gezinmede gizleniyor). Android'de anahtar deposu adı
+  "Android Keystore".
+- Testler: emülatörde uçtan uca (yerel sunucu): kurulum → arkadaş → mesaj ✓✓ → karşıdan alıntılı
+  yanıt → basılı tut yanıt → arşiv → kişi bilgisi/doğrulama → arşiv ekranı → hesabı sil.
+- **Gerçek ağ (2026-11-28):** Galaxy A71 **mobil veride (LTE, Wi‑Fi kapalı)**, gerçek sunucuda
+  tek kullanımlık davetle geçici @t_tel6; Mac'te CLI @t_mac5 (ev ağı). İstek → kabul → telefondan
+  mesaj ✓✓ (Mac'te "yol: doğrudan") → Mac'ten cevap telefonda → test hesabı telefondan silindi
+  (sunucuda kalmadığı doğrulandı). Hücresel NAT ile ev NAT'ı arasında **doğrudan** bağlantı kuruldu;
+  akış ~17 sn. Betik: `target/realtest/android-real.sh` (Mac tarafı), test: `RealServerTest`.
 
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 
