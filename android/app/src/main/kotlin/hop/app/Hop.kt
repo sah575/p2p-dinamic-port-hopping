@@ -47,7 +47,10 @@ class Hop(private val ctx: Context) {
                 override fun onEvent(json: String) {
                     runCatching {
                         val o = this@Hop.json.parseToJsonElement(json).jsonObject
-                        _events.tryEmit(Event(o["type"]?.jsonPrimitive?.content ?: "", o))
+                        val type = o["type"]?.jsonPrimitive?.content ?: ""
+                        // Tanılama: olay türleri logcat'te (içerik yazılmaz).
+                        Log.d("hop-ev", type)
+                        _events.tryEmit(Event(type, o))
                     }.onFailure { Log.w(TAG, "olay çözülemedi: $it") }
                 }
 

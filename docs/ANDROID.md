@@ -104,3 +104,13 @@ etiketiyle yazar. Bilgisayar tarafını `target/realtest/android-real.sh <telefo
   -Pandroid.testInstrumentationRunnerArguments.hopFriend=t_mac5 \
   -Pandroid.testInstrumentationRunnerArguments.hopNick=t_tel6
 ```
+
+### Arka plan (6.4)
+
+- `HopService`: ön plan servisi; `HopService.enabled/setEnabled` ("Arka planda çevrimiçi kal").
+- `Notifier`: kanallar ("Mesajlar", "Arka planda çevrimiçi"), mesaj bildirimi (dokununca
+  `MainActivity` → `peer` ekstrası → sohbet), pil optimizasyonu durumu.
+- Günlükler: `adb logcat -s hop-core:* hop-ev:*` (çekirdek; düzey `HOP_LOG` ile değiştirilebilir).
+- Gerçek deneme: `RealBackgroundTest` (`hopSteps=net,doze` ile adım seçimi) +
+  `target/realtest/android-bg.sh <telefon-nick>`; cihaz ayarları (ekran, şarj görünümü, Doze,
+  Wi‑Fi) sonunda eski hâline getirilir. Telefon test başlarken kilitsiz olmalı.

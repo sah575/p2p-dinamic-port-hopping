@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: sürüyor (6.1–6.3 tamam), 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: sürüyor (6.1–6.4 tamam), 2026-11-29. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -97,6 +97,42 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
   mesaj ✓✓ (Mac'te "yol: doğrudan") → Mac'ten cevap telefonda → test hesabı telefondan silindi
   (sunucuda kalmadığı doğrulandı). Hücresel NAT ile ev NAT'ı arasında **doğrudan** bağlantı kuruldu;
   akış ~17 sn. Betik: `target/realtest/android-real.sh` (Mac tarafı), test: `RealServerTest`.
+
+## 3.4 6.4 Arka plan (yapıldı, 2026-11-29, #70)
+
+- **Ön plan servisi** (`HopService`, Android 14+ türü `remoteMessaging`): Android arka plandaki
+  süreçleri dondurur/öldürür; servis süreci canlı tutar, düğüm `Hop`'ta (uygulama ömrü) yaşar.
+  `START_STICKY`: sistem öldürürse yeniden kurulur. **K23 güncellemesi:** FCM (6.6) gelene kadar
+  "Arka planda çevrimiçi kal" varsayılan **açık** (Ayarlar'dan kapatılabilir); boştayken durup
+  FCM ile uyanma 6.6'da.
+- **Bildirimler:** uygulama arkadayken yeni mesaj/dosya bildirimi (kanal "Mesajlar", kilit
+  ekranında içerik gizli; önizleme ayarı çekirdekte); dokununca o sohbet açılır, sohbet açılınca
+  bildirimi kalkar. Android 13+ bildirim izni ana ekranda istenir. Çekirdekte `Sink::notify`
+  artık kişiyi de taşır.
+- **Pil kısıtlaması:** Ayarlar'da durum ve "Kaldır" (sistem penceresi). Doze'da gecikme FCM (6.6)
+  ile çözülecek.
+- **Ağ değişimi:** çekirdeğin yoklaması (2 sn) Android'de de çalışıyor; ayrıca
+  `ConnectivityManager` gerekmedi.
+- **Gerçek denemede bulunan hata (düzeltildi):** NAT türü yalnızca açılışta ölçülüyordu. Telefon
+  Wi‑Fi'de (port koruyan ev NAT'ı → adım başı STUN gereksiz) başlayıp mobil veriye (operatör
+  NAT'ı → gerekli) geçince bayat planla kurulan oturum ilk port değişiminden sonra susuyordu;
+  mesajlar gelmiyordu. Artık ağ değişince NAT yeniden ölçülüyor, plan değiştiyse oturumlar yeni
+  planla yeniden kuruluyor (`Node::refresh_plan`, `Internal::Plan`).
+- Android'de çekirdeğin günlükleri logcat'e (`hop-core`; olay türleri `hop-ev`, içerik yazılmaz).
+- **Testler:** emülatörde `BackgroundTest` (servis + kalıcı bildirim, arkadayken mesaj → bildirim,
+  bildirimden sohbet, ayarla servis durur); cihaz testleri ortak `FlowBase`.
+- **Gerçek cihaz (Galaxy A71, Android 13, 2026-11-28/29), gerçek sunucu, Mac CLI ile
+  (`RealBackgroundTest` + `target/realtest/android-bg.sh`):**
+
+  | Senaryo (uygulama arkada, ekran kapalı) | Sonuç |
+  |---|---|
+  | Normal | bildirim 2–4,6 sn |
+  | Mobil → Wi‑Fi | 2,5 sn |
+  | Wi‑Fi → mobil (düzeltmeden önce) | 90 sn'de gelmedi (2 denemede) |
+  | Wi‑Fi → mobil (düzeltmeden sonra) | 2,5 sn |
+  | Mobil → Wi‑Fi (Wi‑Fi'de başlayınca) | Mac'te ✓✓ (kullanıcı uygulamayı açmıştı, bildirim gereksizdi) |
+  | Telefondan Mac'e | 0,5 sn (Mac çevrimdışıyken kuyruk, açılınca 12 sn'de teslim) |
+  | Doze | **ölçülemedi:** bu Samsung'da `deviceidle force-idle deep` derin uykuya geçmiyor |
 
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 

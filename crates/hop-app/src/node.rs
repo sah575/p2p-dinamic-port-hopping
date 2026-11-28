@@ -719,6 +719,8 @@ enum Internal {
     Reconnect(String, u64),
     /// Geri çekilen taraf karşının bağlantısını bekledi ama gelmedi.
     YieldTimeout(String),
+    /// Ağ değişiminden sonra NAT yeniden ölçüldü (Faz 6.4).
+    Plan(NatPlan),
 }
 
 /// Aynı anda karşılıklı bağlanmada geri çekilen tarafın karşıdan gelecek bağlantıyı en
@@ -1098,6 +1100,7 @@ impl Core {
         match c {
             NetChange::Addresses { before, after } => {
                 self.emit(NodeEvent::NetworkChanged { before, after });
+                self.refresh_plan();
                 self.kick_reconnects();
                 for (ctl, _) in self.sessions.values() {
                     let ctl = ctl.clone();
@@ -1116,6 +1119,46 @@ impl Core {
                     tokio::spawn(async move { ctl.close().await });
                 }
             }
+        }
+    }
+
+    /// NAT'ı yeni ağda yeniden ölçer (Faz 6.4). Açılışta ölçülen plan ağ değişince bayatlar:
+    /// ev ağında (port koruyan NAT) adım başı STUN gerekmez, operatör NAT'ında gerekir. Bayat
+    /// planla kurulan oturum ilk port değişiminden sonra susar (telefon Wi‑Fi → mobil). Sonuç
+    /// `Internal::Plan` ile gelir; plan değiştiyse oturumlar yeni planla yeniden kurulur.
+    fn refresh_plan(&self) {
+        let (sig, tx) = (self.sig.clone(), self.int.clone());
+        tokio::spawn(async move {
+            // Sinyal bağlantısı yeni ağda kurulmadan STUN adresleri bilinmez.
+            if sig
+                .wait_connected(std::time::Duration::from_secs(20))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tx.send(Internal::Plan(wan::nat_plan(&sig).await));
+        });
+    }
+
+    fn on_plan(&mut self, plan: NatPlan) {
+        if plan == self.plan || plan.stun.is_none() {
+            return;
+        }
+        tracing::info!(
+            old_per_step = self.plan.per_step,
+            new_per_step = plan.per_step,
+            "ağ değişti: NAT planı güncellendi; oturumlar yeniden kuruluyor"
+        );
+        self.plan = plan;
+        // Eski planla kurulmuş oturumlar (ağ değişiminden hemen sonra karşıdan gelenler dahil)
+        // kapatılır; sohbetler yeni planla yeniden kurulur, teslim kuyruğu yeniden denenir.
+        for (peer, (ctl, mode)) in &self.sessions {
+            if *mode == ChatMode::Chat {
+                self.woke_closing.insert(peer.clone());
+            }
+            let ctl = ctl.clone();
+            tokio::spawn(async move { ctl.close().await });
         }
     }
 
@@ -1327,6 +1370,7 @@ impl Core {
                 }
                 self.established(peer, result, d.mode, d.waiters, false);
             }
+            Internal::Plan(plan) => self.on_plan(plan),
             Internal::YieldTimeout(peer) => {
                 if let Some(d) = self.dialing.remove(&peer) {
                     self.reconnect_failed(&peer, false);

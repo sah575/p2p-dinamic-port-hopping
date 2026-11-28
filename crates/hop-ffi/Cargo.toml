@@ -35,3 +35,8 @@ zeroize = "1.8"
 
 # UniFFI'nin ürettiği iskele `unsafe` kullanır; çalışma alanındaki `forbid(unsafe_code)`
 # bu crate'te uygulanmaz (elle yazılan kodda unsafe yok).
+
+# Android: çekirdeğin günlükleri logcat'e (etiket "hop-core").
+[target.'cfg(target_os = "android")'.dependencies]
+paranoid-android = "0.2.2"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "env-filter", "std"] }

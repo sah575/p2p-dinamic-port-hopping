@@ -80,6 +80,26 @@ pub fn set_secret_store(store: Arc<dyn SecretStore>) {
     hop_app::store::set_platform_backend(Box::new(ForeignSecrets(store)));
 }
 
+/// Android'de çekirdeğin `tracing` günlüklerini logcat'e yönlendirir (bir kez).
+fn init_logging() {
+    #[cfg(target_os = "android")]
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing_subscriber::registry()
+                .with(tracing_subscriber::EnvFilter::new(
+                    std::env::var("HOP_LOG").unwrap_or_else(|_| {
+                        "info,hop_net::signaling=debug,hop_app::node=debug,rustls=error".into()
+                    }),
+                ))
+                .with(paranoid_android::layer("hop-core"))
+                .try_init();
+        });
+    }
+}
+
 struct ListenerSink(Arc<dyn EventListener>);
 
 impl Sink for ListenerSink {
@@ -112,6 +132,7 @@ impl HopCore {
         version: String,
         listener: Arc<dyn EventListener>,
     ) -> Result<Arc<Self>, HopError> {
+        init_logging();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("hop")

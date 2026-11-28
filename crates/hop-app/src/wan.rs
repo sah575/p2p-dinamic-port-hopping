@@ -120,7 +120,7 @@ pub fn wan_options(plan: &NatPlan) -> Result<WanOptions> {
 }
 
 /// Bu ağın NAT'ına göre bağlantı planı (Faz 3.5, K3).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NatPlan {
     /// Sunucunun bildirdiği STUN adresi: oturum kurulumunda PROBE soketinin dış adresi
     /// aday olur (NAT arkasında IPv4 için şart).
