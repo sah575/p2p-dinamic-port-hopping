@@ -1,0 +1,59 @@
+# Android (Faz 6)
+
+Plan ve kararlar: [FAZ6-PLAN.md](FAZ6-PLAN.md). Bu belge yapıyı ve derlemeyi anlatır.
+
+## Katmanlar
+
+```text
+Kotlin arayüz (android/app, 6.2'de)
+   │  suspend fun call(komut, JSON) → JSON      EventListener.onEvent(UiEvent JSON)
+   ▼
+hop-ffi (UniFFI, libhop_ffi.so)   ── SecretStore (Kotlin: Android Keystore, K22)
+   ▼
+hop-service  ← masaüstü (Tauri) de aynı katmanı kullanır
+   ▼
+hop-app (düğüm, kişiler, mesajlar, dosyalar) → hop-net → hop-core
+```
+
+- **Sözleşme tek:** komut adları, argümanlar ve sonuçlar masaüstündeki Tauri komutlarıyla
+  aynı (`crates/hop-service`, `desktop/src/commands.rs`). Olaylar `hop_service::ipc::UiEvent`
+  JSON'u (`{"type": "message", ...}`); biçimler `ipc.rs` testlerinde sabit.
+- **Çalışma zamanı:** `HopCore` kendi tokio çalışma zamanını taşır (2 iş parçacığı); Kotlin'den
+  gelen her çağrı oraya gönderilir, Kotlin tarafında `suspend` fonksiyondur.
+- **Kimlik anahtarı:** `setSecretStore(...)` uygulama açılışında bir kez çağrılır; `hop-app`
+  "anahtar zinciri" olarak bunu kullanır (`identity` dosyasında `store=keyring`). Masaüstünde
+  çağrılmazsa OS anahtar zinciri kullanılır.
+- Android'e özgü komutlar: `send_file` (yol: seçicinin içeriği önbelleğe kopyalanır),
+  `voice_path` (oynatıcı dosyayı okur), `send_voice` (`wav_b64`).
+
+## Gerekenler (Mac)
+
+- JDK 17 (`brew install openjdk@17`), Gradle (yalnızca wrapper üretmek için).
+- Android komut satırı araçları: `~/Library/Android/sdk` altında `platform-tools`,
+  `platforms;android-35`, `build-tools;35.0.0`, `ndk;30.0.16248370`, `emulator`,
+  `system-images;android-35;google_apis;arm64-v8a`; emülatör: `hop35` (Pixel 7).
+- Rust hedefleri `aarch64-linux-android`, `x86_64-linux-android` ve `cargo-ndk`.
+- `android/local.properties`: `sdk.dir=/Users/<kullanıcı>/Library/Android/sdk` (depoya girmez).
+
+## Derleme ve testler
+
+```bash
+cd android
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew :hopcore:testDebugUnitTest
+```
+
+`preBuild` → `scripts/build-rust.sh`: bilgisayar kütüphanesi (`target/debug`), Kotlin
+bağlamaları (`hopcore/build/generated/uniffi`) ve Android `.so`'ları
+(`hopcore/build/rustJniLibs`, varsayılan yalnızca `arm64-v8a`; `-Phop.abis=arm64-v8a,x86_64`).
+Üretilen dosyalar depoya girmez.
+
+- **JVM testi** (`hopcore/src/test`): bilgisayar kütüphanesini JNA ile yükler, yerel bir
+  `hop-server` açar, iki hesabı Kotlin'den kurar, arkadaş yapar, mesajlaştırır; gizli anahtarlar
+  Kotlin deposunda. CI'da `android` işi bunu çalıştırır.
+- **Cihaz testi** (`hopcore/src/androidTest`): emülatör ya da USB'deki telefonda `.so`'nun
+  yüklenmesi ve kimliğin platform deposuna yazılması.
+
+```bash
+~/Library/Android/sdk/emulator/emulator -avd hop35 -no-window -no-audio &
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew :hopcore:connectedDebugAndroidTest
+```

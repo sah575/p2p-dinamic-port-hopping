@@ -14,6 +14,7 @@ hop-core = { path = "crates/hop-core" }
 hop-net = { path = "crates/hop-net" }
 hop-app = { path = "crates/hop-app" }
 hop-proto = { path = "crates/hop-proto" }
+hop-service = { path = "crates/hop-service" }
 hmac = "0.12"
 sha2 = "0.10"
 

@@ -15,7 +15,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ✅ Bitti (3.1–3.10) |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ✅ Tamamlandı (4.1–4.7, 2026-11-28) |
 | **Faz 5** — Mesajlaşma özellikleri | Süreli (kalıcı olmayan) mesajlar + yerel arşiv, mesaja yanıt, P2P dosya aktarımı (sunucuda durmaz), sesli mesaj — [FAZ5-PLAN.md](FAZ5-PLAN.md) | ✅ Tamamlandı (5.1–5.8, 2026-11-28) |
-| **Faz 6** — Android | Yerli Kotlin + Compose arayüz, Rust çekirdeği UniFFI ile; arka plan servisi, FCM ile uyandırma; iOS opsiyonel — [FAZ6-PLAN.md](FAZ6-PLAN.md) | 🔵 Planlandı (6.1–6.7) |
+| **Faz 6** — Android | Yerli Kotlin + Compose arayüz, Rust çekirdeği UniFFI ile; arka plan servisi, FCM ile uyandırma; iOS opsiyonel — [FAZ6-PLAN.md](FAZ6-PLAN.md) | 🔵 Sürüyor (6.1 ✅) |
 | **Faz 7** — Sesli arama | Gerçek zamanlı ses (datagram kanalı, Opus), masaüstü + Android | ⚪ Android'den sonra |
 
 ---
@@ -103,7 +103,7 @@ Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ 
 ### Faz 6 — Android ([FAZ6-PLAN.md](FAZ6-PLAN.md))
 | # | Görev | Spec |
 |---|---|---|
-| 67 | 6.1 Araçlar + `hop-ffi` (UniFFI) + Android derlemesi | §16 |
+| 67 ✅ | 6.1 Araçlar + `hop-service` + `hop-ffi` (UniFFI) + Android derlemesi | §16 |
 | 68 | 6.2 Uygulama iskeleti (Compose, ilk açılış, kişiler) | §16 |
 | 69 | 6.3 Sohbet ekranı | §16 |
 | 70 | 6.4 Arka plan: ön plan servisi, ağ değişimi, Doze (#34) | §16 |

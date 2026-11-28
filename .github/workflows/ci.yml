@@ -58,6 +58,37 @@ jobs:
       - working-directory: desktop
         run: cargo test
 
+  # Android (Faz 6.1): hop-ffi'nin Kotlin bağlamaları + Android .so'ları; Kotlin testi
+  # bilgisayar kütüphanesiyle gerçek bir yerel hop-server'a karşı çalışır. Ayrıntı:
+  # docs/ANDROID.md
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Kotlin testi + AAR
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: ./gradlew --no-daemon -Phop.abis=arm64-v8a,x86_64 :hopcore:testDebugUnitTest :hopcore:assembleRelease
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-test-raporu
+          path: android/hopcore/build/reports/
+
   # Masaüstü uçtan uca testi (FAZ4-PLAN §5 madde 3): yerel hop-server + `hop` CLI'deki
   # arkadaş; uygulama tauri-driver (WebDriver) ile xvfb'de sürülür. Ayrıntı: docs/DESKTOP.md
   desktop-e2e:

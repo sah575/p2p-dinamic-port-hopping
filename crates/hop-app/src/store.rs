@@ -33,6 +33,7 @@ use hop_core::identity::{Identity, PeerId, PublicIdentity};
 use zeroize::Zeroizing;
 
 /// Anahtar zincirindeki kayıtların servis adı.
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "hop-p2p";
 
 /// Gizli anahtarların nerede saklandığı.
@@ -66,14 +67,19 @@ pub trait SecretBackend: Send + Sync {
 /// her çağrı, çalışma zamanı bağlamı olmayan ayrı bir iş parçacığında yapılır.
 pub struct OsKeyring;
 
+#[cfg(not(target_os = "android"))]
 fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     std::thread::spawn(f)
         .join()
         .map_err(|_| anyhow::anyhow!("anahtar zinciri iş parçacığı beklenmedik şekilde bitti"))
 }
 
+#[cfg(not(target_os = "android"))]
 impl SecretBackend for OsKeyring {
     fn set(&self, account: &str, secret: &str) -> Result<()> {
+        if let Some(p) = PLATFORM.get() {
+            return p.set(account, secret);
+        }
         let (account, secret) = (account.to_owned(), Zeroizing::new(secret.to_owned()));
         off_runtime(move || -> Result<()> {
             keyring::Entry::new(KEYRING_SERVICE, &account)?
@@ -83,6 +89,9 @@ impl SecretBackend for OsKeyring {
     }
 
     fn get(&self, account: &str) -> Result<Zeroizing<String>> {
+        if let Some(p) = PLATFORM.get() {
+            return p.get(account);
+        }
         let account = account.to_owned();
         off_runtime(move || -> Result<Zeroizing<String>> {
             let s = keyring::Entry::new(KEYRING_SERVICE, &account)?
@@ -93,6 +102,9 @@ impl SecretBackend for OsKeyring {
     }
 
     fn delete(&self, account: &str) -> Result<()> {
+        if let Some(p) = PLATFORM.get() {
+            return p.delete(account);
+        }
         let account = account.to_owned();
         off_runtime(move || -> Result<()> {
             match keyring::Entry::new(KEYRING_SERVICE, &account)?.delete_credential() {
@@ -100,6 +112,40 @@ impl SecretBackend for OsKeyring {
                 Err(e) => Err(e).context("anahtar zincirinden silinemedi"),
             }
         })?
+    }
+}
+
+/// Platformun verdiği "anahtar zinciri" (Faz 6, K22). Android'de tek yol budur: Kotlin tarafı
+/// gizli metni uygulamanın özel klasöründe, Android Keystore'daki dışa verilemeyen AES
+/// anahtarıyla şifreli saklar. Uygulama açılışta [`set_platform_backend`] ile bir kez kaydeder.
+/// Masaüstünde kaydedilirse (FFI testleri) OS anahtar zincirinin yerine geçer.
+static PLATFORM: std::sync::OnceLock<Box<dyn SecretBackend>> = std::sync::OnceLock::new();
+
+/// Platformun anahtar deposunu kaydeder (ikinci çağrı yok sayılır).
+pub fn set_platform_backend(backend: Box<dyn SecretBackend>) {
+    let _ = PLATFORM.set(backend);
+}
+
+#[cfg(target_os = "android")]
+fn platform() -> Result<&'static dyn SecretBackend> {
+    PLATFORM
+        .get()
+        .map(|b| b.as_ref())
+        .context("Android anahtar deposu kaydedilmemiş (set_platform_backend)")
+}
+
+#[cfg(target_os = "android")]
+impl SecretBackend for OsKeyring {
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        platform()?.set(account, secret)
+    }
+
+    fn get(&self, account: &str) -> Result<Zeroizing<String>> {
+        platform()?.get(account)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        platform()?.delete(account)
     }
 }
 

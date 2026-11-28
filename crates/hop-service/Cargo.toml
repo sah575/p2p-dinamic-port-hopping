@@ -1,0 +1,28 @@
+[package]
+name = "hop-service"
+description = "Uygulama hizmet katmanı: arayüz komutları, olaylar ve JSON sözleşmesi (masaüstü ve Android ortak)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+data-encoding = "2.11.1"
+hop-app.workspace = true
+hop-core.workspace = true
+hop-net.workspace = true
+hop-proto.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.53.3", features = ["sync", "macros", "time"] }
+tracing = "0.1.44"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hop-server = { path = "../hop-server" }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

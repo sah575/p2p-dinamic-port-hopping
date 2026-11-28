@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: taslak, 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: sürüyor (6.1 tamam), 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -22,6 +22,7 @@ mesaj). Telefona özgü iki iş: **arka planda yaşamak** (uyku/Doze, ağ deği�
 | K24 | **FCM uyandırma içeriksizdir:** sunucu yalnızca "uyan" der (gönderen bile yazılmaz); uygulama uyanır, sunucuya bağlanır, mesaj P2P gelir. Gönderen düğüm, karşı çevrimdışıysa sunucudan `wake` ister; sunucu yalnızca **arkadaşlar arası** ve hız sınırıyla iletir. Push jetonu sunucuda hesaba bağlı tutulur (hesap silinince silinir). | "Sunucu mesaj tutmaz" ilkesi; Google'a içerik gitmez |
 | K25 | FCM için **kullanıcının kendi Firebase projesi** (ücretsiz). Sunucu FCM HTTP v1'e hizmet hesabı anahtarıyla gönderir; bu anahtar yalnızca VDS'te (`/var/lib/hop`, 600), TURN secret gibi sunucudan çıkmaz. | Google hesabı ve proje kullanıcıya ait; sır yönetimi Faz 2/sunucu güvenliğiyle aynı |
 | K26 | Dağıtım: imzalı **APK, GitHub Releases** üzerinden (Play Store yok). İmza anahtarı yalnızca Mac'te + GitHub Actions secret'ında; yedeği kullanıcıda. | Mezuniyet projesi; Play hesabı ve inceleme gerekmez |
+| K28 | Arayüz ↔ çekirdek sözleşmesi **masaüstüyle aynı**: komutlar ve olaylar yeni `hop-service` crate'inde (masaüstündeki Tauri'ye bağlı olmayan kod oraya taşındı); `hop-ffi` bunu `call(komut, JSON) → JSON` + olay geri çağırmasıyla açar. Kotlin'e her DTO için ayrı tip üretmek yerine JSON. | Mantık bir kez yazılır; iki arayüz aynı biçimlere dayanır (anlık görüntü testleri) |
 | K27 | Sesli mesaj masaüstüyle aynı biçim (16 kHz tek kanal WAV, `FileKind::Voice`); Android'de `AudioRecord` ile PCM → WAV. Dosyalar Storage Access Framework (seçici / "Kaydet") ile; geniş depolama izni istenmez. | Masaüstüyle birlikte çalışır; izin yüzeyi küçük |
 
 ## 3. Görevler
@@ -37,6 +38,22 @@ mesaj). Telefona özgü iki iş: **arka planda yaşamak** (uyku/Doze, ağ deği�
 | 6.7 | Testler (Rust + Kotlin birim, emülatörde enstrümantasyon, CI), gerçek deneme (telefon ↔ Mac ↔ Kali: hücresel ağ, Wi-Fi↔4G geçişi, ekran kapalı, uygulama kapalıyken FCM), imzalı APK sürümü, belgeler | hepsi | 2,5 gün |
 
 Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) → 6.5 → 6.6 → 6.7.
+
+## 3.1 6.1 Araçlar + `hop-ffi` (yapıldı, 2026-11-28, #67)
+
+- Mac'e kuruldu: JDK 17, Android komut satırı araçları (SDK 35, build-tools 35, NDK r30, emülatör
+  + `hop35` AVD), Gradle, Rust Android hedefleri, `cargo-ndk`. Ayrıntı: [ANDROID.md](ANDROID.md).
+- **`hop-service`** (yeni): masaüstünün komut/olay katmanı Tauri'den ayrıldı (K28); masaüstü artık
+  ince sarmalayıcı (`desktop/src/commands.rs`). Bildirim kararı (ayar, önizleme) de ortak.
+  Uçtan uca test: kurulum → hesap → arkadaşlık → mesaj → bildirim.
+- **Android anahtar deposu (K22):** `hop-app`'te platform arka ucu (`set_platform_backend`);
+  Android'de `keyring` yerine Kotlin'in deposu. `hop-app` Android için derleniyor.
+- **`hop-ffi`** (UniFFI 0.33): `HopCore` (kendi tokio'su, `suspend fun call`), `EventListener`,
+  `SecretStore`, `setSecretStore`; Kotlin bağlamaları ve `.so` her derlemede üretilir.
+- **`android/`** Gradle projesi (AGP 9.5, Kotlin 2.4, Gradle 9.9): `hopcore` kütüphane modülü.
+  Kotlin JVM testi gerçek yerel sunucuyla iki hesabı uçtan uca mesajlaştırıyor; cihaz testi
+  emülatörde (Android 15, arm64) geçti. CI'a `android` işi eklendi.
+- Gerçek telefon denemesi 6.2'de (uygulama iskeletiyle birlikte).
 
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 

@@ -1,4 +1,5 @@
-// Arayüz ↔ çekirdek sözleşmesi (desktop/src/ipc.rs ve setup.rs ile aynı biçimler).
+// Arayüz ↔ çekirdek sözleşmesi (crates/hop-service/src/ipc.rs ve setup.rs ile aynı biçimler;
+// Android de aynı sözleşmeyi kullanır).
 // Yalnızca Tauri IPC: HTTP yok.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";

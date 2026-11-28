@@ -1,0 +1,37 @@
+[package]
+name = "hop-ffi"
+description = "Android (Kotlin) bağlamaları: hop-service'i UniFFI ile dışa açar (Faz 6.1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+# cdylib: Android'deki libhop_ffi.so; lib: bağlama üreticisi ve Rust testleri.
+crate-type = ["cdylib", "lib"]
+name = "hop_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+anyhow = "1.0.105"
+data-encoding = "2.11.1"
+hop-app.workspace = true
+hop-core.workspace = true
+hop-service.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.20"
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1.44"
+uniffi = "0.33"
+zeroize = "1.8"
+
+# UniFFI'nin ürettiği iskele `unsafe` kullanır; çalışma alanındaki `forbid(unsafe_code)`
+# bu crate'te uygulanmaz (elle yazılan kodda unsafe yok).

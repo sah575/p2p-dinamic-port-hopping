@@ -1824,6 +1824,7 @@ dependencies = [
  "hop-core",
  "hop-net",
  "hop-proto",
+ "hop-service",
  "serde",
  "serde_json",
  "tauri",
@@ -1867,6 +1868,22 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "hop-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "data-encoding",
+ "hop-app",
+ "hop-core",
+ "hop-net",
+ "hop-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
