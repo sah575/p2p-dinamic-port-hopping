@@ -85,3 +85,33 @@ cd desktop/ui-src && npm ci && cd ..
 ./ui-src/node_modules/.bin/tauri build --bundles dmg   # yalnızca .dmg
 cargo run                                              # geliştirme (önce: npm --prefix ui-src run build)
 ```
+
+## Uçtan uca test (Linux)
+
+`desktop/e2e/` uygulamayı gerçek bir kullanıcı gibi sürer (FAZ4-PLAN §5 madde 3): yerel bir
+`hop-server` (açık kayıt, geçici klasör ve kendi ürettiği sertifika) başlatılır, `hop` CLI ile
+ikinci bir kullanıcı (`@e2e_cli`) açılır; uygulamada **kimlik oluştur → Başka sunucu (yerel adres
++ parmak izi) → hesap aç → arkadaş ekle (CLI `hop accept` ile kabul eder) → mesaj gönder** adımları
+yapılır, mesajın CLI'ye ulaştığı ve CLI'nin cevabının arayüzde göründüğü denetlenir.
+
+Uygulama `tauri-driver` + `WebKitWebDriver` (WebDriver) ile, ekransız ortamda `xvfb-run` içinde
+çalışır; bu yüzden test yalnızca Linux'ta koşar (macOS'ta WKWebView için WebDriver yok). İstemci
+bağımlılıksızdır (`desktop/e2e/webdriver.mjs`, Node 20+ `fetch`). CI'da `CI` iş akışının
+`desktop-e2e` işi her push'ta çalıştırır; başarısız olursa ekran görüntüsü, sayfa kaynağı ve
+süreç kayıtları `desktop-e2e` artifact'ında olur.
+
+Yerelde (Ubuntu/Debian/Kali):
+
+```bash
+sudo apt install webkit2gtk-driver xvfb     # + "Kaynaktan derleme"deki paketler
+cargo install tauri-driver --version 2.1.0 --locked
+cargo build -p hop-server -p hop-cli        # depo kökünde
+cd desktop/ui-src && npm ci && npm run build && cd ..
+cargo build                                 # desktop/target/debug/hop-desktop
+cd e2e && xvfb-run -a npm test              # masaüstü oturumunda xvfb-run olmadan da olur
+```
+
+Test kendi geçici klasörlerini kullanır (`HOP_HOME` ile; `~/.hop`'a dokunmaz), kimlik dosyaya
+yazılır (anahtar zincirine değil). Kayıtlar ve hata anındaki ekran görüntüsü `desktop/e2e/out/`
+altındadır. Başka derleme çıktıları için `HOP_E2E_APP`, `HOP_E2E_SERVER`, `HOP_E2E_CLI`,
+`TAURI_DRIVER`, `WEBKIT_DRIVER` ortam değişkenleri kullanılabilir (bkz. `desktop/e2e/run.mjs`).
