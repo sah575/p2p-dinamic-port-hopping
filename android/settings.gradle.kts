@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "hop-android"
-include(":hopcore")
+include(":hopcore", ":app")

@@ -48,4 +48,28 @@ class HopCoreDeviceTest {
         assertEquals("cihaz", info.getString("version"))
         home.deleteRecursively()
     }
+
+    /** Keystore deposu: yaz/oku/sil; başka hesabın dosyası yerine konamaz; dosyada düz metin yok. */
+    @Test
+    fun keystoreSecrets() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = File(ctx.filesDir, "secrets-test").apply { deleteRecursively() }
+        val s = KeystoreSecrets(dir, alias = "hop-test")
+        s.set("a", "gizli-a")
+        s.set("b", "gizli-b")
+        assertEquals("gizli-a", s.get("a"))
+        assertEquals("gizli-b", s.get("b"))
+        val files = dir.listFiles()!!.sortedBy { it.name }
+        assertEquals(2, files.size)
+        assertTrue(files.none { String(it.readBytes(), Charsets.ISO_8859_1).contains("gizli") })
+        // a'nın dosyasını b'nin yerine koy: hesap adı bağlı olduğu için açılmaz.
+        fun name(acc: String) = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(acc.toByteArray()).joinToString("") { "%02x".format(it) } + ".bin"
+        File(dir, name("a")).copyTo(File(dir, name("b")), overwrite = true)
+        assertTrue(runCatching { s.get("b") }.isFailure)
+        s.delete("a")
+        assertTrue(runCatching { s.get("a") }.isFailure)
+        s.delete("yok")
+        dir.deleteRecursively()
+    }
 }

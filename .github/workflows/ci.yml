@@ -82,12 +82,14 @@ jobs:
         working-directory: android
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: ./gradlew --no-daemon -Phop.abis=arm64-v8a,x86_64 :hopcore:testDebugUnitTest :hopcore:assembleRelease
+        run: ./gradlew --no-daemon -Phop.abis=arm64-v8a,x86_64 :hopcore:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: android-test-raporu
-          path: android/hopcore/build/reports/
+          path: |
+            android/hopcore/build/reports/
+            android/app/build/reports/
 
   # Masaüstü uçtan uca testi (FAZ4-PLAN §5 madde 3): yerel hop-server + `hop` CLI'deki
   # arkadaş; uygulama tauri-driver (WebDriver) ile xvfb'de sürülür. Ayrıntı: docs/DESKTOP.md
