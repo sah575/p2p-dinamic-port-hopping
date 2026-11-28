@@ -104,7 +104,7 @@ Ekranlar:
 | 4.4 ✅ | QR ile eşleştirme: `hop2://pair` URI, QR üretme, bağlantıyı yapıştırma / görüntüden okuma, tek kullanımlık token, doğrulanmış kişi | #26 | 4.1 | 2 gün |
 | 4.5 ✅ | Arayüz: 6 ekran (§2.4), v1 tasarımı, erişilebilirlik (klavye, kontrast), Türkçe metinler | #54 | 4.3 | 4 gün |
 | 4.6 ✅ | Paketleme ve CI: macOS `.dmg` (Apple Silicon + Intel), Linux `.AppImage` + `.deb`; GitHub Actions'ta derleme; imzalama kararı K9 | yeni | 4.3 | 1,5 gün |
-| 4.7 | Testler + gerçek deneme (Mac uygulaması ↔ Kali uygulaması, Mac ↔ CLI) + dokümanlar | yeni | hepsi | 1,5 gün |
+| 4.7 ✅ | Testler + gerçek deneme (Mac uygulaması ↔ Kali uygulaması, Mac ↔ CLI) + dokümanlar | yeni | hepsi | 1,5 gün |
 
 Toplam ≈ 16 iş günü. Sıra: 4.1 → (4.2, 4.3, 4.4 paralel olabilir) → 4.5 → 4.6 → 4.7.
 
@@ -178,6 +178,13 @@ açılınca oturum boşta kalma süresiyle ölüyor.
 - Arka uç: `hop_app::account` (arama, istek, bekleyenler, kabul/ret, ayrıntı, doğrulama; CLI ile aynı TOFU kuralları), masaüstünde `setup.rs` komutları, `desktop.json` ayarları (taşıma ve aralık yeni oturumlarda).
 - Testler: durum mantığı (vitest, 6), `svelte-check` 0 hata/uyarı, `account` uçtan uca testi; CI `desktop` işi arayüzü de derler ve sınar.
 - Gerçek deneme: kullanıcı kurulumu arayüzden yaptı (varsayılan sunucu, davetle hesap), Kali'nin `hop qr` bağlantısını “QR ile ekle”ye yapıştırarak eşleşti, mesajı kuyruktan teslim edildi, Kali'nin cevapları ve canlı mesajlar geldi. Geri bildirim: taşıma ayarındaki "yalnızca doğrudan yolda" ifadesi anlaşılmadı → açıklama metni ve "TCP tercih et" adı.
+
+### 4.7 Testler ve gerçek deneme (yapıldı, 2026-11-28, #53)
+
+- **Otomatik:** masaüstü uçtan uca testi Linux CI'da (`desktop/e2e`, tauri-driver + WebKitWebDriver + gerçek `hop-server` + CLI arkadaş): kurulum → hesap → arkadaş ekleme → iki yönlü mesaj. İlk çalışmada gerçek bir hata buldu (hesap açınca kurulum ekranının sunucu yoklaması aynı kimlikle ikinci bağlantı açıp başlayan düğümü düşürüyordu → ekran "Başla"da kalıyordu); düzeltildi. Uygulama ↔ CLI uyumu bu testle sınanıyor.
+- **Bulunan ve düzeltilen gerçek hatalar (4.6'dan sonra, gerçek kullanımda):** yeni arkadaş yeniden başlatana kadar çevrimdışı görünüyordu; aralık açık oturumda değişmiyordu; kişi listesinde olup sunucuda arkadaş olmayana "İstek gönder" gizleniyordu; bayat oturum yeniden bağlanmayı "meşgul" diye reddediyordu (uyku/uyanma testinin ara sıra düşmesinin kökü).
+- **Gerçek deneme (kurulu v0.1.21, Mac @mac ↔ Kali @zoro, aynı ev):** arkadaşlık isteği ve kabul (önceden yalnız yerel eşleştirmeyle kişi listesindeki kişi), iki yönlü mesaj, yanıt, dosya (Kali İndirilenler'e; aynı ad varken `ad (1)`), **gerçek mikrofonla sesli mesaj** (macOS izni), **kapak kapat-aç**: Mac uyurken Kali'den yazılan mesajlar uyanınca kendiliğinden geldi, oturum devam etti. Hepsi sorunsuz.
+- Faz 4 tamamlandı.
 
 ### 4.6 Paketleme ve CI (yapıldı, 2026-11-25, #52)
 
