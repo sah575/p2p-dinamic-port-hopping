@@ -1315,9 +1315,7 @@ async fn login_any(ts: &TestServer) -> (ClientStream, ServerMsg) {
 async fn binary_frame_closes_connection() {
     let ts = start(Options::default()).await;
     let mut ws = connect(&ts.addr, ts.pin).await.unwrap();
-    ws.send(Message::Binary(vec![1, 2, 3]))
-        .await
-        .unwrap();
+    ws.send(Message::Binary(vec![1, 2, 3])).await.unwrap();
     assert_eq!(error_code(recv(&mut ws).await), ErrorCode::BadRequest);
     assert!(recv(&mut ws).await.is_none(), "bağlantı kapanmalı");
 }
