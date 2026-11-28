@@ -518,10 +518,13 @@ pub async fn send(store: &Store, name: &str, text: &str) -> Result<()> {
         };
         match ev {
             None => break,
+            // Bir deneme başarısız olsa da arkadaş çevrimiçiyse beklemeye devam: aynı anda iki
+            // taraf bağlanmaya çalıştığında biri geri çekilir ve mesaj karşının kurduğu oturumla
+            // gider (önceden burada hemen "kuyrukta" deniyordu; CI'da ara sıra düşüyordu).
             Some(
                 NodeEvent::SessionDown { peer: p, .. } | NodeEvent::ConnectFailed { peer: p, .. },
             ) if p == peer => {
-                if !mailbox.undelivered(&peer)?.is_empty() {
+                if mailbox.undelivered(&peer)?.is_empty() || !node.is_online(&peer).await {
                     break;
                 }
             }
