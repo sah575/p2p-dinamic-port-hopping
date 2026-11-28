@@ -15,7 +15,7 @@ Son güncelleme: 2026-11-23 (Faz 1 tamamlandı) · Spec: [protocol-v2.md](protoc
 | **Faz 3** — WAN | STUN, NAT tespiti, hole punching, relay | ✅ Bitti (3.1–3.10) |
 | **Faz 4** — Masaüstü | Tauri 2 uygulaması | ✅ Tamamlandı (4.1–4.7, 2026-11-28) |
 | **Faz 5** — Mesajlaşma özellikleri | Süreli (kalıcı olmayan) mesajlar + yerel arşiv, mesaja yanıt, P2P dosya aktarımı (sunucuda durmaz), sesli mesaj — [FAZ5-PLAN.md](FAZ5-PLAN.md) | ✅ Tamamlandı (5.1–5.8, 2026-11-28) |
-| **Faz 6** — Mobil | Android (FCM ile uyandırma dahil); iOS opsiyonel | ⚪ Başlamadı |
+| **Faz 6** — Android | Yerli Kotlin + Compose arayüz, Rust çekirdeği UniFFI ile; arka plan servisi, FCM ile uyandırma; iOS opsiyonel — [FAZ6-PLAN.md](FAZ6-PLAN.md) | 🔵 Planlandı (6.1–6.7) |
 | **Faz 7** — Sesli arama | Gerçek zamanlı ses (datagram kanalı, Opus), masaüstü + Android | ⚪ Android'den sonra |
 
 ---
@@ -100,17 +100,22 @@ Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ 
 |---|---|---|
 | 33 | Tauri 2 masaüstü uygulaması (v1 arayüzünün yeniden kullanımı) | §15 |
 
-### Faz 6 — Mobil
+### Faz 6 — Android ([FAZ6-PLAN.md](FAZ6-PLAN.md))
 | # | Görev | Spec |
 |---|---|---|
-| 34 | Android: foreground service, ağ değişimi, pil ayarları | §16 |
-| 38 | Android push ile uyandırma (FCM): sunucu içeriksiz "uyan" bildirimi gönderir, uygulama P2P bağlanıp mesajı alır | §16 |
-| 35 | iOS: arka plan davranışı, Keychain, local network izni — **opsiyonel** (belki yapılmayacak; APNs için Apple Developer hesabı gerekir) | §16 |
+| 67 | 6.1 Araçlar + `hop-ffi` (UniFFI) + Android derlemesi | §16 |
+| 68 | 6.2 Uygulama iskeleti (Compose, ilk açılış, kişiler) | §16 |
+| 69 | 6.3 Sohbet ekranı | §16 |
+| 70 | 6.4 Arka plan: ön plan servisi, ağ değişimi, Doze (#34) | §16 |
+| 71 | 6.5 Dosya + sesli mesaj | §16 |
+| 38 | 6.6 Push ile uyandırma (FCM): sunucu içeriksiz "uyan" bildirimi gönderir, uygulama P2P bağlanıp mesajı alır | §16 |
+| 72 | 6.7 Testler, gerçek deneme, imzalı APK, belgeler | §18 |
+| 35 | iOS — **opsiyonel**, bu fazda yok (APNs için Apple Developer hesabı gerekir) | §16 |
 
 ### Açık teknik işler
 | # | Görev |
 |---|---|
-| 55 | **Sunucu güvenliği:** SSH yalnızca anahtar + fail2ban, güvenlik duvarı, coturn'de özel IP'lere relay yasağı (SSRF) ve kotalar, hop-server systemd kısıtlamaları ve hız sınırları, otomatik güncellemeler, DB yedeği, izleme |
+| ~~55~~ ✅ | **Sunucu güvenliği (tamam, 2026-11-28):** SSH yalnızca anahtar + fail2ban, güvenlik duvarı, coturn'de özel IP'lere relay yasağı (SSRF) ve kotalar, hop-server systemd kısıtlamaları ve hız sınırları, otomatik güncellemeler, DB yedeği, izleme |
 | — | Relay → doğrudan yola geri dönüş (ağ düzelince) |
 | — | coturn relay port aralığını genişletme (şu an 41 port ≈ 6 eşzamanlı oturum) |
 | — | Hesap silme komutu; VDS'teki test hesapları ve eski `harvester-relay` servisinin temizliği |

@@ -1,0 +1,56 @@
+# Faz 6 — Android (plan)
+
+Durum: taslak, 2026-11-28. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
+Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
+
+## 1. Amaç
+
+Masaüstündeki hop'un Android'de çalışan hâli: aynı hesap/kimlik modeli, aynı P2P çekirdek (port
+hopping, NAT geçişi, relay), aynı mesajlaşma özellikleri (süreli mesaj, yanıt, arşiv, dosya, sesli
+mesaj). Telefona özgü iki iş: **arka planda yaşamak** (uyku/Doze, ağ değişimi, pil) ve
+**uygulama kapalıyken uyandırılmak** (FCM).
+
+## 2. Kararlar
+
+| # | Karar | Gerekçe |
+|---|---|---|
+| K20 | Arayüz **Kotlin + Jetpack Compose**; çekirdek (`hop-app` düğümü dahil) değişmeden Rust'ta kalır, yeni `hop-ffi` crate'i **UniFFI** ile Kotlin bağlamaları üretir. Olaylar (NodeEvent) Kotlin'e geri çağırma (callback) arayüzüyle akar. | Kullanıcı kararı; protokol/kripto tek yerde kalır, Android tarafı yalnızca arayüz + platform |
+| K21 | Hedefler: `aarch64-linux-android` (telefon ve Apple Silicon emülatörü) + `x86_64-linux-android` (CI'daki emülatör). `minSdk 26` (Android 8), `targetSdk 35`. Derleme `cargo-ndk` ile. | Güncel cihazların neredeyse tamamı; 32-bit ARM yok |
+| K22 | Kimlik anahtarı uygulamanın özel klasöründe, **Android Keystore'daki dışa verilemeyen AES anahtarıyla şifreli** durur (`hop-app` KeyStore'una üçüncü arka uç: `android`, Kotlin geri çağırmasıyla). | Masaüstündeki "anahtar zinciri" karşılığı; root'suz cihazda anahtar çıkarılamaz |
+| K23 | Arka plan: sohbet açıkken / aktarım sürerken / kuyrukta teslim bekleyen mesaj varken **ön plan servisi** (kalıcı bildirim, tür `remoteMessaging`); boşta servis durur, uyandırma FCM ile. Pil optimizasyonu muafiyeti kullanıcıdan istenebilir ama zorunlu değil. | Sürekli açık bağlantı pili bitirir; Android 14+ ön plan servisi türü ister |
+| K24 | **FCM uyandırma içeriksizdir:** sunucu yalnızca "uyan" der (gönderen bile yazılmaz); uygulama uyanır, sunucuya bağlanır, mesaj P2P gelir. Gönderen düğüm, karşı çevrimdışıysa sunucudan `wake` ister; sunucu yalnızca **arkadaşlar arası** ve hız sınırıyla iletir. Push jetonu sunucuda hesaba bağlı tutulur (hesap silinince silinir). | "Sunucu mesaj tutmaz" ilkesi; Google'a içerik gitmez |
+| K25 | FCM için **kullanıcının kendi Firebase projesi** (ücretsiz). Sunucu FCM HTTP v1'e hizmet hesabı anahtarıyla gönderir; bu anahtar yalnızca VDS'te (`/var/lib/hop`, 600), TURN secret gibi sunucudan çıkmaz. | Google hesabı ve proje kullanıcıya ait; sır yönetimi Faz 2/sunucu güvenliğiyle aynı |
+| K26 | Dağıtım: imzalı **APK, GitHub Releases** üzerinden (Play Store yok). İmza anahtarı yalnızca Mac'te + GitHub Actions secret'ında; yedeği kullanıcıda. | Mezuniyet projesi; Play hesabı ve inceleme gerekmez |
+| K27 | Sesli mesaj masaüstüyle aynı biçim (16 kHz tek kanal WAV, `FileKind::Voice`); Android'de `AudioRecord` ile PCM → WAV. Dosyalar Storage Access Framework (seçici / "Kaydet") ile; geniş depolama izni istenmez. | Masaüstüyle birlikte çalışır; izin yüzeyi küçük |
+
+## 3. Görevler
+
+| # | Görev | Bağımlı | Tahmin |
+|---|---|---|---|
+| 6.1 | **Araçlar + `hop-ffi`:** JDK 17, Android SDK/NDK, `cargo-ndk`, Rust hedefleri; `hop-ffi` (UniFFI) ile düğüm API'si (başlat, gönder, olay akışı, kişiler, hesap); `hop-app`'in Android'de derlenmesi (keyring yok → K22 arka ucu); Kotlin'den çağıran küçük test; CI'da Android derlemesi | — | 2,5 gün |
+| 6.2 | **Uygulama iskeleti:** `android/` Gradle projesi, Compose; ilk açılış (kayıt, davet kodu, takma ad), kişiler + istekler, sohbet listesi, ayarlar; kimlik K22 ile | 6.1 | 2,5 gün |
+| 6.3 | **Sohbet ekranı:** mesajlar, ✓/✓✓, ⏱ kalan süre, yanıt (basılı tut), arşiv, bağlantı durumu (doğrudan/relay, ↻) | 6.2 | 2 gün |
+| 6.4 | **Arka plan:** ön plan servisi (K23), ağ değişimi (`ConnectivityManager` → düğümün ağ değişimi yolu), Doze/uyku sonrası yeniden bağlanma, pil optimizasyonu yönlendirmesi, bildirimler (yeni mesaj) | 6.2 | 2,5 gün |
+| 6.5 | **Dosya + sesli mesaj:** SAF seçici, ilerleme, kabul/ret/iptal, kaydetme; mikrofon izni, basılı tut kayıt, oynatıcı | 6.3 | 2 gün |
+| 6.6 | **FCM uyandırma (#38):** Firebase projesi (kullanıcı), sunucuda push jetonu + `wake` mesajı + hız sınırı + FCM HTTP v1; düğümde çevrimdışı arkadaşa `wake`; uygulamada FirebaseMessagingService → servis başlat; VDS'e dağıtım | 6.4 | 3 gün |
+| 6.7 | Testler (Rust + Kotlin birim, emülatörde enstrümantasyon, CI), gerçek deneme (telefon ↔ Mac ↔ Kali: hücresel ağ, Wi-Fi↔4G geçişi, ekran kapalı, uygulama kapalıyken FCM), imzalı APK sürümü, belgeler | hepsi | 2,5 gün |
+
+Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) → 6.5 → 6.6 → 6.7.
+
+## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
+
+- 6.1: Homebrew ile kurulum onayı (JDK 17, Android komut satırı araçları, NDK, emülatör imajı; ≈ 5–6 GB).
+- 6.2 / 6.7: telefonda Geliştirici seçenekleri + USB hata ayıklama; ilk bağlanışta telefonda "izin ver".
+- 6.6: Firebase projesi oluşturma (Google hesabıyla, ücretsiz) ve hizmet hesabı anahtarını doğrudan
+  VDS'e koyma adımı; `google-services.json` (gizli değil ama depoya girmez).
+- 6.7: APK imza anahtarı yedeği; mikrofon, ekran kapalı, ağ geçişi gibi elle yapılacak adımlar.
+
+## 5. Riskler
+
+- **Android'in arka plan kısıtları** üreticiye göre değişir (Xiaomi, Samsung vb. agresif); gerçek
+  cihaz testi şart, gerekirse kullanıcıya pil ayarı yönlendirmesi.
+- **Hücresel ağlarda CGNAT / simetrik NAT:** doğrudan yol çoğu zaman olmaz, relay devrede; relay
+  port aralığı (41 port ≈ 6 eşzamanlı oturum) yetmeyebilir → gerekirse genişletme (açık teknik iş).
+- **UniFFI + async:** düğüm tokio üzerinde; FFI sınırında kendi runtime'ı olan bir tutucu nesne ve
+  geri çağırmalarla olay akışı; Kotlin coroutine'lerine köprü.
