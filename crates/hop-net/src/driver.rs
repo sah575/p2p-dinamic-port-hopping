@@ -415,6 +415,18 @@ async fn run(
                     local_port,
                     peer_port,
                 } => {
+                    // Karşının biten adımdaki gönderim ölçümü (kayıp ‰, RTT): hız sorunlarını
+                    // gerçek ağda görmek için.
+                    if let Some(ps) = session.status(clock.now_ms()).peer_stats {
+                        tracing::debug!(
+                            step,
+                            peer_step = ps.step,
+                            rtt_ms = ps.rtt_ms,
+                            loss_permille = ps.loss_permille,
+                            samples = ps.samples,
+                            "karşının adım ölçümü"
+                        );
+                    }
                     let _ = events
                         .send(Event::StepStarted {
                             step,

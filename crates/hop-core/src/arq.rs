@@ -26,6 +26,12 @@ pub const SEND_WINDOW: usize = 1024;
 /// tek seferde 1024 parçalık patlamayla boğmamak için.
 pub const INITIAL_CWND: f64 = 32.0;
 pub const MIN_CWND: f64 = 4.0;
+/// Kayıpta pencere bu oranla küçülür (CUBIC'teki gibi 0,7; Reno'nun 0,5'i Wi-Fi'nin
+/// tıkanıklık olmayan rastgele kayıplarında pencereyi gereksiz küçük tutuyordu: gerçek
+/// ölçümde RTT 10 ms, kayıp ‰10 iken 4 MB/sn, aynı bağlantıda TCP 12 MB/sn).
+pub const LOSS_BETA: f64 = 0.7;
+/// Tıkanıklıktan kaçınmada RTT başına bu kadar parça büyür (Reno'da 1).
+pub const CA_INCREASE: f64 = 4.0;
 /// Kontrol kanalı (`session::CHANNEL_CONTROL`); pencereden muaf.
 const CONTROL_CHANNEL: u8 = 0;
 /// Gönderilmeyi bekleyen + onay bekleyen verinin üst sınırı.
@@ -200,7 +206,7 @@ impl ArqSender {
         if !timeout && seq < self.recovery_seq {
             return;
         }
-        self.ssthresh = (self.cwnd / 2.0).max(MIN_CWND);
+        self.ssthresh = (self.cwnd * LOSS_BETA).max(MIN_CWND);
         self.cwnd = if timeout { MIN_CWND } else { self.ssthresh };
         self.recovery_seq = self.next_seq;
     }
@@ -361,7 +367,7 @@ impl ArqSender {
                 self.cwnd += if self.cwnd < self.ssthresh {
                     1.0
                 } else {
-                    1.0 / self.cwnd
+                    CA_INCREASE / self.cwnd
                 };
                 self.cwnd = self.cwnd.min(SEND_WINDOW as f64);
             }
@@ -829,7 +835,7 @@ mod tests {
         assert_eq!(s.cwnd(), 64);
         assert_eq!(s.poll_frames(40, usize::MAX).len(), 64);
         // 32..=95 içinde 40 ve 41 kayıp: 95'e kadar gelenler onaylanır → hızlı yeniden
-        // gönderim, pencere bir kez yarıya.
+        // gönderim, pencere bir kez LOSS_BETA ile küçülür.
         let before = s.cwnd;
         let mut bitmap = 0u64;
         for seq in 42..95u64 {
@@ -840,7 +846,7 @@ mod tests {
         s.on_ack(40, 95, 0, bitmap, 80);
         let acked_now = 8.0 + 1.0 + (42..95u64).filter(|q| 95 - 1 - q < 64).count() as f64;
         assert!(
-            (s.cwnd - (before + acked_now) / 2.0).abs() < 1.0,
+            (s.cwnd - (before + acked_now) * LOSS_BETA).abs() < 1.0,
             "{} {}",
             s.cwnd,
             before
