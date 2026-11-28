@@ -57,3 +57,45 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - working-directory: desktop
         run: cargo test
+
+  # Masaüstü uçtan uca testi (FAZ4-PLAN §5 madde 3): yerel hop-server + `hop` CLI'deki
+  # arkadaş; uygulama tauri-driver (WebDriver) ile xvfb'de sürülür. Ayrıntı: docs/DESKTOP.md
+  desktop-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e
+          workspaces: |
+            . -> target
+            desktop -> target
+      - name: Linux bağımlılıkları
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev webkit2gtk-driver xvfb
+      - name: tauri-driver
+        run: cargo install tauri-driver --version 2.1.0 --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/ui-src/package-lock.json
+      - working-directory: desktop/ui-src
+        run: npm ci && npm run build
+      - name: hop-server ve hop (CLI)
+        run: cargo build -p hop-server -p hop-cli
+      - name: Masaüstü uygulaması
+        working-directory: desktop
+        run: cargo build
+      - name: Uçtan uca senaryo
+        working-directory: desktop/e2e
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" npm test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: desktop-e2e
+          path: desktop/e2e/out/
+          if-no-files-found: ignore
