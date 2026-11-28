@@ -199,7 +199,12 @@ async function scenario(work) {
     },
   );
   await waitFor(`tauri-driver :${wdPort}`, () => tcpOpen(wdPort), 30_000);
-  session = await waitFor("WebDriver oturumu (uygulama açılıyor)", () => Session.start(`http://127.0.0.1:${wdPort}`, APP), STEP_MS);
+  // tauri-driver uygulamanın stdout'unu atar; kayıtları (tracing) görmek için küçük bir
+  // sarmalayıcı betikle out/app.log'a yönlendirilir.
+  const wrapper = join(work, "hop-desktop.sh");
+  const q = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+  writeFileSync(wrapper, `#!/bin/sh\nexec ${q(APP)} "$@" >>${q(join(OUT, "app.log"))} 2>&1\n`, { mode: 0o755 });
+  session = await waitFor("WebDriver oturumu (uygulama açılıyor)", () => Session.start(`http://127.0.0.1:${wdPort}`, wrapper), STEP_MS);
   log("uygulama açıldı");
 
   // 4) Kurulum: kimlik → başka sunucu → hesap.

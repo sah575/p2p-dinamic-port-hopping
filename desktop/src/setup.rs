@@ -166,6 +166,13 @@ pub async fn setup_status(state: St<'_>) -> Result<SetupDto, String> {
         dto.nickname = s.nickname.clone();
         return Ok(dto);
     }
+    if state.started.load(std::sync::atomic::Ordering::SeqCst) {
+        // Düğüm başlıyor (ör. "Hesap aç"tan hemen sonra): sunucuyu yoklamayız; aynı kimlikle
+        // ikinci bağlantı, sunucuda başlamakta olan düğümün bağlantısını düşürürdü. Düğüm
+        // çevrimiçi olunca arayüz `online` olayıyla ana ekrana geçer.
+        dto.registered = Some(true);
+        return Ok(dto);
+    }
     if has_identity && dto.has_server {
         // Hesap açık mı? Sunucuya kısa bir bağlantı.
         if let Ok(Ok(r)) =
