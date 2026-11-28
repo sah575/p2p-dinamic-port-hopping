@@ -251,6 +251,22 @@ export function filesOf(m: Model, peer: string): Xfer[] {
     .sort((a, b) => a.at_ms - b.at_ms);
 }
 
+export type TimelineItem =
+  | { kind: "msg"; key: string; at: number; m: Msg }
+  | { kind: "xfer"; key: string; at: number; x: Xfer };
+
+/** Mesajlar ve aktarımlar, zamana göre tek liste (eşit zamanda mesaj önce; kararlı). */
+export function timelineOf(messages: Msg[], xfers: Xfer[]): TimelineItem[] {
+  const items: TimelineItem[] = [
+    ...messages.map((m) => ({ kind: "msg" as const, key: "m" + m.id + m.dir, at: m.at_ms, m })),
+    ...xfers.map((x) => ({ kind: "xfer" as const, key: "x" + x.fid, at: x.at_ms, x })),
+  ];
+  return items
+    .map((it, i) => ({ it, i }))
+    .sort((a, b) => a.it.at - b.it.at || a.i - b.i)
+    .map(({ it }) => it);
+}
+
 /** Kartı kapat (bitmiş ya da başarısız aktarım). */
 export function dismissFile(m: Model, fid: string): Model {
   const files = { ...m.files };

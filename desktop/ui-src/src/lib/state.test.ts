@@ -12,6 +12,7 @@ import {
   sizeText,
   snippetOf,
   statusMark,
+  timelineOf,
 } from "./state";
 
 describe("olaylardan model", () => {
@@ -132,6 +133,21 @@ describe("olaylardan model", () => {
     [m] = apply(m, { type: "expired", peer: "A", ids: ["v1"] });
     expect(m.files.v1).toBeUndefined();
     expect(m.files.v2).toBeDefined();
+  });
+
+  it("mesajlar ve dosya/ses kartları tek zaman çizgisinde, sırayla", () => {
+    const msg = (id: string, at: number) => ({ id, dir: "in" as const, text: id, at_ms: at, status: null, reply: null, expires_ms: null });
+    const xf = (fid: string, at: number) => ({
+      fid, peer: "A", file: fid, size: 1, done: 0, incoming: true, kind: "file" as const,
+      state: "done" as const, path: null, reason: null, at_ms: at,
+    });
+    // Dosya, sonradan yazılan mesajların ÜSTÜNDE kalmalı (gerçek denemede en altta görünüyordu).
+    const t = timelineOf([msg("eski", 10), msg("uyku1", 300), msg("uyku2", 400)], [xf("dosya", 100), xf("ses", 200)]);
+    expect(t.map((i) => (i.kind === "msg" ? i.m.id : i.x.fid))).toEqual(["eski", "dosya", "ses", "uyku1", "uyku2"]);
+    // Eşit zamanda mesaj önce; anahtarlar tekil.
+    const e = timelineOf([msg("m", 5)], [xf("f", 5)]);
+    expect(e.map((i) => i.kind)).toEqual(["msg", "xfer"]);
+    expect(new Set(t.map((i) => i.key)).size).toBe(t.length);
   });
 
   it("süresi dolan mesajlar listeden kalkar; kalan süre metni", () => {

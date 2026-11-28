@@ -57,7 +57,8 @@
         <button class="contact" class:sel={c.peer_id === model.selected} onclick={() => onSelect(c.peer_id)}>
           <span class="dot" class:on={online}></span>
           <span class="name">{c.name}</span>
-          {#if path}<span class="path" class:relay={path.kind === "relay"}>{path.kind === "relay" ? "relay" : "P2P"}</span>{/if}
+          {#if path?.reconnecting != null}<span class="path reconnect" title="Bağlantı yeniden kuruluyor">↻</span>
+          {:else if path}<span class="path" class:relay={path.kind === "relay"}>{path.kind === "relay" ? "relay" : "P2P"}</span>{/if}
           {#if model.unread[c.peer_id]}<span class="badge">{model.unread[c.peer_id]}</span>{/if}
         </button>
       </li>
@@ -87,6 +88,7 @@
   .dot.on { background: var(--ok); box-shadow: 0 0 6px rgba(22, 163, 74, 0.7); }
   .path { font: 600 9px var(--mono); padding: 2px 5px; border-radius: 5px; background: rgba(22, 163, 74, 0.15); color: #4ade80; }
   .path.relay { background: rgba(217, 119, 6, 0.15); color: #fbbf24; }
+  .path.reconnect { background: rgba(239, 68, 68, 0.15); color: #f87171; }
   .badge { min-width: 18px; padding: 1px 6px; border-radius: 9px; background: var(--red); color: #fff; font-size: 11px; text-align: center; }
   .empty { padding: 10px; font-size: 13px; }
 </style>

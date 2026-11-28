@@ -10,6 +10,7 @@
     sizeText,
     snippetOf,
     statusMark,
+    timelineOf,
     timeText,
     type Model,
     type Xfer,
@@ -110,6 +111,8 @@
 
   // Dosya aktarımları (Faz 5.6).
   const xfers = $derived(contact ? filesOf(model, contact.peer_id) : []);
+  // Mesajlar ve dosya/ses kartları tek zaman çizgisinde (gönderildikleri sırayla).
+  const timeline = $derived(timelineOf(model.messages, xfers));
   let accepting = $state<Set<string>>(new Set());
   let dragOver = $state(false);
 
@@ -380,106 +383,107 @@
     <PathPanel {path} {online} />
 
     <ol bind:this={list} aria-label="Mesajlar">
-      {#each model.messages as m (m.id + m.dir)}
-        <li
-          class={m.dir}
-          class:flash={flashId === m.id}
-          class:picked={picked.has(m.id)}
-          class:selecting
-          data-id={m.id}
-          oncontextmenu={(e) => openMenu(e, m)}
-          onpointerdown={(e) => pressStart(e, m)}
-          onpointerup={pressEnd}
-          onpointerleave={pressEnd}
-        >
-          {#if selecting && canReply(m)}
-            <label class="pick">
-              <input type="checkbox" checked={picked.has(m.id)} onchange={() => togglePick(m)} aria-label="Mesajı seç" />
-              seç
-            </label>
-          {/if}
-          {#if m.reply}
-            {@const who = quoteAuthor(m.reply.id, model.messages, contact.name)}
-            <button class="quote" type="button" onclick={() => jumpTo(m.reply!.id)} title="Asıl mesaja git">
-              {#if who}<span class="who">{who}</span>{/if}
-              <span class="snip">{m.reply.snippet}</span>
-            </button>
-          {/if}
-          <span class="text">{m.text}</span>
-          <span class="meta">
-            {#if archived.has(m.id)}<span class="star" title="Arşivde (bu cihazda kalır)">★</span>{/if}
-            {#if m.expires_ms != null}<span class="ttl" title="Bu kadar süre sonra iki tarafta da silinir">⏱ {remainingText(m.expires_ms, now)}</span>{/if}
-            {timeText(m.at_ms)} {m.dir === "out" ? statusMark(m.status) : ""}
-          </span>
-          {#if canReply(m) && !selecting}
-            <button class="reply-btn" type="button" onclick={() => startReply(m)} aria-label="Yanıtla" title="Yanıtla">↩</button>
-          {/if}
-        </li>
-      {:else}
-        {#if !xfers.length}
-        <li class="none muted">
-          Henüz mesaj yok. Mesajlar uçtan uca şifreli ve sunucuda tutulmaz; teslimden sonra (Ayarlar'daki süre kadar)
-          iki tarafta da silinir, uygulamadan çıkınca da silinir. Karşı tarafın ekran görüntüsü almasını engellemez.
-          Bir mesajı yanıtlamak için üzerine sağ tıkla ya da basılı tut. Dosya göndermek için 📎'ye bas ya da pencereye sürükle.
-        </li>
-        {/if}
-      {/each}
-      {#each xfers as x (x.fid)}
-        {#if x.kind === "voice"}
-          <li class="voice {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
-            <div class="frow">
-              <span class="ficon" aria-hidden="true">🎤</span>
-              <span class="fname">Sesli mesaj · {voiceLen(x.size)}</span>
-            </div>
-            {#if x.state === "done"}
-              {#if voiceUrls[x.fid]}
-                <!-- svelte-ignore a11y_media_has_caption -->
-                <audio controls autoplay src={voiceUrls[x.fid]}></audio>
-              {:else}
-                <button class="ghost" onclick={() => play(x)}>▶ Dinle</button>
+      {#each timeline as t (t.key)}
+        {#if t.kind === "msg"}
+          {@const m = t.m}
+            <li
+              class={m.dir}
+              class:flash={flashId === m.id}
+              class:picked={picked.has(m.id)}
+              class:selecting
+              data-id={m.id}
+              oncontextmenu={(e) => openMenu(e, m)}
+              onpointerdown={(e) => pressStart(e, m)}
+              onpointerup={pressEnd}
+              onpointerleave={pressEnd}
+            >
+              {#if selecting && canReply(m)}
+                <label class="pick">
+                  <input type="checkbox" checked={picked.has(m.id)} onchange={() => togglePick(m)} aria-label="Mesajı seç" />
+                  seç
+                </label>
               {/if}
-            {:else if x.state === "failed"}
-              <span class="fsize">{x.reason}</span>
-            {:else}
-              <span class="fsize">{x.incoming ? "alınıyor…" : "gönderiliyor…"}</span>
-            {/if}
-          </li>
-        {:else}
-        <li class="file {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
-          <div class="frow">
-            <span class="ficon" aria-hidden="true">📎</span>
-            <div class="fmeta">
-              <span class="fname">{x.file}</span>
-              <span class="fsize">
-                {#if x.state === "offered"}{sizeText(x.size)} · göndermek istiyor
-                {:else if x.state === "waiting"}{sizeText(x.size)} · karşının kabulü bekleniyor
-                {:else if x.state === "active"}{sizeText(x.done)} / {sizeText(x.size)}
-                {:else if x.state === "done"}{sizeText(x.size)} · {x.incoming ? "İndirilenler'e kaydedildi" : "karşıya ulaştı ve doğrulandı"}
-                {:else}{x.reason}{/if}
+              {#if m.reply}
+                {@const who = quoteAuthor(m.reply.id, model.messages, contact.name)}
+                <button class="quote" type="button" onclick={() => jumpTo(m.reply!.id)} title="Asıl mesaja git">
+                  {#if who}<span class="who">{who}</span>{/if}
+                  <span class="snip">{m.reply.snippet}</span>
+                </button>
+              {/if}
+              <span class="text">{m.text}</span>
+              <span class="meta">
+                {#if archived.has(m.id)}<span class="star" title="Arşivde (bu cihazda kalır)">★</span>{/if}
+                {#if m.expires_ms != null}<span class="ttl" title="Bu kadar süre sonra iki tarafta da silinir">⏱ {remainingText(m.expires_ms, now)}</span>{/if}
+                {timeText(m.at_ms)} {m.dir === "out" ? statusMark(m.status) : ""}
               </span>
-            </div>
-          </div>
-          {#if x.state === "active" || (x.state === "offered" && accepting.has(x.fid))}
-            <progress max={x.size} value={x.done} aria-label="Aktarım ilerlemesi"></progress>
-          {/if}
-          <div class="factions">
-            {#if x.state === "offered" && !accepting.has(x.fid)}
-              <button onclick={() => acceptX(x)}>Kabul et</button>
-              <button class="ghost" onclick={() => act(() => api.rejectFile(x.peer, x.fid))}>Reddet</button>
-            {:else if x.state === "waiting" || x.state === "active" || accepting.has(x.fid)}
-              {#if x.state !== "done" && x.state !== "failed"}
-                <button class="ghost" onclick={() => act(() => api.cancelFile(x.peer, x.fid))}>İptal</button>
+              {#if canReply(m) && !selecting}
+                <button class="reply-btn" type="button" onclick={() => startReply(m)} aria-label="Yanıtla" title="Yanıtla">↩</button>
               {/if}
+            </li>
+        {:else}
+          {@const x = t.x}
+            {#if x.kind === "voice"}
+              <li class="voice {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
+                <div class="frow">
+                  <span class="ficon" aria-hidden="true">🎤</span>
+                  <span class="fname">Sesli mesaj · {voiceLen(x.size)}</span>
+                </div>
+                {#if x.state === "done"}
+                  {#if voiceUrls[x.fid]}
+                    <!-- svelte-ignore a11y_media_has_caption -->
+                    <audio controls autoplay src={voiceUrls[x.fid]}></audio>
+                  {:else}
+                    <button class="ghost" onclick={() => play(x)}>▶ Dinle</button>
+                  {/if}
+                {:else if x.state === "failed"}
+                  <span class="fsize">{x.reason}</span>
+                {:else}
+                  <span class="fsize">{x.incoming ? "alınıyor…" : "gönderiliyor…"}</span>
+                {/if}
+              </li>
+            {:else}
+            <li class="file {x.incoming ? 'in' : 'out'}" class:failed={x.state === "failed"}>
+              <div class="frow">
+                <span class="ficon" aria-hidden="true">📎</span>
+                <div class="fmeta">
+                  <span class="fname">{x.file}</span>
+                  <span class="fsize">
+                    {#if x.state === "offered"}{sizeText(x.size)} · göndermek istiyor
+                    {:else if x.state === "waiting"}{sizeText(x.size)} · karşının kabulü bekleniyor
+                    {:else if x.state === "active"}{sizeText(x.done)} / {sizeText(x.size)}
+                    {:else if x.state === "done"}{sizeText(x.size)} · {x.incoming ? "İndirilenler'e kaydedildi" : "karşıya ulaştı ve doğrulandı"}
+                    {:else}{x.reason}{/if}
+                  </span>
+                </div>
+              </div>
+              {#if x.state === "active" || (x.state === "offered" && accepting.has(x.fid))}
+                <progress max={x.size} value={x.done} aria-label="Aktarım ilerlemesi"></progress>
+              {/if}
+              <div class="factions">
+                {#if x.state === "offered" && !accepting.has(x.fid)}
+                  <button onclick={() => acceptX(x)}>Kabul et</button>
+                  <button class="ghost" onclick={() => act(() => api.rejectFile(x.peer, x.fid))}>Reddet</button>
+                {:else if x.state === "waiting" || x.state === "active" || accepting.has(x.fid)}
+                  {#if x.state !== "done" && x.state !== "failed"}
+                    <button class="ghost" onclick={() => act(() => api.cancelFile(x.peer, x.fid))}>İptal</button>
+                  {/if}
+                {/if}
+                {#if x.state === "done" && x.incoming && x.path}
+                  <button class="ghost" onclick={() => act(() => api.revealFile(x.path!))}>Klasörde göster</button>
+                {/if}
+                {#if x.state === "done" || x.state === "failed"}
+                  <button class="ghost" onclick={() => onDismissFile(x.fid)} aria-label="Kartı kapat">✕</button>
+                {/if}
+              </div>
+            </li>
             {/if}
-            {#if x.state === "done" && x.incoming && x.path}
-              <button class="ghost" onclick={() => act(() => api.revealFile(x.path!))}>Klasörde göster</button>
-            {/if}
-            {#if x.state === "done" || x.state === "failed"}
-              <button class="ghost" onclick={() => onDismissFile(x.fid)} aria-label="Kartı kapat">✕</button>
-            {/if}
-          </div>
-        </li>
         {/if}
+      {:else}
+      <li class="none muted">
+        Henüz mesaj yok. Mesajlar uçtan uca şifreli ve sunucuda tutulmaz; teslimden sonra (Ayarlar'daki süre kadar)
+        iki tarafta da silinir, uygulamadan çıkınca da silinir. Karşı tarafın ekran görüntüsü almasını engellemez.
+        Bir mesajı yanıtlamak için üzerine sağ tıkla ya da basılı tut. Dosya göndermek için 📎'ye bas ya da pencereye sürükle.
+      </li>
       {/each}
     </ol>
 
