@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -70,6 +71,13 @@ import hop.app.UiState
 @Composable
 fun HopRoot(vm: AppVm) {
     val ui by vm.ui.collectAsStateWithLifecycle()
+    // Seçili sekme, üstüne açılan ekranlardan (sohbet, arşiv) dönünce korunsun.
+    var tab by rememberSaveable { mutableStateOf(Tab.Chats) }
+    // Tek bildirim alanı (bütün ekranların üstünde): ekran değişse de bildirim bir kez görünür.
+    val snack = remember { SnackbarHostState() }
+    LaunchedEffect(ui.toast) {
+        ui.toast?.let { snack.showSnackbar(it); vm.clearToast() }
+    }
     HopTheme {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             when (val s = ui.screen) {
@@ -80,8 +88,17 @@ fun HopRoot(vm: AppVm) {
                     onSetServer = vm::setServer,
                     onRegister = vm::register,
                 )
-                Screen.Main -> MainScreen(ui, vm)
+                Screen.Main -> when (val r = ui.route) {
+                    hop.app.Route.Tabs -> MainScreen(ui, vm, tab) { tab = it }
+                    is hop.app.Route.ChatWith -> ChatScreen(ui, r.peer, vm)
+                    is hop.app.Route.Detail -> DetailScreen(ui, vm)
+                    hop.app.Route.Archive -> ArchiveScreen(ui, vm)
+                }
             }
+            SnackbarHost(
+                snack,
+                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 88.dp).testTag("snack"),
+            )
         }
     }
 }
@@ -90,12 +107,7 @@ private enum class Tab(val title: String) { Chats("Sohbetler"), Requests("Arkada
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScreen(ui: UiState, vm: AppVm) {
-    var tab by rememberSaveable { mutableStateOf(Tab.Chats) }
-    val snack = remember { SnackbarHostState() }
-    LaunchedEffect(ui.toast) {
-        ui.toast?.let { snack.showSnackbar(it); vm.clearToast() }
-    }
+private fun MainScreen(ui: UiState, vm: AppVm, tab: Tab, onTab: (Tab) -> Unit) {
     val incoming = ui.requests.count { it.incoming }
     Scaffold(
         topBar = {
@@ -120,7 +132,7 @@ private fun MainScreen(ui: UiState, vm: AppVm) {
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
                         selected = tab == t,
-                        onClick = { tab = t },
+                        onClick = { onTab(t) },
                         label = { Text(t.title) },
                         modifier = Modifier.testTag("tab-${t.name}"),
                         icon = {
@@ -136,13 +148,12 @@ private fun MainScreen(ui: UiState, vm: AppVm) {
                 }
             }
         },
-        snackbarHost = { SnackbarHost(snack) },
     ) { pad ->
         Box(Modifier.padding(pad)) {
             when (tab) {
-                Tab.Chats -> ChatsTab(ui, onOpen = { vm.toast("Sohbet ekranı bir sonraki sürümde (6.3)") })
+                Tab.Chats -> ChatsTab(ui, onOpen = { vm.openChat(it.peer_id) })
                 Tab.Requests -> RequestsTab(ui, vm)
-                Tab.Settings -> SettingsTab(ui, vm::saveSettings)
+                Tab.Settings -> SettingsTab(ui, vm)
             }
         }
     }
@@ -177,7 +188,11 @@ private fun ChatsTab(ui: UiState, onOpen: (ContactDto) -> Unit) {
                 headlineContent = { Text(c.name + if (c.verified) "  ✓" else "") },
                 supportingContent = { Text(c.nickname?.let { "@$it" } ?: c.peer_id.take(12), style = MaterialTheme.typography.bodySmall) },
                 leadingContent = { Dot(c.online) },
-                trailingContent = { Text(if (c.online) "çevrimiçi" else "çevrimdışı", style = MaterialTheme.typography.labelSmall) },
+                trailingContent = {
+                    val n = ui.chat.unread[c.peer_id] ?: 0
+                    if (n > 0) Badge(Modifier.testTag("unread-${c.name}")) { Text("$n") }
+                    else Text(if (c.online) "çevrimiçi" else "çevrimdışı", style = MaterialTheme.typography.labelSmall)
+                },
                 modifier = Modifier.clickable { onOpen(c) }.testTag("contact-${c.name}"),
             )
             HorizontalDivider()
@@ -255,7 +270,16 @@ private fun PendingRow(p: PendingDto, busy: Boolean, vm: AppVm) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsTab(ui: UiState, onSave: (Settings) -> Unit) {
+private fun SettingsTab(ui: UiState, vm: AppVm) {
+    val onSave: (Settings) -> Unit = vm::saveSettings
+    var deleting by rememberSaveable { mutableStateOf(false) }
+    if (deleting) {
+        DeleteAccountDialog(
+            expected = ui.status?.nickname ?: ui.status?.peer_id,
+            busy = ui.busy, error = ui.error,
+            onDelete = vm::deleteAccount, onDismiss = { deleting = false },
+        )
+    }
     val s = ui.settings
     var interval by remember(s.interval_s) { mutableFloatStateOf(s.interval_s.toFloat()) }
     var ttl by remember(s.msg_ttl_min) { mutableIntStateOf(s.msg_ttl_min) }
@@ -289,6 +313,7 @@ private fun SettingsTab(ui: UiState, onSave: (Settings) -> Unit) {
         )
         SwitchRow("Bildirimler", s.notifications) { onSave(s.copy(notifications = it)) }
         SwitchRow("Bildirimde mesaj içeriği", s.preview) { onSave(s.copy(preview = it)) }
+        OutlinedButton(onClick = vm::openArchive, modifier = Modifier.testTag("open-archive")) { Text("★ Arşiv") }
         HorizontalDivider()
         Text("Hakkında", style = MaterialTheme.typography.titleMedium)
         ui.info?.let { i ->
@@ -297,6 +322,10 @@ private fun SettingsTab(ui: UiState, onSave: (Settings) -> Unit) {
             Info("Kimlik", i.peer_id ?: "—")
             Info("Sunucu", i.server ?: "—")
             Info("Anahtar deposu", i.key_store ?: "—")
+        }
+        HorizontalDivider()
+        OutlinedButton(onClick = { deleting = true }, modifier = Modifier.testTag("delete-account")) {
+            Text("Hesabı sil", color = MaterialTheme.colorScheme.error)
         }
     }
 }

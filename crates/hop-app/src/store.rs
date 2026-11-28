@@ -47,7 +47,10 @@ impl KeyStore {
     pub fn describe(self) -> &'static str {
         match self {
             KeyStore::File => "dosya (0600)",
+            #[cfg(not(target_os = "android"))]
             KeyStore::Keyring => "işletim sisteminin anahtar zinciri",
+            #[cfg(target_os = "android")]
+            KeyStore::Keyring => "Android Keystore (donanımda, dışa verilemez)",
         }
     }
 }

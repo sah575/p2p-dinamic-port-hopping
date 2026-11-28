@@ -92,3 +92,34 @@ fun SetupDto.step(): SetupStep = when {
 
 /** Sunucunun kabul ettiği kullanıcı adı: 3–20 karakter, küçük harf, rakam, `_`. */
 fun nicknameOk(s: String): Boolean = Regex("^[a-z0-9_]{3,20}$").matches(s.trim().lowercase())
+
+@Serializable
+data class DetailDto(
+    val name: String,
+    val peer_id: String,
+    val nickname: String? = null,
+    val verified: Boolean,
+    /** "qr", "server", "pair", "manual", "unknown". */
+    val source: String,
+    val safety_number: String,
+)
+
+@Serializable
+data class ArchDto(
+    val peer: String,
+    val name: String,
+    val id: String,
+    val dir: String,
+    val text: String,
+    val at_ms: Long,
+    val archived_ms: Long,
+    val reply: Reply? = null,
+)
+
+fun sourceText(s: String): String = when (s) {
+    "qr" -> "QR ile eşleşme"
+    "server" -> "sunucu (kullanıcı adı)"
+    "pair" -> "yüz yüze eşleşme"
+    "manual" -> "elle eklendi"
+    else -> "bilinmiyor"
+}

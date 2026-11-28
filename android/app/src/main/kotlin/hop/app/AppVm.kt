@@ -17,7 +17,23 @@ sealed interface Screen {
     data object Main : Screen
 }
 
+/** Ana ekrandaki gezinme (sekmeler + üstüne açılan ekranlar). */
+sealed interface Route {
+    data object Tabs : Route
+    data class ChatWith(val peer: String) : Route
+    data class Detail(val peer: String) : Route
+    data object Archive : Route
+}
+
 data class UiState(
+    val route: Route = Route.Tabs,
+    val chat: Chat = Chat(),
+    /** Açık sohbetin arşivlenmiş mesaj kimlikleri (★). */
+    val archived: Set<String> = emptySet(),
+    val detail: DetailDto? = null,
+    val archive: List<ArchDto> = emptyList(),
+    val sending: Boolean = false,
+    val connecting: Boolean = false,
     val screen: Screen = Screen.Loading,
     val busy: Boolean = false,
     val error: String? = null,
@@ -48,6 +64,8 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     }
 
     private fun onEvent(e: Event) {
+        val (chat, note) = _ui.value.chat.apply(e)
+        _ui.update { it.copy(chat = chat, toast = note ?: it.toast) }
         when (e.type) {
             "online", "server_lost", "stopped" -> {
                 if (e.type == "online" && _ui.value.screen !is Screen.Main) {
@@ -56,6 +74,11 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                 refreshAll()
             }
             "presence", "friend_added", "friend_request" -> refreshAll()
+            // Kuyruktaki mesajların durumu (⏳ → ✓) bu olaylarda değişir.
+            "session_up", "session_down", "delivering" -> {
+                val p = e.body["peer"]?.toString()?.trim('"')
+                if (p != null && p == _ui.value.chat.selected) viewModelScope.launch { runCatching { reloadHistory(p) } }
+            }
             "warning" -> e.body["text"]?.toString()?.trim('"')?.let { t -> _ui.update { it.copy(toast = t) } }
         }
     }
@@ -147,6 +170,110 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     fun saveSettings(s: Settings) = act {
         _ui.update { it.copy(settings = s) }
         hop.call<Int>("set_settings") { put("settings", hop.json.encodeToJsonElement(Settings.serializer(), s)) }
+    }
+
+    // ------------------------------------------------------------ sohbet
+
+    fun openChat(peer: String) {
+        _ui.update { it.copy(route = Route.ChatWith(peer), archived = emptySet()) }
+        viewModelScope.launch {
+            try {
+                val h: List<Msg> = hop.call("history") { put("peer", peer) }
+                _ui.update { it.copy(chat = it.chat.select(peer, h)) }
+            } catch (e: HopError) {
+                _ui.update { it.copy(chat = it.chat.select(peer, emptyList()), toast = e.message) }
+            }
+            runCatching { hop.call<List<String>>("archive_ids") { put("peer", peer) } }
+                .onSuccess { ids -> _ui.update { it.copy(archived = ids.toSet()) } }
+        }
+    }
+
+    fun back() {
+        _ui.update {
+            when (it.route) {
+                is Route.Detail -> it.copy(route = Route.ChatWith((it.route as Route.Detail).peer), detail = null)
+                else -> it.copy(route = Route.Tabs, chat = it.chat.close())
+            }
+        }
+    }
+
+    /** Gönderir; giden mesajın durumu için geçmiş yeniden okunur (masaüstündeki gibi). */
+    fun send(peer: String, text: String, reply: Msg?, name: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        viewModelScope.launch {
+            _ui.update { it.copy(sending = true) }
+            try {
+                val r: String = hop.call("send") {
+                    put("peer", peer); put("text", t)
+                    if (reply != null) put("reply", kotlinx.serialization.json.buildJsonObject { put("id", reply.id); put("text", reply.text) })
+                }
+                if (r == "queued") _ui.update { it.copy(toast = "$name çevrimdışı; mesaj kuyrukta, çevrimiçi olunca gidecek") }
+                reloadHistory(peer)
+            } catch (e: HopError) {
+                _ui.update { it.copy(toast = e.message) }
+            } finally {
+                _ui.update { it.copy(sending = false) }
+            }
+        }
+    }
+
+    private suspend fun reloadHistory(peer: String) {
+        val h: List<Msg> = hop.call("history") { put("peer", peer) }
+        _ui.update { if (it.chat.selected == peer) it.copy(chat = it.chat.select(peer, h)) else it }
+    }
+
+    /** Canlı sohbet oturumu kurar (port değiştiren bağlantı). */
+    fun connect(peer: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(connecting = true) }
+            try {
+                hop.run("connect") { put("peer", peer) }
+            } catch (e: HopError) {
+                _ui.update { it.copy(toast = e.message) }
+            } finally {
+                _ui.update { it.copy(connecting = false) }
+            }
+        }
+    }
+
+    fun archive(peer: String, ids: List<String>) = act {
+        val n: Int = hop.call("archive_add") {
+            put("peer", peer)
+            put("ids", kotlinx.serialization.json.JsonArray(ids.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+        }
+        _ui.update { it.copy(archived = it.archived + ids, toast = if (n > 0) "★ $n mesaj arşivlendi (yalnızca bu cihazda)" else "Zaten arşivde") }
+    }
+
+    fun openDetail(peer: String) = act {
+        val d: DetailDto = hop.call("contact_detail") { put("peer_id", peer) }
+        _ui.update { it.copy(route = Route.Detail(peer), detail = d) }
+    }
+
+    fun setVerified(peer: String, verified: Boolean) = act {
+        hop.run("set_verified") { put("peer_id", peer); put("verified", verified) }
+        _ui.update { it.copy(detail = it.detail?.copy(verified = verified)) }
+        refreshAll()
+    }
+
+    fun openArchive() = act {
+        val a: List<ArchDto> = hop.call("archive_list")
+        _ui.update { it.copy(route = Route.Archive, archive = a) }
+    }
+
+    fun archiveRemove(item: ArchDto) = act {
+        hop.call<Int>("archive_remove") {
+            put("peer", item.peer)
+            put("ids", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive(item.id))))
+        }
+        _ui.update { it.copy(archive = it.archive - item) }
+    }
+
+    /** Hesabı sunucuda, sonra bu cihazda siler; kurulum ekranına döner. */
+    fun deleteAccount(confirm: String) = act {
+        hop.call<List<String>>("delete_account") { put("confirm", confirm) }
+        _ui.update { UiState(toast = "Hesap silindi") }
+        loadSetup()
     }
 
     fun clearToast() = _ui.update { it.copy(toast = null) }
