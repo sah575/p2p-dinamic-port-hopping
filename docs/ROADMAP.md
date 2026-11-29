@@ -125,4 +125,4 @@ Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ 
 
 | # | Karar | Spec |
 |---|---|---|
-| 36 | Açık kararlar K1–K6 (TCP'nin kalması, QUIC, adım başı STUN, kişi listesi, sunucu alan adı, lisans) | §17 |
+| 36 | Açık kararlar: K1–K4 ✅ (2026-11-29); **K5** alan adı Aralık başında alınacak; **K6** depo şimdilik gizli | §17 |

@@ -526,14 +526,14 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 
 ## 17. Açık kararlar
 
-| # | Soru | Öneri |
+| # | Soru | Karar / durum |
 |---|---|---|
-| K1 | TCP v2'de kalsın mı? (WAN'da P2P TCP pratikte çalışmıyor) | **Kalsın, sadece doğrudan yollarda.** Projenin TCP/UDP geçişi kimliği korunur |
-| K2 | QUIC kullanılsın mı? | v2.0'da hayır; iki tarafın da adresi değiştiği için QUIC bağlantı taşıma özelliği bu modele tam oturmuyor. Kendi ince ARQ katmanımız yeterli |
-| K3 | Adım başı STUN (sunucu portları görür) mi, gizlilik için daha seyrek mi? | Port koruyan NAT'ta atla, diğerlerinde her adımda yap |
-| K4 | Rendezvous kişi listesi tutsun mu (spam'e karşı izin listesi)? | v2.0'da hayır; alıcı tanımadığı PeerId'den gelen blobu atar |
-| K5 | Sunucu alan adı ve TLS sertifikası | Sunucu bilgileri netleşince |
-| K6 | Lisans / depo açıklığı | Kullanıcı kararı |
+| K1 | TCP v2'de kalsın mı? (WAN'da P2P TCP pratikte çalışmıyor) | ✅ **Karar (2026-11-24):** kalır, yalnızca doğrudan yollarda (LAN, global IPv6); NAT ve relay yollarında UDP. Projenin TCP/UDP geçişi kimliği korunur |
+| K2 | QUIC kullanılsın mı? | ✅ **Karar (2026-11-24):** hayır. İki tarafın da adresi kasıtlı değiştiği için QUIC'in bağlantı taşıma özelliği bu modele oturmuyor; kendi ince ARQ katmanımız yeterli |
+| K3 | Adım başı STUN (sunucu portları görür) mi, gizlilik için daha seyrek mi? | ✅ **Karar (2026-11-24):** NAT türüne göre — port koruyanda atla, cone'da her adımda, simetrikte relay/prflx. Ağ değişince NAT yeniden ölçülür (Faz 6.4) |
+| K4 | Rendezvous kişi listesi tutsun mu (spam'e karşı izin listesi)? | ✅ **Karar (2026-11-29):** öneriden sıkı uygulandı — hesap yalnızca davet koduyla (kapalı sunucu), sinyal ve uyandırma yalnızca **arkadaşlar** arasında, arkadaşlık/arama/uyandırma/kimlik doğrulama hız sınırlı (Faz 2, 6.6). Yabancı biri bağlantı isteği bile gönderemez |
+| K5 | Sunucu alan adı ve TLS sertifikası | ⏳ **Ertelendi:** alan adı **Aralık 2026 başında** alınacak. O zamana kadar IP (`188.132.198.43:443`) + kendi imzalı sertifika ve uygulamaya gömülü parmak izi (pinning, K10). Alan adına geçişte parmak izi doğrulaması sürer; sunucu taşınırsa yalnızca DNS değişir |
+| K6 | Lisans / depo açıklığı | ⏳ **Şimdilik (2026-11-29):** depo **gizli** kalır, lisans yok (tüm hakları saklı). Açılırsa önce git geçmişi gizli bilgi için taranır ve lisans seçilir |
 
 ## 18. Doğrulama ve test planı
 - **Test vektörleri:** Sabit `S` için `port/leader/proto_roll/anahtar` çıktıları dosyada tutulur; her platform aynı sonucu üretmeli.
