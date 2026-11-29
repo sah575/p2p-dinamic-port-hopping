@@ -125,4 +125,4 @@ Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ 
 
 | # | Karar | Spec |
 |---|---|---|
-| 36 | Açık kararlar: K1–K4 ✅ (2026-11-29); **K5** alan adı Aralık başında alınacak; **K6** depo şimdilik gizli | §17 |
+| 36 | Açık kararlar: K1–K4 ✅ (2026-11-29); **K5** alan adı Aralık başında alınacak; **K6** lisans MIT OR Apache-2.0 (açılmaya hazır) | §17 |

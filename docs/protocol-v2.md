@@ -533,7 +533,7 @@ Saldırganın gördüğü yüzey sunucudaki relay portudur; o da adım başı de
 | K3 | Adım başı STUN (sunucu portları görür) mi, gizlilik için daha seyrek mi? | ✅ **Karar (2026-11-24):** NAT türüne göre — port koruyanda atla, cone'da her adımda, simetrikte relay/prflx. Ağ değişince NAT yeniden ölçülür (Faz 6.4) |
 | K4 | Rendezvous kişi listesi tutsun mu (spam'e karşı izin listesi)? | ✅ **Karar (2026-11-29):** öneriden sıkı uygulandı — hesap yalnızca davet koduyla (kapalı sunucu), sinyal ve uyandırma yalnızca **arkadaşlar** arasında, arkadaşlık/arama/uyandırma/kimlik doğrulama hız sınırlı (Faz 2, 6.6). Yabancı biri bağlantı isteği bile gönderemez |
 | K5 | Sunucu alan adı ve TLS sertifikası | ⏳ **Ertelendi:** alan adı **Aralık 2026 başında** alınacak. O zamana kadar IP (`188.132.198.43:443`) + kendi imzalı sertifika ve uygulamaya gömülü parmak izi (pinning, K10). Alan adına geçişte parmak izi doğrulaması sürer; sunucu taşınırsa yalnızca DNS değişir |
-| K6 | Lisans / depo açıklığı | ⏳ **Şimdilik (2026-11-29):** depo **gizli** kalır, lisans yok (tüm hakları saklı). Açılırsa önce git geçmişi gizli bilgi için taranır ve lisans seçilir |
+| K6 | Lisans / depo açıklığı | ✅ **Karar (2026-11-29):** lisans **MIT OR Apache-2.0** (Rust ekosisteminin alışkanlığı; herkes her amaçla kullanabilir). Açmadan önce geçmiş tarandı: sır yok; gerçek IP adresleri belgeleme aralıklarıyla değiştirildi, commit e-postası GitHub gizli adresine çevrildi. Depoyu herkese açmak kullanıcının kararı |
 
 ## 18. Doğrulama ve test planı
 - **Test vektörleri:** Sabit `S` için `port/leader/proto_roll/anahtar` çıktıları dosyada tutulur; her platform aynı sonucu üretmeli.

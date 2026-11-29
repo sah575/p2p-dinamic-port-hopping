@@ -1,8 +1,21 @@
-# P2P Dinamik Port Hopping — v2 (Rust)
+<p align="center"><img src="assets/icon/hop4z-macos-1024.png" width="128" alt="hop4z"></p>
+
+# hop4z — P2P dinamik port hopping
 
 İki cihaz arasında uçtan uca şifreli mesajlaşma. Kullanılan port, zaman adımlarına göre
-dışarıdan tahmin edilemeyecek şekilde sürekli değişir (Moving Target Defense).
-LAN'da ve WAN'da (NAT arkası, mobil veri) çalışması hedeflenir.
+dışarıdan tahmin edilemeyecek şekilde sürekli değişir (Moving Target Defense). Mesajlar
+sunucudan geçmez ve sunucuda tutulmaz; sunucu yalnızca tanışma (kullanıcı adı → anahtar) ve
+bağlantı kurulumu içindir. LAN'da ve WAN'da (NAT arkası, mobil veri, relay) çalışır.
+
+Çankaya Üniversitesi bitirme projesi; **araştırma prototipi**. Masaüstü (macOS, Linux),
+Android, komut satırı ve sunucu aynı Rust çekirdeğini kullanır. Örnek sunucu davetle kayıt
+alır.
+
+- Uçtan uca şifreleme: Noise IK/XX el sıkışması, ChaCha20-Poly1305, kesintisiz anahtar yenileme
+- Port hopping: senkron çizelge, make-before-break geçiş, koordineli acil durum portu
+- NAT geçişi: STUN, hole punching, NAT türüne göre adım başı ölçüm, TURN relay
+- Mesajlaşma: süreli (iz bırakmayan) mesajlar, yanıt, yerel şifreli arşiv, P2P dosya ve sesli mesaj
+- Android: arka plan servisi, FCM ile içeriksiz uyandırma, Keystore'da kimlik
 
 Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [docs/ROADMAP.md](docs/ROADMAP.md) · Faz 2 planı: [docs/FAZ2-PLAN.md](docs/FAZ2-PLAN.md) · Ölçümler (v1 ↔ v2): [docs/BENCHMARK.md](docs/BENCHMARK.md) · Fuzzing: [docs/FUZZING.md](docs/FUZZING.md)
 
@@ -14,6 +27,9 @@ Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [d
 | `crates/hop-net` | Ağ katmanı: UDP/TCP, STUN, hole punching, TURN relay, sinyal istemcisi |
 | `crates/hop-app` | Uygulama çekirdeği (arayüzden bağımsız): kişiler ve güven, çevrimdışı kuyruk, sunucu üzerinden oturum, çok oturumlu düğüm (`Node`); CLI ve masaüstü ortak |
 | `crates/hop-cli` | Komut satırı istemcisi (`hop`), `hop-app` üzerinde ince kabuk |
+| `crates/hop-service` | Arayüz komutları ve olaylar (masaüstü ve Android ortak JSON sözleşmesi) |
+| `crates/hop-ffi` | Android bağlamaları (UniFFI → Kotlin) |
+| `android/` | Android uygulaması (Kotlin + Jetpack Compose): [docs/ANDROID.md](docs/ANDROID.md) |
 | `desktop/` | Masaüstü uygulaması (Tauri 2 + Svelte; ayrı workspace). Hazır paketler (`.dmg`, `.deb`, AppImage) ve kaynaktan derleme: [docs/DESKTOP.md](docs/DESKTOP.md) |
 | `crates/hop-proto` | Sunucu ↔ istemci ortak protokolü: JSON mesajları, TLS parmak izi sabitleme, WSS bağlantısı |
 | `crates/hop-server` | Rendezvous / sinyal sunucusu (`hop-server init / run / invite / fingerprint`) |
@@ -88,7 +104,7 @@ Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
 
 Sohbette `/status` anlık port/adım/ağ bilgisini gösterir. `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` ayarları iki tarafta birlikte değiştirir (karşı taraf kabul eder, 3 adım sonra yürürlüğe girer). `/help` tüm komutları listeler, `/quit` çıkış yapar. Oturum anahtarları 30 dakikada bir kesintisiz yenilenir (`--rekey-interval <sn>` ile değiştirilebilir). `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
 
-## Sunucu (Faz 2, yapım aşamasında)
+## Sunucu
 
 ```bash
 cargo build --release -p hop-server
@@ -123,21 +139,32 @@ hop account delete            # ne silineceğini gösterir; --yes ile hesap + bu
 
 Hesap silme geri alınamaz: sunucudaki hesap, arkadaşlıklar ve bekleyen istekler silinir, kullanıcı adı 30 gün kimseye verilmez; ardından bu cihazdaki kimlik, kişiler ve mesaj verileri silinir (sunucu ayarı kalır).
 
-Şu an doğrudan yollar kullanılır (aynı LAN ya da IPv6). İki taraf da IPv4 NAT arkasındaysa ve IPv6 yoksa bağlantı kurulamaz; hole punching ve TURN Faz 3'te.
+Doğrudan yol bulunamazsa (ör. iki taraf da operatör NAT'ı arkasında) sunucunun TURN relay'i kullanılır; içerik yine uçtan uca şifrelidir. Kurulum ve sertleştirme: [deploy/README.md](deploy/README.md).
 
 ## Durum
 
-- [x] Protokol v2 taslağı
-- [x] Workspace iskeleti, port/rol/protokol çizelgesi (§10.1) + test vektörleri
-- [x] Kimlik, anahtar çizelgesi ve Noise IK/XX el sıkışması (§4, §6)
-- [x] Paket formatı, ChaCha20-Poly1305 şifreleme, replay penceresi, TCP çerçeveleme (§8)
-- [x] Güvenilir mesaj kanalı: ARQ, RTO, parçalama, sıralı teslim (§9)
-- [x] LAN modunda uçtan uca çalışan CLI (UDP, make-before-break hopping)
-- [x] TCP taşıma (§11.1)
-- [x] AUTO taşıma kararı (§11)
-- [x] Koordineli acil durum geçişi — LAN (§12)
-- [x] Çalışırken config değişikliği (§13)
-- [x] Faz 1 tamamlandı: anahtar zinciri, fuzzing, benchmark dahil
-- [ ] Rendezvous sunucusu + coturn
-- [ ] WAN: STUN, hole punching, relay
-- [ ] Masaüstü uygulaması (Tauri), Android, iOS
+| Faz | Kapsam | Durum |
+|---|---|---|
+| 1 | Çekirdek protokol ve LAN | ✅ |
+| 2 | Sunucu (rendezvous, arkadaşlık, çevrimdışı kuyruk) | ✅ |
+| 3 | WAN: STUN, hole punching, relay | ✅ |
+| 4 | Masaüstü uygulaması | ✅ |
+| 5 | Süreli mesajlar, yanıt, arşiv, dosya, sesli mesaj | ✅ |
+| 6 | Android (hop4z, `android-v0.1.0`) | ✅ |
+| 7 | Sesli arama | Planlandı |
+
+Ayrıntı: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Güvenlik
+
+Güvenlik açıklarını herkese açık issue yerine özel olarak bildirin: [SECURITY.md](SECURITY.md).
+
+## Lisans
+
+İsteğinize göre şunlardan biriyle lisanslanmıştır:
+
+- Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+Aksi açıkça belirtilmedikçe, bu projeye gönderdiğiniz her katkı (Apache-2.0'da tanımlandığı
+anlamıyla) ek koşul olmadan yukarıdaki gibi çift lisanslanmış kabul edilir.
