@@ -206,7 +206,26 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
   Emülatörde açıldı, FCM jetonu alındı. **Anahtarın yedeği kullanıcıda** (kaybolursa kurulu
   uygulamalar güncellenemez).
 
-**Kalan:** telefonla toplu gerçek deneme (uzun oturum gerçek ağda, gerçek mikrofon, büyük dosya,
+**Telefonla toplu gerçek deneme (2026-11-29, Galaxy A71, mobil veri/LTE, gerçek sunucu, geçici
+@t_tel11 ↔ Mac CLI @t_mac5; `RealRoundTest` + `target/realtest/android-round.sh`):**
+
+| Deneme | Sonuç |
+|---|---|
+| Canlı sohbet 2,5 dk (port her 10 sn) | mesajlar iki yönde **15/15**, hepsi ✓✓; ekran bir süre kapalıyken de sürdü (gelenler bildirim oldu) |
+| Gerçek mikrofonla sesli mesaj | 3,7 sn, 16 kHz WAV Mac'e ulaştı, ses var (RMS 56; sessiz ≈ 0) |
+| 20 MB dosya telefon → Mac | **9,1 sn (2,2 MB/sn)**, doğrudan UDP yolu, SHA-256 aynı |
+| FCM: uygulama kapalı (`am kill`) + ekran kapalı, arka plan servisi kapalı | Mac yazdı → telefon **2 sn'de** uyandı → mesaj **8 sn'de** ✓✓ |
+
+Notlar: telefon Mac'in USB'sinden şarj olmadığı için "USB'deyken uyanık kal" işlemedi; deneme
+için ekran zaman aşımı geçici 30 dk yapıldı, sonra 1 dk'ya döndü. Test hesabı sunucudan silindi,
+uygulama kaldırıldı, Wi‑Fi ve ayarlar eski hâlinde. Gerçek ağdaki adım sayısı Mac günlüğü üzerine
+yazıldığı için kaydedilmedi (oturum 2,5 dk, 10 sn aralık; emülatörde 16 adım ölçülmüştü).
+Doze bu Samsung'da adb ile zorlanamıyor; FCM yüksek öncelikli olduğu için Doze'da da teslim edilir.
+
+**Kalan:** "arka planda çevrimiçi kal" varsayılanı kararı, isteğe bağlı Mac ↔ Kali ↔ telefon üçlü
+deneme, sürüm yayınlama, belgeler.
+
+**Eski not — kalan:** telefonla toplu gerçek deneme (uzun oturum gerçek ağda, gerçek mikrofon, büyük dosya,
 mobil veri/relay, uygulama kapalı + ekran kapalıyken FCM, Doze), "arka planda çevrimiçi kal"
 varsayılanı kararı, isteğe bağlı Mac ↔ Kali ↔ telefon üçlü deneme, sürüm yayınlama (GitHub
 Releases), belgeler.
