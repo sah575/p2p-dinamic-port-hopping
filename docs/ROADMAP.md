@@ -118,7 +118,7 @@ Plan (taslak): [FAZ4-PLAN.md](FAZ4-PLAN.md) — `hop-app` çekirdeği, uyku/ağ 
 | ~~55~~ ✅ | **Sunucu güvenliği (tamam, 2026-11-28):** SSH yalnızca anahtar + fail2ban, güvenlik duvarı, coturn'de özel IP'lere relay yasağı (SSRF) ve kotalar, hop-server systemd kısıtlamaları ve hız sınırları, otomatik güncellemeler, DB yedeği, izleme |
 | — | Relay → doğrudan yola geri dönüş (ağ düzelince) |
 | — | coturn relay port aralığını genişletme (şu an 41 port ≈ 6 eşzamanlı oturum) |
-| — | Hesap silme komutu; VDS'teki test hesapları ve eski `harvester-relay` servisinin temizliği |
+| ✅ | Hesap silme komutu; VDS'teki test hesapları ve eski `harvester-relay` servisinin temizliği (tamam, 2026-11-28) |
 | — | Masaüstü otomatik güncelleme; isteğe bağlı Apple imzası/noter onayı |
 
 ## ❓ Açık kararlar
