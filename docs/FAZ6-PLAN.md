@@ -1,6 +1,6 @@
 # Faz 6 — Android (plan)
 
-Durum: sürüyor (6.1–6.6 tamam), 2026-11-29. Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
+Durum: **tamamlandı** (6.1–6.7), 2026-11-29. İlk sürüm: `android-v0.1.0` (hop4z). Kullanıcı kararları: **yerli Kotlin + Jetpack Compose arayüz, Rust
 çekirdeği UniFFI ile**; testler gerçek telefonda (USB, adb) + emülatörde; Mac'e yalnızca komut satırı
 Android araçları (Android Studio yok). iOS (#35) bu fazda yok.
 
@@ -192,7 +192,7 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
 - Açık soru: FCM çalıştığına göre "arka planda çevrimiçi kal" varsayılanı kapalı mı olsun (pil)?
   Gerçek telefonda Doze + FCM ölçümü 6.7'de.
 
-## 3.7 6.7 Testler, gerçek deneme, imzalı APK (sürüyor, #72)
+## 3.7 6.7 Testler, gerçek deneme, imzalı APK (yapıldı, 2026-11-29, #72)
 
 **Yapıldı (2026-11-29):**
 - **Uzun oturum port değiştirme (emülatör, `LongSessionTest`):** uygulama arayüzden canlı sohbet
@@ -234,8 +234,9 @@ temalı ikon, zemin rengi) ve bildirim ikonu vektör olarak. Değişmeyenler (bi
 `hop.p2p`, masaüstü kimliği `io.github.sah575.hop`, CLI `hop`, crate adları, Anahtar Zinciri
 servisleri — değişirse kurulu uygulamalar güncellenemez, Firebase bağlantısı kopar.
 
-**Kalan:** isteğe bağlı Mac ↔ Kali ↔ telefon üçlü
-deneme, sürüm yayınlama, belgeler.
+**Sürüm:** GitHub Releases `android-v0.1.0` — `hop4z-0.1.0.apk` (imzalı, arm64, ~21 MB) +
+`SHA256SUMS`. Masaüstünün yeni ad/ikonlu paketleri CI dönünce ("Masaüstü paketleri") çıkar.
+Ertelenen (isteğe bağlı): Mac ↔ Kali ↔ telefon üçlü deneme.
 
 **Eski not — kalan:** telefonla toplu gerçek deneme (uzun oturum gerçek ağda, gerçek mikrofon, büyük dosya,
 mobil veri/relay, uygulama kapalı + ekran kapalıyken FCM, Doze), "arka planda çevrimiçi kal"
