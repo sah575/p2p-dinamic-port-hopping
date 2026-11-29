@@ -4,7 +4,17 @@ on:
   push:
     # netns/**: büyük değişiklikleri main'e almadan önce denemek için geçici dallar.
     branches: [main, "netns/**"]
+    # Yalnızca belge/görsel değiştiyse çalışmaz (Actions kotası; gizli depo).
+    paths-ignore: ["docs/**", "**/*.md", "assets/**"]
   pull_request:
+    # Yalnızca belge/görsel değiştiyse çalışmaz (Actions kotası; gizli depo).
+    paths-ignore: ["docs/**", "**/*.md", "assets/**"]
+  workflow_dispatch:
+
+# Aynı dala art arda push: eski çalıştırma iptal edilir (yalnızca sonuncusu önemli).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always

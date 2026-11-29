@@ -2,12 +2,12 @@ name: Masaüstü paketleri
 
 # Faz 4.6: macOS (.dmg, Apple Silicon + Intel) ve Linux (.deb, .AppImage) paketleri.
 # İmzasız (K9): macOS'ta ilk açılışta sağ tık → Aç. Ayrıntı: docs/DESKTOP.md
+# Yalnızca sürüm etiketinde ya da elle (Actions sekmesi → "Run workflow"): macOS dakikası
+# kotadan 10 kat düşer, her denemede derlemek aylık kotayı bitiriyordu (2026-11).
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-    # Büyük değişiklikleri main'e almadan denemek için geçici dallar.
-    branches: ["netns/**"]
 
 env:
   CARGO_TERM_COLOR: always

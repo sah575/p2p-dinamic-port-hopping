@@ -5,7 +5,18 @@ name: NAT matrisi
 on:
   push:
     branches: [main, "netns/**"]
+    # Yalnızca ağ çekirdeğini etkileyen değişikliklerde (Actions kotası; gizli depo).
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/netns/**"
+      - ".github/workflows/netns.yml"
   workflow_dispatch:
+
+concurrency:
+  group: nat-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
