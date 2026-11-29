@@ -3,6 +3,8 @@ package hop.app.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -49,7 +51,11 @@ fun SetupScreen(
         Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("◉ hop", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.secondary)
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            AppLogo(48.dp)
+            Spacer(Modifier.width(14.dp))
+            Text("hop4z", style = MaterialTheme.typography.headlineMedium)
+        }
         Text(
             "Uçtan uca şifreli, portu sürekli değişen P2P mesajlaşma",
             style = MaterialTheme.typography.bodyMedium,

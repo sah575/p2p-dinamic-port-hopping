@@ -199,7 +199,7 @@ fn main() {
             let quit = MenuItem::with_id(app, "quit", "Çık", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             let mut tray = TrayIconBuilder::with_id("main")
-                .tooltip("hop")
+                .tooltip("hop4z")
                 .menu(&menu)
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "show" => show_main(app),

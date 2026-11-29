@@ -124,7 +124,9 @@ private fun MainScreen(ui: UiState, vm: AppVm, tab: Tab, onTab: (Tab) -> Unit) {
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("hop")
+                        AppLogo(28.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("hop4z")
                         Spacer(Modifier.width(10.dp))
                         Dot(ui.status?.online == true)
                         Spacer(Modifier.width(6.dp))
@@ -368,7 +370,7 @@ private fun BackgroundRows(vm: AppVm) {
     Text(
         if (hop.app.Push.usable(ctx)) {
             "Kapalıyken de mesaj alırsın: arkadaşın yazınca telefon bildirimle uyandırılır (pil dostu). " +
-                "Açarsan uygulama sürekli bağlı kalır (bildirim çubuğunda \"hop çevrimiçi\" durur); " +
+                "Açarsan uygulama sürekli bağlı kalır (bildirim çubuğunda \"hop4z çevrimiçi\" durur); " +
                 "uyandırma gecikirse açabilirsin."
         } else {
             "Bu cihazda bildirimle uyandırma yok (Google Play Hizmetleri yok): mesaj almak için açık " +

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "hop",
+  "productName": "hop4z",
   "version": "0.1.0",
   "identifier": "io.github.sah575.hop",
   "build": {
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "hop",
+        "title": "hop4z",
         "width": 1000,
         "height": 680,
         "minWidth": 720,

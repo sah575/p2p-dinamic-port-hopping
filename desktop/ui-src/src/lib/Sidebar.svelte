@@ -35,7 +35,7 @@
     <div class="me">
       <span class="dot" class:on={model.serverOnline} title={model.serverOnline ? "Sunucuya bağlı" : "Sunucu yok"}></span>
       <div>
-        <div class="nick">{me.nickname ? "@" + me.nickname : "hop"}</div>
+        <div class="nick">{me.nickname ? "@" + me.nickname : "hop4z"}</div>
         <div class="label">{model.serverOnline ? "çevrimiçi" : "bağlanılıyor…"}</div>
       </div>
     </div>

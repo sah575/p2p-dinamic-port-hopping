@@ -226,6 +226,14 @@ Doze bu Samsung'da adb ile zorlanamıyor; FCM yüksek öncelikli olduğu için D
 kullanılabiliyorsa (ayarlı derleme + Google Play Hizmetleri). Değilse varsayılan açık (başka türlü
 mesaj alınamaz). Kullanıcının seçimi her zaman geçerli; ayar metni duruma göre açıklar.
 
+**Ad ve ikon (2026-11-29, kullanıcı kararı):** uygulamanın görünen adı **hop4z**; ikon "portlar
+arasında sıçrayan nokta" (mor zemin, üç port çubuğu, camgöbeği nokta izi). Tek kaynak:
+`assets/icon/hop4z-art.svg` (kenarsız) ve `hop4z-macos.svg` (macOS ızgarası). Masaüstü ikonları
+`npx tauri icon assets/icon/hop4z-macos-1024.png`; Android uyarlanabilir ikon (ön katman, tek renk
+temalı ikon, zemin rengi) ve bildirim ikonu vektör olarak. Değişmeyenler (bilerek): paket adı
+`hop.p2p`, masaüstü kimliği `io.github.sah575.hop`, CLI `hop`, crate adları, Anahtar Zinciri
+servisleri — değişirse kurulu uygulamalar güncellenemez, Firebase bağlantısı kopar.
+
 **Kalan:** isteğe bağlı Mac ↔ Kali ↔ telefon üçlü
 deneme, sürüm yayınlama, belgeler.
 

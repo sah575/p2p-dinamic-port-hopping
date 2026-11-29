@@ -56,7 +56,7 @@ object Notifier {
     fun message(ctx: Context, title: String, body: String, peer: String) {
         if (!canPost(ctx)) return
         val n = NotificationCompat.Builder(ctx, CH_MESSAGES)
-            .setSmallIcon(android.R.drawable.sym_action_chat)
+            .setSmallIcon(R.drawable.ic_stat_hop4z)
             .setContentTitle(title)
             .setContentText(body)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -76,8 +76,8 @@ object Notifier {
 
     fun service(ctx: Context, text: String): Notification =
         NotificationCompat.Builder(ctx, CH_SERVICE)
-            .setSmallIcon(android.R.drawable.sym_action_chat)
-            .setContentTitle("hop çevrimiçi")
+            .setSmallIcon(R.drawable.ic_stat_hop4z)
+            .setContentTitle("hop4z çevrimiçi")
             .setContentText(text)
             .setOngoing(true)
             .setSilent(true)

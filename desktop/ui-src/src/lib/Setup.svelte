@@ -38,9 +38,16 @@
 <div class="wrap">
   <div class="card">
     <div class="brand">
-      <span class="logo" aria-hidden="true">◉</span>
+      <svg class="logo" viewBox="0 0 100 100" aria-hidden="true">
+        <rect width="100" height="100" rx="24" fill="#4F46E5" />
+        <rect x="20" y="60" width="12" height="20" rx="3" fill="#fff" fill-opacity="0.45" />
+        <rect x="44" y="52" width="12" height="28" rx="3" fill="#fff" fill-opacity="0.45" />
+        <rect x="68" y="60" width="12" height="20" rx="3" fill="#fff" />
+        <path d="M26 53 Q46 4 66.5 41" fill="none" stroke="#22D3EE" stroke-width="4.2" stroke-linecap="round" stroke-dasharray="0 7.6" />
+        <circle cx="74" cy="47" r="8" fill="#22D3EE" />
+      </svg>
       <div>
-        <h1>hop</h1>
+        <h1>hop4z</h1>
         <p class="muted">Uçtan uca şifreli, portu sürekli değişen P2P mesajlaşma</p>
       </div>
     </div>
@@ -105,7 +112,7 @@
     border-radius: 16px; padding: 28px; display: flex; flex-direction: column; gap: 14px;
   }
   .brand { display: flex; gap: 14px; align-items: center; }
-  .logo { font-size: 34px; color: var(--accent2); }
+  .logo { width: 52px; height: 52px; flex: none; }
   h1 { margin: 0; font-size: 24px; letter-spacing: 0.5px; }
   .brand p { margin: 2px 0 0; font-size: 13px; }
   .steps { display: flex; gap: 6px; padding: 0; margin: 4px 0; list-style: none; counter-reset: s; }
