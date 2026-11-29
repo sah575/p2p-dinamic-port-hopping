@@ -65,9 +65,16 @@ class HopService : Service() {
         private const val PREFS = "hop"
         private const val KEY_BACKGROUND = "arka_plan"
 
-        /** "Arka planda çevrimiçi kal" (varsayılan açık; FCM gelince yeniden değerlendirilecek). */
-        fun enabled(ctx: Context): Boolean =
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BACKGROUND, true)
+        /**
+         * "Arka planda çevrimiçi kal" (K23, 2026-11-29 kararı): FCM çalışıyorsa varsayılan
+         * **kapalı** — uygulama kapalıyken FCM 2 sn'de uyandırıyor, sürekli servis gereksiz pil
+         * harcar. FCM yoksa (bu derlemede ayarsız ya da cihazda Google Play Hizmetleri yok)
+         * varsayılan açık: başka türlü mesaj alınamaz. Kullanıcının seçimi her zaman geçerlidir.
+         */
+        fun enabled(ctx: Context): Boolean {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return if (prefs.contains(KEY_BACKGROUND)) prefs.getBoolean(KEY_BACKGROUND, false) else !Push.usable(ctx)
+        }
 
         fun setEnabled(ctx: Context, on: Boolean) {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_BACKGROUND, on).apply()

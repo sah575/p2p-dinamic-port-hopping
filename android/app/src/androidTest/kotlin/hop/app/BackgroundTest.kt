@@ -53,6 +53,8 @@ class BackgroundTest : FlowBase() {
         val (friendCore, friendHome) = friend(other)
         ActivityScenario.launch(MainActivity::class.java).use {
             setupAndBefriend(me, other, friendCore)
+            // FCM'li cihazda varsayılan kapalı (K23): servisi bu test açar.
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { HopService.setEnabled(ctx, true) }
             // Servis ön planda ve kalıcı bildirimi var.
             until("ön plan servisi") { serviceRunning() }
             until("servis bildirimi") { notes().any { it.id == Notifier.SERVICE_ID } }

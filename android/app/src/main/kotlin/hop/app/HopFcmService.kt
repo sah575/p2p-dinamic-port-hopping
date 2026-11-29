@@ -37,6 +37,12 @@ object Push {
     /** Firebase projesi bu derlemede ayarlı mı (`local.properties`'te hop.fcm.*). */
     val configured get() = BuildConfig.FCM_APP_ID.isNotEmpty() && BuildConfig.FCM_PROJECT_ID.isNotEmpty()
 
+    /** FCM ile uyandırma bu cihazda çalışabilir mi (ayarlı + Google Play Hizmetleri var). */
+    fun usable(ctx: Context): Boolean = configured && runCatching {
+        com.google.android.gms.common.GoogleApiAvailability.getInstance()
+            .isGooglePlayServicesAvailable(ctx) == com.google.android.gms.common.ConnectionResult.SUCCESS
+    }.getOrDefault(false)
+
     /**
      * Firebase'i koddan başlatır (google-services.json yok, K25) ve jetonu çekirdeğe bildirir.
      * Ayar yoksa hiçbir şey yapmaz: uygulama FCM'siz de çalışır (yalnızca uyandırma yok).

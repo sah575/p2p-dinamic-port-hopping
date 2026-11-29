@@ -366,8 +366,14 @@ private fun BackgroundRows(vm: AppVm) {
     var bg by remember { mutableStateOf(vm.backgroundEnabled()) }
     SwitchRow("Arka planda çevrimiçi kal", bg) { bg = it; vm.setBackground(it) }
     Text(
-        "Açıkken uygulama kapalıyken de mesaj alırsın (bildirim çubuğunda küçük bir \"hop çevrimiçi\" " +
-            "bildirimi durur). Kapalıyken yalnızca uygulama açıkken çevrimiçisin.",
+        if (hop.app.Push.usable(ctx)) {
+            "Kapalıyken de mesaj alırsın: arkadaşın yazınca telefon bildirimle uyandırılır (pil dostu). " +
+                "Açarsan uygulama sürekli bağlı kalır (bildirim çubuğunda \"hop çevrimiçi\" durur); " +
+                "uyandırma gecikirse açabilirsin."
+        } else {
+            "Bu cihazda bildirimle uyandırma yok (Google Play Hizmetleri yok): mesaj almak için açık " +
+                "kalmalı. Kapalıyken yalnızca uygulama açıkken çevrimiçisin."
+        },
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.outline,
     )

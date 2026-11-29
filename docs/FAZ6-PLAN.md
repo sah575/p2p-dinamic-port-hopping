@@ -18,7 +18,7 @@ mesaj). Telefona özgü iki iş: **arka planda yaşamak** (uyku/Doze, ağ deği�
 | K20 | Arayüz **Kotlin + Jetpack Compose**; çekirdek (`hop-app` düğümü dahil) değişmeden Rust'ta kalır, yeni `hop-ffi` crate'i **UniFFI** ile Kotlin bağlamaları üretir. Olaylar (NodeEvent) Kotlin'e geri çağırma (callback) arayüzüyle akar. | Kullanıcı kararı; protokol/kripto tek yerde kalır, Android tarafı yalnızca arayüz + platform |
 | K21 | Hedefler: `aarch64-linux-android` (telefon ve Apple Silicon emülatörü) + `x86_64-linux-android` (CI'daki emülatör). `minSdk 26` (Android 8), `targetSdk 35`. Derleme `cargo-ndk` ile. | Güncel cihazların neredeyse tamamı; 32-bit ARM yok |
 | K22 | Kimlik anahtarı uygulamanın özel klasöründe, **Android Keystore'daki dışa verilemeyen AES anahtarıyla şifreli** durur (`hop-app` KeyStore'una üçüncü arka uç: `android`, Kotlin geri çağırmasıyla). | Masaüstündeki "anahtar zinciri" karşılığı; root'suz cihazda anahtar çıkarılamaz |
-| K23 | Arka plan: sohbet açıkken / aktarım sürerken / kuyrukta teslim bekleyen mesaj varken **ön plan servisi** (kalıcı bildirim, tür `remoteMessaging`); boşta servis durur, uyandırma FCM ile. Pil optimizasyonu muafiyeti kullanıcıdan istenebilir ama zorunlu değil. | Sürekli açık bağlantı pili bitirir; Android 14+ ön plan servisi türü ister |
+| K23 | **(Güncellendi 2026-11-29: FCM varsa "arka planda çevrimiçi kal" varsayılan kapalı, yoksa açık; bkz. §3.7.)** Arka plan: sohbet açıkken / aktarım sürerken / kuyrukta teslim bekleyen mesaj varken **ön plan servisi** (kalıcı bildirim, tür `remoteMessaging`); boşta servis durur, uyandırma FCM ile. Pil optimizasyonu muafiyeti kullanıcıdan istenebilir ama zorunlu değil. | Sürekli açık bağlantı pili bitirir; Android 14+ ön plan servisi türü ister |
 | K24 | **FCM uyandırma içeriksizdir:** sunucu yalnızca "uyan" der (gönderen bile yazılmaz); uygulama uyanır, sunucuya bağlanır, mesaj P2P gelir. Gönderen düğüm, karşı çevrimdışıysa sunucudan `wake` ister; sunucu yalnızca **arkadaşlar arası** ve hız sınırıyla iletir. Push jetonu sunucuda hesaba bağlı tutulur (hesap silinince silinir). | "Sunucu mesaj tutmaz" ilkesi; Google'a içerik gitmez |
 | K25 | FCM için **kullanıcının kendi Firebase projesi** (ücretsiz). Sunucu FCM HTTP v1'e hizmet hesabı anahtarıyla gönderir; bu anahtar yalnızca VDS'te (`/var/lib/hop`, 600), TURN secret gibi sunucudan çıkmaz. | Google hesabı ve proje kullanıcıya ait; sır yönetimi Faz 2/sunucu güvenliğiyle aynı |
 | K26 | Dağıtım: imzalı **APK, GitHub Releases** üzerinden (Play Store yok). İmza anahtarı yalnızca Mac'te + GitHub Actions secret'ında; yedeği kullanıcıda. | Mezuniyet projesi; Play hesabı ve inceleme gerekmez |
@@ -222,7 +222,11 @@ uygulama kaldırıldı, Wi‑Fi ve ayarlar eski hâlinde. Gerçek ağdaki adım 
 yazıldığı için kaydedilmedi (oturum 2,5 dk, 10 sn aralık; emülatörde 16 adım ölçülmüştü).
 Doze bu Samsung'da adb ile zorlanamıyor; FCM yüksek öncelikli olduğu için Doze'da da teslim edilir.
 
-**Kalan:** "arka planda çevrimiçi kal" varsayılanı kararı, isteğe bağlı Mac ↔ Kali ↔ telefon üçlü
+**K23 kararı (2026-11-29, kullanıcı):** "Arka planda çevrimiçi kal" varsayılanı **kapalı** — FCM
+kullanılabiliyorsa (ayarlı derleme + Google Play Hizmetleri). Değilse varsayılan açık (başka türlü
+mesaj alınamaz). Kullanıcının seçimi her zaman geçerli; ayar metni duruma göre açıklar.
+
+**Kalan:** isteğe bağlı Mac ↔ Kali ↔ telefon üçlü
 deneme, sürüm yayınlama, belgeler.
 
 **Eski not — kalan:** telefonla toplu gerçek deneme (uzun oturum gerçek ağda, gerçek mikrofon, büyük dosya,

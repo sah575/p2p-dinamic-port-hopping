@@ -98,6 +98,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
     implementation("com.google.firebase:firebase-messaging")
+    // Google Play Hizmetleri var mı (FCM kullanılabilir mi) denetimi.
+    implementation("com.google.android.gms:play-services-base:18.11.0")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.4.21")
     androidTestImplementation(bom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
