@@ -1,4 +1,27 @@
-# Güvenlik politikası
+# Security policy
+
+**English** · Türkçe below
+
+hop4z is a research prototype; vulnerability reports are welcome.
+
+## Reporting a vulnerability
+
+Please **do not open a public issue** for security problems. Use GitHub's private reporting:
+**Security → Report a vulnerability** on the repository page. Include the affected component
+(core, server, desktop, Android), steps to reproduce and the possible impact. We will respond
+within a reasonable time; please keep details private until a fix is released.
+
+Out of scope: denial-of-service, brute-force and social-engineering attempts against the
+example server (`188.132.198.43`) — please don't.
+
+Design notes: the server never sees or stores message content (end-to-end encryption between
+the two devices); clients pin the server certificate by fingerprint; port hopping does not
+provide anonymity against a global passive observer — it raises the cost of targeted attacks
+on a fixed port and of casual monitoring.
+
+---
+
+# Güvenlik politikası (Türkçe)
 
 hop4z bir araştırma prototipidir; güvenlik açığı bildirimlerini memnuniyetle karşılarız.
 

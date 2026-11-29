@@ -1,49 +1,59 @@
 <p align="center"><img src="assets/icon/hop4z-macos-1024.png" width="128" alt="hop4z"></p>
 
-# hop4z — P2P dinamik port hopping
+# hop4z — P2P dynamic port hopping
 
-İki cihaz arasında uçtan uca şifreli mesajlaşma. Kullanılan port, zaman adımlarına göre
-dışarıdan tahmin edilemeyecek şekilde sürekli değişir (Moving Target Defense). Mesajlar
-sunucudan geçmez ve sunucuda tutulmaz; sunucu yalnızca tanışma (kullanıcı adı → anahtar) ve
-bağlantı kurulumu içindir. LAN'da ve WAN'da (NAT arkası, mobil veri, relay) çalışır.
+**English** · [Türkçe](README.tr.md)
 
-Çankaya Üniversitesi bitirme projesi; **araştırma prototipi**. Masaüstü (macOS, Linux),
-Android, komut satırı ve sunucu aynı Rust çekirdeğini kullanır. Örnek sunucu davetle kayıt
-alır.
+End-to-end encrypted messaging between two devices. The port in use keeps changing on a
+time-step schedule that outsiders cannot predict (Moving Target Defense). Messages never pass
+through or rest on the server; the server is only for discovery (username → key) and
+connection setup. Works on LAN and WAN (behind NAT, on mobile data, via relay).
 
-- Uçtan uca şifreleme: Noise IK/XX el sıkışması, ChaCha20-Poly1305, kesintisiz anahtar yenileme
-- Port hopping: senkron çizelge, make-before-break geçiş, koordineli acil durum portu
-- NAT geçişi: STUN, hole punching, NAT türüne göre adım başı ölçüm, TURN relay
-- Mesajlaşma: süreli (iz bırakmayan) mesajlar, yanıt, yerel şifreli arşiv, P2P dosya ve sesli mesaj
-- Android: arka plan servisi, FCM ile içeriksiz uyandırma, Keystore'da kimlik
+A graduation project at Çankaya University; a **research prototype**. Desktop (macOS, Linux),
+Android, the command-line client and the server all share the same Rust core. The example
+server accepts registrations by invitation only. The app's user interface is currently in
+Turkish.
 
-Tasarım: [docs/protocol-v2.md](docs/protocol-v2.md) · Yol haritası panosu: [docs/ROADMAP.md](docs/ROADMAP.md) · Faz 2 planı: [docs/FAZ2-PLAN.md](docs/FAZ2-PLAN.md) · Ölçümler (v1 ↔ v2): [docs/BENCHMARK.md](docs/BENCHMARK.md) · Fuzzing: [docs/FUZZING.md](docs/FUZZING.md)
+- End-to-end encryption: Noise IK/XX handshake, ChaCha20-Poly1305, seamless rekeying
+- Port hopping: synchronized schedule, make-before-break switching, coordinated emergency port
+- NAT traversal: STUN, hole punching, per-step probing depending on NAT type, TURN relay
+- Messaging: ephemeral (self-deleting) messages, replies, local encrypted archive, P2P files and voice messages
+- Android: background service, content-free wake-up via FCM, identity key in the Keystore
 
-## Yapı
+Design: [docs/protocol-v2.md](docs/protocol-v2.md) · Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md) · Measurements (v1 ↔ v2): [docs/BENCHMARK.md](docs/BENCHMARK.md) · Fuzzing: [docs/FUZZING.md](docs/FUZZING.md) — the design and planning documents are in Turkish.
 
-| Crate | Görevi |
+## Layout
+
+| Path | Purpose |
 |---|---|
-| `crates/hop-core` | I/O içermeyen protokol çekirdeği: port çizelgesi, anahtarlar, paket formatı, ARQ, durum makinesi |
-| `crates/hop-net` | Ağ katmanı: UDP/TCP, STUN, hole punching, TURN relay, sinyal istemcisi |
-| `crates/hop-app` | Uygulama çekirdeği (arayüzden bağımsız): kişiler ve güven, çevrimdışı kuyruk, sunucu üzerinden oturum, çok oturumlu düğüm (`Node`); CLI ve masaüstü ortak |
-| `crates/hop-cli` | Komut satırı istemcisi (`hop`), `hop-app` üzerinde ince kabuk |
-| `crates/hop-service` | Arayüz komutları ve olaylar (masaüstü ve Android ortak JSON sözleşmesi) |
-| `crates/hop-ffi` | Android bağlamaları (UniFFI → Kotlin) |
-| `android/` | Android uygulaması (Kotlin + Jetpack Compose): [docs/ANDROID.md](docs/ANDROID.md) |
-| `desktop/` | Masaüstü uygulaması (Tauri 2 + Svelte; ayrı workspace). Hazır paketler (`.dmg`, `.deb`, AppImage) ve kaynaktan derleme: [docs/DESKTOP.md](docs/DESKTOP.md) |
-| `crates/hop-proto` | Sunucu ↔ istemci ortak protokolü: JSON mesajları, TLS parmak izi sabitleme, WSS bağlantısı |
-| `crates/hop-server` | Rendezvous / sinyal sunucusu (`hop-server init / run / invite / fingerprint`) |
-| `crates/hop-bench` | v1 ↔ v2 ölçüm aracı (`bench/` betikleriyle) |
+| `crates/hop-core` | I/O-free protocol core: port schedule, keys, packet format, ARQ, state machine |
+| `crates/hop-net` | Networking: UDP/TCP, STUN, hole punching, TURN relay, signaling client |
+| `crates/hop-app` | UI-independent app core: contacts and trust, offline queue, sessions via the server, multi-session node (`Node`) |
+| `crates/hop-cli` | Command-line client (`hop`), a thin shell over `hop-app` |
+| `crates/hop-service` | UI commands and events (JSON contract shared by desktop and Android) |
+| `crates/hop-ffi` | Android bindings (UniFFI → Kotlin) |
+| `crates/hop-proto` | Client ↔ server protocol: JSON messages, TLS certificate pinning, WSS connection |
+| `crates/hop-server` | Rendezvous / signaling server (`hop-server init / run / invite / fingerprint`) |
+| `crates/hop-bench` | v1 ↔ v2 measurement tool (with the scripts in `bench/`) |
+| `android/` | Android app (Kotlin + Jetpack Compose): [docs/ANDROID.md](docs/ANDROID.md) |
+| `desktop/` | Desktop app (Tauri 2 + Svelte; separate workspace): [docs/DESKTOP.md](docs/DESKTOP.md) |
+| `deploy/` | Server installation and hardening: [deploy/README.md](deploy/README.md) |
 
-## Kurulum
+## Download
 
-Rust araç zinciri (bir kez):
+Prebuilt packages are on the [Releases](https://github.com/sah575/p2p-dinamic-port-hopping/releases)
+page: the Android APK (signed; certificate SHA-256 in the release notes) and desktop packages
+(`.dmg`, `.deb`, AppImage).
+
+## Build
+
+Rust toolchain (once):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-Derleme ve test:
+Build and test:
 
 ```bash
 cargo build
@@ -52,16 +62,18 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 ```
 
-## Kullanım (LAN)
+Android and desktop builds: see [docs/ANDROID.md](docs/ANDROID.md) and [docs/DESKTOP.md](docs/DESKTOP.md).
 
-Her iki bilgisayarda:
+## Usage (LAN)
+
+On both computers:
 
 ```bash
 cargo build --release
-./target/release/hop init        # kimlik üret (gizli anahtarlar Keychain / Secret Service'te)
+./target/release/hop init        # create an identity (secret keys in Keychain / Secret Service)
 ```
 
-Cihazları **eşleştirin** (bir kez). Bir taraf bekler, diğeri onun IP'sini verir:
+**Pair** the devices (once). One side waits, the other gives its IP:
 
 ```bash
 ./target/release/hop pair
@@ -71,15 +83,15 @@ Cihazları **eşleştirin** (bir kez). Bir taraf bekler, diğeri onun IP'sini ve
 ./target/release/hop pair 192.168.1.22
 ```
 
-İki ekranda aynı 6 haneli doğrulama kodu görünür. Kodları karşılaştırın (telefonla, yüz yüze); aynıysa iki tarafta da onaylayıp kişiye bir ad verin. Kişi yalnızca iki taraf da onaylarsa kaydedilir. Kodlar farklıysa araya biri girmiş olabilir; onaylamayın.
+Both screens show the same 6-digit code. Compare the codes (by phone or in person); if they
+match, confirm on both sides and name the contact. The contact is saved only when both sides
+confirm. If the codes differ, someone may be in the middle; do not confirm.
 
-Gizli anahtarlar varsayılan olarak işletim sisteminin anahtar zincirinde (macOS Keychain, Linux Secret Service) saklanır; yoksa `~/.hop/identity` dosyasına (0600) yazılır. `hop key-store` nerede olduklarını gösterir, `hop key-store keyring` / `hop key-store file` taşır. Eski sürümle oluşturulmuş kimlikler dosyada kalır; `hop key-store keyring` ile taşınabilir.
+Secret keys are stored in the operating system's keychain (macOS Keychain, Linux Secret
+Service) by default, otherwise in `~/.hop/identity` (0600). `hop key-store` shows where they
+are; `hop key-store keyring` / `hop key-store file` moves them.
 
-Alternatif olarak kimlik metinleri elle de eklenebilir (`hop id` çıktısındaki `hop2:...` metni): `./target/release/hop add ali hop2:....`
-
-Elle (ya da ileride sunucudan) eklenen kişiler **doğrulanmamış** başlar. İki taraf da `hop verify <ad>` çalıştırıp ekrandaki 25 haneli güvenlik numarasını telefonda ya da yüz yüze karşılaştırmalı; aynıysa onaylanır. `hop contacts` doğrulanmış kişileri ✓ ile gösterir. `hop pair` ile eklenenler zaten doğrulanmıştır.
-
-Bir taraf dinler, diğeri bağlanır:
+One side listens, the other connects:
 
 ```bash
 ./target/release/hop listen
@@ -89,82 +101,69 @@ Bir taraf dinler, diğeri bağlanır:
 ./target/release/hop connect ali 192.168.1.22
 ```
 
-### Ağ / güvenlik duvarı notları
+Required ports: **55000/tcp** (listening side, handshake) and **20000–32767/udp** (both
+sides, hop ports). In the chat, `/status` shows the current port, step and network; `/help`
+lists all commands.
 
-- Gereken portlar: **55000/tcp** (sadece dinleyen tarafta, el sıkışma için) ve **20000–32767/udp** (her iki tarafta, hop portları).
-- Linux (ufw varsa): `sudo ufw allow 55000/tcp && sudo ufw allow 20000:32767/udp`
-- macOS güvenlik duvarı açıksa ilk `hop listen`'da çıkan "gelen bağlantılara izin ver" sorusuna izin verin.
-- Misafir ağları ve "istemci izolasyonu" açık router'lar cihazların birbirini görmesini engeller.
-- **Linux Wi-Fi güç tasarrufu** gecikmeyi artırır ve bağlantıyı aralıklı koparır. Kapatmak için:
-  `sudo iw dev wlan0 set power_save off`. Kalıcı olarak (NetworkManager): `/etc/NetworkManager/conf.d/wifi-powersave-off.conf` içine `[connection]` ve `wifi.powersave = 2` yazıp NetworkManager'ı yeniden başlatın.
-
-Test edilen ortam: macOS ↔ Kali Linux, aynı Wi-Fi (#12).
-
-**Acil durum denemesi:** Bir port engellendiğinde iki taraf koordineli olarak yedek (acil) porta geçer. Root gerektirmeden denemek için bir tarafta `HOP_DEBUG_BLOCK_STEPS=3,4 ./target/release/hop listen` çalıştırın: 3. ve 4. adımların ana yoluna gelen paketler düşürülür, logda `⚠ acil durum` satırları görünür ve mesajlar kaybolmaz.
-
-Sohbette `/status` anlık port/adım/ağ bilgisini gösterir. `/mode auto|udp|tcp` ve `/set port-range MIN-MAX` ayarları iki tarafta birlikte değiştirir (karşı taraf kabul eder, 3 adım sonra yürürlüğe girer). `/help` tüm komutları listeler, `/quit` çıkış yapar. Oturum anahtarları 30 dakikada bir kesintisiz yenilenir (`--rekey-interval <sn>` ile değiştirilebilir). `--interval <sn>` port değiştirme aralığını belirler (varsayılan 10). `--mode` taşımayı seçer: `auto` (varsayılan; her adımda ağ ölçümüne göre TCP ya da UDP, iki taraf aynı kararı uygular), `udp` ya da `tcp` (her adımda bir taraf dinler, diğeri bağlanır). Aynı makinede iki kimlikle denemek için `--home <klasör>` kullanın. Ayrıntılı log için `RUST_LOG=debug`.
-
-## Sunucu
+## Server
 
 ```bash
 cargo build --release -p hop-server
-hop-server init --dir /var/lib/hop          # sertifika + veritabanı; parmak izini yazdırır
+hop-server init --dir /var/lib/hop          # certificate + database; prints the fingerprint
 hop-server run  --dir /var/lib/hop --listen 0.0.0.0:443
-hop-server invite create --dir /var/lib/hop # tek kullanımlık davet kodu (72 saat)
-hop-server invite list   --dir /var/lib/hop
-hop-server account list  --dir /var/lib/hop [--prefix t_]          # nickname, peer_id, açılış, son görülme
-hop-server account delete --dir /var/lib/hop t_alice [peer_id …]   # yalnızca gösterir; silmek için --yes
-hop-server turn-secret   --dir /var/lib/hop # coturn static-auth-secret
-# TURN açmak için: run ... --turn-url 'turn:<ip>:3478?transport=udp'
+hop-server invite create --dir /var/lib/hop # single-use invitation code (72 hours)
+hop-server account list  --dir /var/lib/hop
+# TURN: run ... --turn-url 'turn:<ip>:3478?transport=udp'
+# FCM wake-up: run ... --fcm-credentials /var/lib/hop/fcm.json
 ```
 
-İstemciler sunucuya `sha256:…` parmak iziyle bağlanır (sertifika otoritesi yok). `init` mevcut sertifikanın üzerine yazmaz; parmak izi değişirse istemciler bağlanamaz.
+Clients connect to the server with a `sha256:…` fingerprint (no certificate authority).
+`init` never overwrites an existing certificate; if the fingerprint changes, clients cannot
+connect.
 
-### İstemci: sunucu üzerinden
+### Client via the server
 
 ```bash
-hop server set 188.132.198.43:443 --pin sha256:…   # sunucu yöneticisinden
+hop server set <ip>:443 --pin sha256:…   # from the server administrator
 hop register alice --invite ABCD-EFGH-IJKL-MNOP
-hop find bob                  # PeerId + güvenlik numarası
+hop find bob                  # PeerId + safety number
 hop request bob               # bob: hop requests → hop accept alice
-hop verify bob                # numarayı telefonda/yüz yüze karşılaştır
-hop friends                   # ● çevrimiçi / ○ çevrimdışı
-hop online                    # (bob) bekler, arkadaşlardan gelen bağlantıyı kabul eder
-hop connect bob               # (alice) sunucu üzerinden doğrudan şifreli oturum
-hop send bob "akşam görüşürüz" # bob çevrimdışıysa ⏳ kuyruğa; çevrimiçi olunca teslim
-hop outbox                    # ⏳ kuyrukta · ✓ gönderildi · ✓✓ karşıya ulaştı
-hop inbox                     # gelen mesajlar
-hop account delete            # ne silineceğini gösterir; --yes ile hesap + bu cihazdaki profil silinir
+hop online                    # (bob) wait; accept connections from friends
+hop connect bob               # (alice) direct encrypted session via the server
+hop send bob "see you tonight" # queued (⏳) if bob is offline; delivered when online
+hop account delete            # shows what will be deleted; --yes deletes the account and local profile
 ```
 
-Hesap silme geri alınamaz: sunucudaki hesap, arkadaşlıklar ve bekleyen istekler silinir, kullanıcı adı 30 gün kimseye verilmez; ardından bu cihazdaki kimlik, kişiler ve mesaj verileri silinir (sunucu ayarı kalır).
+If no direct path can be found (e.g. both sides behind carrier-grade NAT), the server's TURN
+relay is used; the content stays end-to-end encrypted.
 
-Doğrudan yol bulunamazsa (ör. iki taraf da operatör NAT'ı arkasında) sunucunun TURN relay'i kullanılır; içerik yine uçtan uca şifrelidir. Kurulum ve sertleştirme: [deploy/README.md](deploy/README.md).
+## Status
 
-## Durum
-
-| Faz | Kapsam | Durum |
+| Phase | Scope | Status |
 |---|---|---|
-| 1 | Çekirdek protokol ve LAN | ✅ |
-| 2 | Sunucu (rendezvous, arkadaşlık, çevrimdışı kuyruk) | ✅ |
+| 1 | Core protocol and LAN | ✅ |
+| 2 | Server (rendezvous, friends, offline queue) | ✅ |
 | 3 | WAN: STUN, hole punching, relay | ✅ |
-| 4 | Masaüstü uygulaması | ✅ |
-| 5 | Süreli mesajlar, yanıt, arşiv, dosya, sesli mesaj | ✅ |
+| 4 | Desktop app | ✅ |
+| 5 | Ephemeral messages, replies, archive, files, voice messages | ✅ |
 | 6 | Android (hop4z, `android-v0.1.0`) | ✅ |
-| 7 | Sesli arama | Planlandı |
+| 7 | Voice calls | Planned |
 
-Ayrıntı: [docs/ROADMAP.md](docs/ROADMAP.md).
+Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 
-## Güvenlik
+## Security
 
-Güvenlik açıklarını herkese açık issue yerine özel olarak bildirin: [SECURITY.md](SECURITY.md).
+Please report vulnerabilities privately rather than in a public issue: [SECURITY.md](SECURITY.md).
 
-## Lisans
+## License
 
-İsteğinize göre şunlardan biriyle lisanslanmıştır:
+Licensed under either of
 
-- Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-Aksi açıkça belirtilmedikçe, bu projeye gönderdiğiniz her katkı (Apache-2.0'da tanımlandığı
-anlamıyla) ek koşul olmadan yukarıdaki gibi çift lisanslanmış kabul edilir.
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.
