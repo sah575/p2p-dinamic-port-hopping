@@ -192,6 +192,25 @@ Toplam ≈ 17 iş günü. Sıra: 6.1 → 6.2 → (6.3, 6.4 paralel olabilir) →
 - Açık soru: FCM çalıştığına göre "arka planda çevrimiçi kal" varsayılanı kapalı mı olsun (pil)?
   Gerçek telefonda Doze + FCM ölçümü 6.7'de.
 
+## 3.7 6.7 Testler, gerçek deneme, imzalı APK (sürüyor, #72)
+
+**Yapıldı (2026-11-29):**
+- **Uzun oturum port değiştirme (emülatör, `LongSessionTest`):** uygulama arayüzden canlı sohbet
+  kurar, iki taraf 10 sn'de bir yazar. Sonuç: 158 sn, **16 adım**, iki tarafta 16'şar farklı
+  port, acil durum 0, kopma 0, mesajlar iki yönde **15/15**, hepsi ✓✓.
+- **İmzalı APK:** sürüm anahtarı `~/hop-backups/android/hop-release.jks` (PKCS12, RSA 4096,
+  ~27 yıl; yalnız sahibi okur), parolası macOS Anahtar Zinciri'nde (`hop-apk-signing`, rastgele;
+  kimse yazmadı). Gradle yolu `local.properties`'ten, parolayı Anahtar Zinciri'nden okur; depoda
+  ikisi de yok. `./gradlew :app:assembleRelease` → `app-release.apk` (~21 MB, yalnız arm64,
+  v2 imzalı). İmza sertifikası SHA-256: `d764fbf4ed8690598161727d1136fbe8eaf5f702a62bd8c60f082b0261710285`.
+  Emülatörde açıldı, FCM jetonu alındı. **Anahtarın yedeği kullanıcıda** (kaybolursa kurulu
+  uygulamalar güncellenemez).
+
+**Kalan:** telefonla toplu gerçek deneme (uzun oturum gerçek ağda, gerçek mikrofon, büyük dosya,
+mobil veri/relay, uygulama kapalı + ekran kapalıyken FCM, Doze), "arka planda çevrimiçi kal"
+varsayılanı kararı, isteğe bağlı Mac ↔ Kali ↔ telefon üçlü deneme, sürüm yayınlama (GitHub
+Releases), belgeler.
+
 ## 4. Kullanıcıdan gerekenler (sırası gelince sorulur)
 
 - 6.1: Homebrew ile kurulum onayı (JDK 17, Android komut satırı araçları, NDK, emülatör imajı; ≈ 5–6 GB).

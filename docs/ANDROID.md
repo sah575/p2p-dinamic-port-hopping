@@ -136,3 +136,17 @@ hop.fcm.apiKey=<client.api_key.current_key>
 
 Sunucu: hizmet hesabı anahtarı VDS'te `/var/lib/hop/fcm.json` (600, hop) → `install.sh`
 `--fcm-credentials` ekler. Yerel deneme: `target/realtest/push-local.sh` (emülatör).
+
+### Sürüm (imzalı APK, 6.7)
+
+```bash
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew :app:assembleRelease   # app/build/outputs/apk/release
+```
+
+- Anahtar: `local.properties` → `hop.signing.storeFile=~/hop-backups/android/hop-release.jks`
+  (mutlak yol); parola macOS Anahtar Zinciri `hop-apk-signing` (hesap `hop`). Yoksa sürüm
+  APK'sı imzasız çıkar.
+- İmza sertifikası SHA-256: `d764fbf4ed8690598161727d1136fbe8eaf5f702a62bd8c60f082b0261710285`
+  (`apksigner verify --print-certs` ile karşılaştırılır).
+- Küçültme (R8) kapalı: JNA/UniFFI yansıma kullanıyor.
+- Uzun oturum testi: `LongSessionTest` (yerel sunucu argümanlarıyla, ~3 dk).

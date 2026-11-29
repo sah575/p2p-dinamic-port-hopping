@@ -17,6 +17,15 @@ fun fcm(key: String): String =
     (localProps.getProperty("hop.fcm.$key") ?: providers.gradleProperty("hop.fcm.$key").orNull ?: "")
         .replace("\"", "")
 
+// Sürüm imzası (Faz 6.7): anahtar deposu depoda değil (`local.properties`: hop.signing.storeFile),
+// parolası macOS Anahtar Zinciri'nde (servis hop-apk-signing). Yoksa sürüm APK'sı imzasız kalır.
+val signingStore = localProps.getProperty("hop.signing.storeFile")?.let { file(it) }?.takeIf { it.exists() }
+fun keychainPassword(): String? = runCatching {
+    val p = ProcessBuilder("security", "find-generic-password", "-s", "hop-apk-signing", "-a", "hop", "-w")
+        .redirectErrorStream(false).start()
+    p.inputStream.bufferedReader().readText().trim().takeIf { p.waitFor() == 0 && it.isNotEmpty() }
+}.getOrNull()
+
 android {
     namespace = "hop.app"
     compileSdk = 37
@@ -35,6 +44,27 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+    signingConfigs {
+        if (signingStore != null) {
+            create("release") {
+                val pw = keychainPassword() ?: error("imza parolası Anahtar Zinciri'nde yok (hop-apk-signing)")
+                storeFile = signingStore
+                storePassword = pw
+                keyAlias = "hop"
+                keyPassword = pw
+                storeType = "PKCS12"
+            }
+        }
+    }
+    buildTypes {
+        release {
+            // JNA + UniFFI yansıma kullanıyor: küçültme kapalı (kural yazılınca açılabilir).
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
+            // Rust çekirdeği yalnızca arm64 için derlenir; JNA'nın diğer mimarileri pakete girmesin.
+            ndk { abiFilters += "arm64-v8a" }
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
